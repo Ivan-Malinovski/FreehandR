@@ -126,7 +126,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 1. The interactive mode draws its input with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit,
    and only between turns: while the model works the terminal is in its normal mode, and Ctrl-C stops the turn.
-   It prints the same status line after each turn.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
 3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.5-r1 (Rust)`

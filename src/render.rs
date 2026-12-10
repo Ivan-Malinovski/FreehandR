@@ -4,7 +4,9 @@
 //! log of the same events: the reply as it streams, reasoning titles, each command with the head of its output, retries
 //! and context edits.
 
+use crate::markdown;
 use crate::pyjson;
+use crate::rich::{self, seg, under, Line, Seg};
 use crate::runtime::agent::Agent;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -29,20 +31,6 @@ pub fn clean(text: &str) -> String {
         .unwrap()
     });
     re.replace_all(text, "").into_owned()
-}
-
-/// Where a control sequence starts that the end of *text* cuts off: the next delta may bring the rest of it. An
-/// operating system command is waited for within its line only, so that one without an end cannot hold back a reply.
-fn cut_sequence(text: &str) -> usize {
-    static OPEN: OnceLock<Regex> = OnceLock::new();
-    let re = OPEN.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?:(?:\x1b\[|\x{9b})[0-9;?<>=]*[ -/]*",
-            r"|(?:\x1b\]|\x{9d})[^\x07\x1b\x{9c}\n]*\x1b?|\x1b[()]?)$"
-        ))
-        .unwrap()
-    });
-    re.find(text).map(|m| m.start()).unwrap_or(text.len())
 }
 
 pub fn kfmt(n: f64) -> String {
@@ -235,18 +223,106 @@ pub fn is_tty(fd: i32) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
-/// A linear terminal log of the agent's events.
+// The thread: a turn hangs off one vertical line; each step is a branch, the turn's receipt closes it.
+pub const PIPE: &str = " \u{2502}";
+pub const BRANCH: &str = " \u{251c}\u{2500} ";
+pub const CLOSE: &str = " \u{2570}\u{2500} ";
+
+/// A time as the Python `tui.duration` gives it: "5s", "1m 05s", "2h 03m".
+pub fn duration(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, s % 3600 / 60)
+    }
+}
+
+/// Whether a style shades the background, which keeps the spaces at the end of a line.
+fn shaded(style: &str) -> bool {
+    style.split(' ').any(|name| name == "band")
+}
+
+/// The terminal code of a style of the theme, until the Python themes are ported.
+fn sgr(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "rule" | "dim" => "2",
+        "italic" | "markdown.em" => "3",
+        "bold" | "markdown.strong" | "markdown.h1" | "markdown.h2" | "markdown.h3" => "1",
+        "err" => "31",
+        "ok" => "32",
+        "warn" => "33",
+        "accent.bold" => "1;36",
+        "markdown.code" => "36",
+        "band" => "48;5;236",
+        _ => return None,
+    })
+}
+
+/// *body* laid out beside *mark* (before its first line) and *rest* (before the others; spaces by default), as the
+/// Python `gutter` does: no spaces at the ends of lines and no blank lines above or below. The body is laid out for
+/// the width that is left.
+pub fn gutter(width: usize, mark: &[Seg], rest: Option<&[Seg]>, body: impl FnOnce(usize) -> Vec<Line>) -> Vec<Line> {
+    let mark_len = rich::line_len(mark);
+    let blank = vec![seg(" ".repeat(mark_len), "")];
+    let rest = rest.unwrap_or(&blank);
+    let mut rows: Vec<Line> = body(width.saturating_sub(mark_len).max(10))
+        .into_iter()
+        .map(|mut segs| {
+            while segs.last().is_some_and(|s| s.text.trim_end().is_empty() && !shaded(&s.style)) {
+                segs.pop();
+            }
+            if let Some(last) = segs.last_mut().filter(|s| !shaded(&s.style)) {
+                last.text = last.text.trim_end().to_string();
+            }
+            segs
+        })
+        .collect();
+    while rows.first().is_some_and(Vec::is_empty) {
+        rows.remove(0);
+    }
+    while rows.last().is_some_and(Vec::is_empty) {
+        rows.pop();
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, segs)| {
+            let mut line = if i == 0 { mark.to_vec() } else { rest.to_vec() };
+            line.extend(segs);
+            line
+        })
+        .collect()
+}
+
+/// What a person sees of a running agent, as the Python Freehand's `ui.Renderer` shows it: each turn hangs off a
+/// thread down the left side, and the reply is laid out as Markdown a block at a time.
 pub struct Renderer {
     out: Box<dyn Write + Send>,
     color: bool,
+    /// The width to lay text out for; None asks the terminal.
+    pub width: Option<usize>,
+    /// The interactive session, which leaves reasoning out unless `thinking` is "full".
+    pub live: bool,
     /// Show reasoning summaries: "off", "titles" or "full".
     pub thinking: String,
+    /// A streamed reply line is in progress.
     open: bool,
+    /// The streamed line not yet complete.
+    partial: String,
+    /// Reply lines waiting for the end of their Markdown block.
+    md: Vec<String>,
+    /// Inside a ``` code block.
+    fence: bool,
+    /// The current reply already has its branch.
     in_reply: bool,
+    /// Anything on screen yet: items are set apart by a line.
+    printed: bool,
+    /// Inside a turn: items hang off the thread, and the lines between them are the thread too.
+    in_turn: bool,
     /// The last model call streamed reply text.
     streamed: bool,
-    /// The end of the reply so far, when it may be the start of a control sequence.
-    held: String,
     summary: String,
 }
 
@@ -255,11 +331,17 @@ impl Renderer {
         Renderer {
             out,
             color,
+            width: None,
+            live: false,
             thinking: "titles".into(),
             open: false,
+            partial: String::new(),
+            md: vec![],
+            fence: false,
             in_reply: false,
+            printed: false,
+            in_turn: false,
             streamed: false,
-            held: String::new(),
             summary: String::new(),
         }
     }
@@ -280,20 +362,228 @@ impl Renderer {
         }
     }
 
-    pub fn close_line(&mut self) {
-        let held = clean(&std::mem::take(&mut self.held));
-        if !held.is_empty() {
-            let _ = write!(self.out, "{held}");
-            self.open = true;
+    /// The width text is laid out for: the one set, else as rich finds it (`COLUMNS`, then the terminal), else 80.
+    pub fn cols(&self) -> usize {
+        self.width
+            .or_else(|| std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()))
+            .or_else(|| crossterm::terminal::size().ok().map(|(w, _)| w as usize).filter(|&w| w > 0))
+            .unwrap_or(80)
+    }
+
+    fn draw(&self, line: &[Seg]) -> String {
+        line.iter()
+            .map(|s| {
+                let codes: Vec<&str> = s.style.split(' ').filter_map(sgr).collect();
+                if codes.is_empty() {
+                    s.text.clone()
+                } else {
+                    self.paint(&codes.join(";"), &s.text)
+                }
+            })
+            .collect()
+    }
+
+    fn print(&mut self, lines: &[Line]) {
+        for l in lines {
+            let t = self.draw(l);
+            let _ = writeln!(self.out, "{t}");
         }
-        if self.open {
-            let _ = writeln!(self.out);
-            self.open = false;
+        let _ = self.out.flush();
+    }
+
+    /// Something was printed past the renderer (the welcome): the next item is set apart from it.
+    pub fn mark_printed(&mut self) {
+        self.printed = true;
+    }
+
+    pub fn close_line(&mut self) {
+        if std::mem::take(&mut self.open) {
+            let partial = std::mem::take(&mut self.partial);
+            if !partial.is_empty() {
+                self.emit(&partial);
+            }
+        }
+        self.flush_md();
+    }
+
+    fn flush_md(&mut self) {
+        if self.md.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.md).join("\n");
+        self.fence = false;
+        self.reply(&text);
+    }
+
+    /// A block of the reply: the first beside a branch off the thread, the later ones under the thread, a line apart.
+    pub fn reply(&mut self, text: &str) {
+        let rest = vec![seg(format!("{PIPE}  "), "rule")];
+        let mark = if self.in_reply {
+            self.print(&[vec![seg(PIPE, "rule")]]);
+            rest.clone()
+        } else {
+            self.gap("reply");
+            self.in_reply = true;
+            vec![seg(BRANCH, "rule")]
+        };
+        let text = clean(text);
+        let lines = gutter(self.cols(), &mark, Some(&rest[..]), |w| markdown::render(&text, w));
+        self.print(&lines);
+    }
+
+    /// Streamed reply text is taken a line at a time, as each line completes.
+    fn write(&mut self, text: &str) {
+        self.open = true;
+        self.partial.push_str(text);
+        while let Some(i) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=i).collect();
+            self.emit(&line[..i]);
+        }
+    }
+
+    /// Reply lines are laid out as Markdown a block at a time: at a blank line, or when a code fence closes.
+    fn emit(&mut self, line: &str) {
+        let stripped = line.trim();
+        if stripped.starts_with("```") || stripped.starts_with("~~~") {
+            self.md.push(line.to_string());
+            self.fence = !self.fence;
+            if !self.fence {
+                self.flush_md();
+            }
+        } else if self.fence {
+            self.md.push(line.to_string());
+        } else if stripped.is_empty() {
+            self.flush_md();
+        } else {
+            self.md.push(line.to_string());
+        }
+    }
+
+    /// A new item: the line between it and the last one, which inside a turn is the thread.
+    fn gap(&mut self, kind: &str) {
+        if kind != "reply" {
+            self.in_reply = false;
+        }
+        if self.printed {
+            let line = if self.in_turn { vec![seg(PIPE, "rule")] } else { vec![] };
+            self.print(&[line]);
+        }
+        self.printed = true;
+    }
+
+    /// End the thread with its closing branch: the turn's receipt, or what went wrong.
+    pub fn close_turn(&mut self, text: Line) {
+        self.close_line();
+        self.gap("done");
+        let lines = gutter(self.cols(), &[seg(CLOSE, "rule")], None, |w| rich::wrap(&text, w));
+        self.print(&lines);
+        self.in_turn = false;
+    }
+
+    /// What a line under the thread starts with: the thread while a turn is open, the same room without one.
+    fn lead(&self) -> Line {
+        if self.in_turn {
+            vec![seg(format!("{PIPE}  "), "rule")]
+        } else {
+            vec![seg("  ", "")]
+        }
+    }
+
+    /// A slash command as it was typed. Not on a band and not the start of a turn: it is a word to Freehand, not to
+    /// the model, and its answer follows right under it.
+    pub fn command(&mut self, text: &str) {
+        self.close_line();
+        self.gap("command");
+        let text = vec![seg(clean(text), "")];
+        let lines = gutter(self.cols(), &[seg(" \u{203a} ", "accent.bold")], None, |w| rich::wrap(&text, w));
+        self.print(&lines);
+    }
+
+    /// A note set apart from what came before, under the thread while a turn is open.
+    pub fn notice(&mut self, text: &str, style: &str) {
+        self.close_line();
+        self.gap("notice");
+        let lead = self.lead();
+        let text = vec![seg(clean(text), style)];
+        let lines = gutter(self.cols(), &lead, Some(&lead[..]), |w| rich::wrap(&text, w));
+        self.print(&lines);
+    }
+
+    /// A message the person sent, on a shaded band across the full width; it opens the turn.
+    pub fn user(&mut self, text: &str, attachments: &[String]) {
+        self.close_line();
+        self.gap("user");
+        let lines: Vec<String> = crate::util::splitlines(text).map(clean).collect();
+        let mut shown = if lines.is_empty() { vec![String::new()] } else { lines };
+        if shown.len() > 12 {
+            // the end stays in sight: a question asked after a long paste is there
+            let n = shown.len();
+            let tail = shown.split_off(n - 3);
+            shown.truncate(6);
+            shown.push(format!("\u{2026} {} more lines", n - 9));
+            shown.extend(tail);
+        }
+        let mut body = vec![seg(shown.join("\n"), "bold")];
+        for label in attachments {
+            body.push(seg(format!("\n\u{23bf}  {label}"), "dim"));
+        }
+        let width = self.cols();
+        let rows = gutter(width, &[seg(" \u{203a} ", "accent.bold")], None, |w| rich::wrap(&body, w));
+        let band: Vec<Line> = rows
+            .into_iter()
+            .map(|row| {
+                let room = width.saturating_sub(rich::line_len(&row));
+                let mut line: Line = row.into_iter().map(|s| seg(s.text, under("band", &s.style))).collect();
+                if room > 0 {
+                    line.push(seg(" ".repeat(room), "band"));
+                }
+                rich::truncate(line, width)
+            })
+            .collect();
+        self.print(&band);
+        self.in_turn = true;
+    }
+
+    /// The person stopped the turn.
+    pub fn interrupted(&mut self) {
+        self.settle();
+        self.close_turn(vec![seg("Interrupted", "err"), seg(" \u{b7} tell the model what to do instead", "dim")]);
+    }
+
+    /// The end of a turn in the interactive session, as the Python `Interactive.send` closes it: the receipt, or
+    /// what went wrong.
+    pub fn end_turn(&mut self, status: &str, summary: &str, elapsed: f64) {
+        self.settle();
+        self.close_line();
+        let text = match status {
+            "context_full" => vec![seg(
+                format!(
+                    "The conversation no longer fits: {summary}. /context opens the transcript so you can cut it \
+                     down (the model's own edits work the same way), /new starts a fresh session, /model can \
+                     switch to a model with a larger window."
+                ),
+                "err",
+            )],
+            "replied" | "done" => vec![seg("\u{2713} ", "ok"), seg(format!("Worked for {}", duration(elapsed)), "dim")],
+            _ => vec![seg(format!("{status}: {summary}"), "err")],
+        };
+        self.close_turn(text);
+    }
+
+    /// A reasoning step has ended; the interactive session leaves it out unless /thinking full is set.
+    fn settle(&mut self) {
+        if self.live && self.thinking != "full" {
+            self.summary.clear();
+        } else {
+            self.reasoning_done();
         }
     }
 
     pub fn line(&mut self, code: &str, text: &str) {
         self.close_line();
+        // an item of its own: a reply after it starts a new branch, set apart
+        self.in_reply = false;
+        self.printed = true;
         let t = self.paint(code, &clean(text));
         let _ = writeln!(self.out, "{t}");
         let _ = self.out.flush();
@@ -338,14 +628,14 @@ impl Renderer {
     pub fn finish_reply(&mut self, text: &str) {
         if !self.streamed && !text.trim().is_empty() {
             self.close_line();
-            let _ = writeln!(self.out, "{}", clean(text.trim_end()));
-            let _ = self.out.flush();
+            self.reply(text.trim_end());
         }
     }
 
     pub fn observe(&mut self, kind: &str, data: &Value) {
         match kind {
             "model_call" => {
+                self.settle();
                 self.in_reply = false;
                 self.streamed = false;
             }
@@ -353,32 +643,28 @@ impl Renderer {
                 let delta = data.get("data").and_then(|d| d.get("delta")).and_then(Value::as_str).unwrap_or("");
                 match data.get("event").and_then(Value::as_str).unwrap_or("") {
                     "response.output_text.delta" => {
-                        if !self.in_reply {
-                            self.close_line();
-                            self.in_reply = true;
-                        }
+                        self.settle();
                         self.streamed = self.streamed || !delta.is_empty();
-                        let mut text = std::mem::take(&mut self.held) + delta;
-                        self.held = text.split_off(cut_sequence(&text));
-                        let text = clean(&text);
-                        let _ = write!(self.out, "{text}");
-                        let _ = self.out.flush();
-                        if !text.is_empty() {
-                            self.open = !text.ends_with('\n');
+                        self.write(delta);
+                    }
+                    "response.reasoning_summary_part.added" => self.settle(),
+                    "response.reasoning_summary_text.delta" => self.summary.push_str(delta),
+                    "response.reasoning_summary_part.done" => {
+                        if !self.live {
+                            self.reasoning_done();
                         }
                     }
-                    "response.reasoning_summary_text.delta" => self.summary.push_str(delta),
-                    "response.reasoning_summary_part.done" => self.reasoning_done(),
                     "response.output_item.done" | "response.completed" => {
-                        self.reasoning_done();
-                        self.close_line();
-                        self.in_reply = false;
+                        self.settle();
+                        if self.open {
+                            self.close_line();
+                        }
                     }
                     _ => {}
                 }
             }
             "tool_start" => {
-                self.reasoning_done();
+                self.settle();
                 let args = &data["args"];
                 let desc = args.get("description").and_then(Value::as_str).unwrap_or("");
                 let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
@@ -441,10 +727,7 @@ impl Renderer {
                 let t = format!(" ! The context was not compacted: {}", data.get("error").map(py).unwrap_or_default());
                 self.warn(&t);
             }
-            "delivered" => {
-                let t = format!(" › {}", data.get("text").and_then(Value::as_str).unwrap_or(""));
-                self.line("1", &t);
-            }
+            "delivered" => self.user(data.get("text").and_then(Value::as_str).unwrap_or(""), &[]),
             _ => {}
         }
     }
@@ -586,6 +869,132 @@ mod tests {
         );
     }
 
+    // What the Python Freehand's ui.Renderer printed, 40 cells wide, for the same events (upstream 1abb49f).
+    const A: &str = concat!(
+        " ├─ Here is the plan:\n",
+        " │\n",
+        " │  - one\n",
+        " │  - two\n",
+        " │\n",
+        " │  ls -la\n",
+        " │\n",
+        " │  Done, with a line long enough to\n",
+        " │  wrap at forty cells.\n",
+    );
+    const B: &str = concat!(
+        "\n",
+        " › hi                                   \n",
+        "   there                                \n",
+        " │\n",
+        " ├─ hello world\n",
+        " │\n",
+        " ╰─ ✓ Worked for 5s\n",
+        "\n",
+        " › line 1                               \n",
+        "   line 2                               \n",
+        "   line 3                               \n",
+        "   line 4                               \n",
+        "   line 5                               \n",
+        "   line 6                               \n",
+        "   … 5 more lines                       \n",
+        "   line 12                              \n",
+        "   line 13                              \n",
+        "   line 14                              \n",
+        " │\n",
+        " ╰─ Interrupted · tell the model what to\n",
+        "    do instead\n",
+        "\n",
+        " › xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+        "   xxxxxxxxxxxxx                        \n",
+        " │\n",
+        " ╰─ error: boom\n",
+    );
+    const C: &str = concat!(
+        " › go                                   \n",
+        " │\n",
+        " ├─ first\n",
+        " │\n",
+        " ├─ second\n",
+        " │\n",
+        " › queued note                          \n",
+        " │\n",
+        " ├─ third\n",
+        " │\n",
+        " ╰─ ✓ Worked for 1m 05s\n",
+    );
+
+    /// What a renderer 40 cells wide prints for what *f* does.
+    fn shown(live: bool, f: impl FnOnce(&mut Renderer)) -> String {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.width = Some(40);
+        r.live = live;
+        f(&mut r);
+        let out = buf.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A model call that streams *parts* as reply text.
+    fn call(r: &mut Renderer, parts: &[&str]) {
+        r.observe("model_call", &json!({"turn": 1}));
+        for t in parts {
+            r.observe("stream", &json!({"event": "response.output_text.delta", "data": {"delta": t}}));
+        }
+        for event in ["response.output_item.done", "response.completed"] {
+            r.observe("stream", &json!({"event": event, "data": {}}));
+        }
+    }
+
+    #[test]
+    fn a_reply_hangs_off_the_thread_a_markdown_block_at_a_time() {
+        let text = shown(false, |r| {
+            let parts = [
+                "Here is the ",
+                "plan:\n\n- one\n- two",
+                "\n\n```sh\nls -la\n```\n",
+                "Done, with a line long enough to wrap at forty cells.",
+            ];
+            call(r, &parts);
+            r.close_line();
+        });
+        assert_eq!(text, A);
+    }
+
+    #[test]
+    fn a_turn_opens_with_the_message_on_a_band_and_closes_with_its_receipt() {
+        let text = shown(true, |r| {
+            r.mark_printed(); // the welcome
+            r.user("hi\nthere", &[]);
+            call(r, &["hello ", "world"]);
+            r.end_turn("replied", "hello world", 5.0);
+            let long: Vec<String> = (1..15).map(|i| format!("line {i}")).collect();
+            r.user(&long.join("\n"), &[]);
+            r.interrupted();
+            r.user(&"x".repeat(50), &[]);
+            r.close_turn(vec![seg("error: boom", "err")]);
+        });
+        assert_eq!(text, B);
+    }
+
+    #[test]
+    fn each_model_call_replies_on_a_branch_of_its_own_and_a_delivered_message_joins_the_turn() {
+        let text = shown(true, |r| {
+            r.user("go", &[]);
+            call(r, &["first"]);
+            call(r, &["second"]);
+            r.observe("delivered", &json!({"text": "queued note"}));
+            call(r, &["third"]);
+            r.end_turn("done", "third", 65.0);
+        });
+        assert_eq!(text, C);
+    }
+
+    #[test]
+    fn durations_read_as_in_python() {
+        let shown: Vec<String> = [0.0, 5.9, 65.0, 3599.0, 3700.0].into_iter().map(duration).collect();
+        assert_eq!(shown, ["0s", "5s", "1m 05s", "59m 59s", "1h 01m"]);
+    }
+
     #[test]
     fn a_reply_that_was_not_streamed_is_printed_once() {
         let buf = Buf::default();
@@ -601,7 +1010,7 @@ mod tests {
         r.observe("stream", &json!({"event": "response.completed", "data": {}}));
         r.finish_reply("Streamed");
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(text, "Fertig\nStreamed\n");
+        assert_eq!(text, " ├─ Fertig\n\n ├─ Streamed\n");
     }
 
     #[test]
@@ -644,9 +1053,9 @@ mod tests {
         r.finish_reply("Do\x1b[2Jne");
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(!text.contains('\x1b') && !text.contains(['\x07', '\u{9b}']), "{text:?}");
-        assert!(text.contains("A reply link.\nend ]52;open\n"), "{text:?}");
+        assert!(text.contains(" ├─ A reply link. end ]52;open\n"), "{text:?}");
         assert!(text.contains(" ◇ Plan\n   │ look here\n"), "{text:?}");
-        assert!(text.contains(" ● Say hi\n   $ echo hi\n   │ hi\n   └ [exit 0, 0.0s]\nDone\n"), "{text:?}");
+        assert!(text.contains(" ● Say hi\n   $ echo hi\n   │ hi\n   └ [exit 0, 0.0s]\n\n ├─ Done\n"), "{text:?}");
     }
 
     #[test]
@@ -658,7 +1067,7 @@ mod tests {
         let out: String = (1..=8).map(|i| format!("f{i}\n")).collect::<String>() + "[exit 0, 0.0s]";
         r.observe("tool_end", &json!({"name": "bash", "result": out}));
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(text.starts_with("Looking.\n ● List files\n   $ ls\n   │ f1\n"));
+        assert!(text.starts_with(" ├─ Looking.\n ● List files\n   $ ls\n   │ f1\n"));
         assert!(text.contains("   │ … 2 more lines\n   └ [exit 0, 0.0s]\n"));
     }
 }

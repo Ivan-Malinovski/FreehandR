@@ -170,7 +170,10 @@ impl Repl {
         agent.log_to_stderr = false;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
-        let renderer = Arc::new(Mutex::new(Renderer::stdout()));
+        let mut log = Renderer::stdout();
+        // the interactive session: reasoning stays out of the log unless /thinking full is set
+        log.live = true;
+        let renderer = Arc::new(Mutex::new(log));
         let r2 = renderer.clone();
         agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
         let fresh = agent.items.is_empty();
@@ -209,18 +212,18 @@ impl Repl {
         let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
         let mut r = self.renderer.lock().unwrap();
         r.close_line();
-        drop(r);
         let mut out = std::io::stdout();
         for row in tui::banner_rows(&version, &lines, width) {
             let _ = writeln!(out, "{row}");
         }
-        let _ = writeln!(out);
         let _ = out.flush();
+        // what comes next is set apart from the welcome, as in Python
+        r.mark_printed();
         if let Some(t) = title.filter(|_| !self.fresh) {
-            self.say(&format!("Resumed: {t} · {} items", self.agent.items.len()));
+            r.notice(&format!("Resumed: {t} · {} items", self.agent.items.len()), "dim");
         }
         if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
-            self.renderer.lock().unwrap().warn(&problem);
+            r.notice(&problem, "warn");
         }
     }
 
@@ -257,6 +260,7 @@ impl Repl {
             if let Some(rest) = text.strip_prefix('!') {
                 self.shell(rest.trim());
             } else if text.starts_with('/') {
+                self.renderer.lock().unwrap().command(text);
                 match self.command(text) {
                     Flow::Quit => break,
                     Flow::Go => {}
@@ -278,31 +282,25 @@ impl Repl {
             self.fresh = false;
         }
         record_message(&self.dir, at, text);
+        self.renderer.lock().unwrap().user(text, &[]);
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
         let result = self.agent.submit(&body, vec![], true);
-        self.renderer.lock().unwrap().close_line();
+        let elapsed = t0.elapsed().as_secs_f64();
         match result {
             Ok((status, summary)) => {
+                let mut r = self.renderer.lock().unwrap();
                 if status == "replied" || status == "done" {
-                    self.renderer.lock().unwrap().finish_reply(&summary);
-                } else {
-                    let mut r = self.renderer.lock().unwrap();
-                    if status == "error" {
-                        r.error(&summary);
-                    } else {
-                        r.warn(&format!("{status}: {summary}"));
-                    }
+                    r.finish_reply(&summary);
                 }
+                r.end_turn(&status, &summary, elapsed);
             }
             Err(TurnError::Cancelled) => {
                 self.agent.interrupted();
-                self.renderer.lock().unwrap().warn("Interrupted · tell the model what to do instead");
+                self.renderer.lock().unwrap().interrupted();
             }
-            Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
+            Err(e) => self.renderer.lock().unwrap().close_turn(vec![crate::rich::seg(e.to_string(), "err")]),
         }
-        let line = format!("{} · {:.0}s", render::status_text(&self.agent), t0.elapsed().as_secs_f64());
-        self.say(&line);
     }
 
     /// `!command`: run it here and share what it printed with the model.

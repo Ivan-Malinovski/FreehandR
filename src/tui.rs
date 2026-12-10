@@ -559,7 +559,8 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let rule = paint("2", &"─".repeat(width));
-    let mut rows = vec![rule.clone()];
+    // the line above the input, which shows the activity while the model works (Python's InputArea)
+    let mut rows = vec![String::new(), rule.clone()];
     let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
     let prompt = paint("36;1", "› ");
     if input.text.is_empty() {
@@ -569,7 +570,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
             rows.push(if i == 0 { prompt.clone() } else { "  ".into() } + line);
         }
     }
-    let cursor = (1 + crow, 2 + ccol);
+    let cursor = (2 + crow, 2 + ccol);
     rows.push(rule);
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
@@ -987,20 +988,8 @@ pub fn read_line(input: &mut Input, footer: &Footer) -> io::Result<Read> {
         };
         screen.clear()?;
         drop(screen);
-        if let Read::Line(text) = &done {
-            echo(text);
-        }
         return Ok(done);
     }
-}
-
-fn echo(text: &str) {
-    let mut out = io::stdout();
-    for (i, line) in text.split('\n').enumerate() {
-        let lead = if i == 0 { paint("36;1", "› ") } else { "  ".into() };
-        let _ = writeln!(out, "{lead}{line}");
-    }
-    let _ = out.flush();
 }
 
 /// Show the picker until the person chooses or backs out.
@@ -1159,9 +1148,9 @@ mod tests {
         input.handle(Key::Down, Instant::now());
         let rows: Vec<String> =
             input_frame(&input, 80, &footer(), Instant::now()).rows.iter().map(|r| plain(r)).collect();
-        assert_eq!(rows.len(), 3 + COMMANDS.len());
-        assert!(rows[3].starts_with("   /new      start a new session"), "{}", rows[3]);
-        assert!(rows[4].starts_with(" ❯ /resume   switch to an earlier session"), "{}", rows[4]);
+        assert_eq!(rows.len(), 4 + COMMANDS.len());
+        assert!(rows[4].starts_with("   /new      start a new session"), "{}", rows[4]);
+        assert!(rows[5].starts_with(" ❯ /resume   switch to an earlier session"), "{}", rows[5]);
         assert!(!rows.iter().any(|r| r.contains("? for shortcuts")));
     }
 
@@ -1176,7 +1165,7 @@ mod tests {
         }
         let rows: Vec<String> =
             input_frame(&input, 80, &footer(), Instant::now()).rows.iter().map(|r| plain(r)).collect();
-        assert_eq!(rows.len(), 3 + MENU_ROWS + 1);
+        assert_eq!(rows.len(), 4 + MENU_ROWS + 1);
         assert!(rows.iter().any(|r| r.starts_with(" ❯ /c10")));
         assert_eq!(rows.last().unwrap(), "   11 of 12 · ↑↓ for more");
     }
@@ -1327,28 +1316,29 @@ mod tests {
         keys(&mut input, "hello");
         let f = input_frame(&input, 80, &footer(), Instant::now());
         let rows: Vec<String> = f.rows.iter().map(|r| plain(r)).collect();
-        assert_eq!(rows[0], "─".repeat(80));
-        assert_eq!(rows[1], "› hello");
-        assert_eq!(rows[2], "─".repeat(80));
-        assert!(rows[3].starts_with("  claude-opus-5-5 · high   ? for shortcuts"), "{}", rows[3]);
-        assert!(rows[3].ends_with("12% context · $0.40  "), "{}", rows[3]);
-        assert_eq!(width_of(&rows[3]), 79);
-        assert_eq!(f.cursor, (1, 7));
+        assert_eq!(rows[0], ""); // the line above: the activity while the model works
+        assert_eq!(rows[1], "─".repeat(80));
+        assert_eq!(rows[2], "› hello");
+        assert_eq!(rows[3], "─".repeat(80));
+        assert!(rows[4].starts_with("  claude-opus-5-5 · high   ? for shortcuts"), "{}", rows[4]);
+        assert!(rows[4].ends_with("12% context · $0.40  "), "{}", rows[4]);
+        assert_eq!(width_of(&rows[4]), 79);
+        assert_eq!(f.cursor, (2, 7));
     }
 
     #[test]
     fn an_empty_input_shows_the_placeholder_and_the_cursor_at_its_start() {
         let f = input_frame(&Input::new(vec![]), 80, &footer(), Instant::now());
-        assert_eq!(plain(&f.rows[1]), format!("› {PLACEHOLDER}"));
-        assert_eq!(f.cursor, (1, 2));
+        assert_eq!(plain(&f.rows[2]), format!("› {PLACEHOLDER}"));
+        assert_eq!(f.cursor, (2, 2));
     }
 
     #[test]
     fn a_narrow_footer_gives_up_the_context_first_then_the_hint() {
         let input = Input::new(vec![]);
-        let row = plain(&input_frame(&input, 45, &footer(), Instant::now()).rows[3]);
+        let row = plain(&input_frame(&input, 45, &footer(), Instant::now()).rows[4]);
         assert!(row.contains("? for shortcuts") && !row.contains("context"), "{row}");
-        let row = plain(&input_frame(&input, 30, &footer(), Instant::now()).rows[3]);
+        let row = plain(&input_frame(&input, 30, &footer(), Instant::now()).rows[4]);
         assert_eq!(row.trim_end(), "  claude-opus-5-5 · high");
     }
 
@@ -1357,7 +1347,7 @@ mod tests {
         let mut input = Input::new(vec![]);
         let t0 = Instant::now();
         input.handle(Key::CtrlC, t0);
-        let row = plain(&input_frame(&input, 80, &footer(), t0).rows[3]);
+        let row = plain(&input_frame(&input, 80, &footer(), t0).rows[4]);
         assert!(row.contains(AGAIN) && !row.contains("? for shortcuts"), "{row}");
     }
 
@@ -1366,12 +1356,12 @@ mod tests {
         let mut input = Input::new(vec![]);
         input.handle(Key::Char('?'), Instant::now());
         let f = input_frame(&input, 120, &footer(), Instant::now());
-        let text: String = f.rows[3..].iter().map(|r| plain(r) + "\n").collect();
+        let text: String = f.rows[4..].iter().map(|r| plain(r) + "\n").collect();
         assert!(!text.contains("? for shortcuts"));
         for (key, what) in SHORTCUTS {
             assert!(text.contains(key) && text.contains(what), "{key} missing in\n{text}");
         }
-        assert!(f.rows.len() - 3 < SHORTCUTS.len()); // in columns at this width
+        assert!(f.rows.len() - 4 < SHORTCUTS.len()); // in columns at this width
         assert!(f.rows.iter().all(|r| width_of(&plain(r)) <= 120));
     }
 
