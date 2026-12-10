@@ -1,14 +1,17 @@
-//! The live bottom of the interactive screen, kept simple: the input between two rules, then either a footer (the
-//! model, the context and the cost) or the shortcuts (`?`). It is drawn in place below what the agent printed; while
-//! the model works the terminal is back in its normal mode and the output scrolls as before. Also the arrow-key
-//! picker that `/model` and Alt-P open.
+//! The live bottom of the interactive screen: the input between two rules, then either a footer (the model, the
+//! context and the cost) or the shortcuts (`?`); while the model works, the queued messages above it. In a terminal
+//! the session runs on one fixed full screen, as the Python Freehand's does: what it prints goes to a `ScreenLog`
+//! shown above the input, and the input stays live during turns. Otherwise the input is drawn in place below what
+//! was printed. Also the arrow-key picker that `/model` and Alt-P open.
 //!
-//! The editing rules (`Input`, `Picker`) and the drawing (`input_frame`, `picker_frame`) are pure, so the tests run
-//! without a terminal; `Screen` is the only part that talks to one.
+//! The editing rules (`Input`, `Picker`) and the drawing (`input_frame`, `picker_frame`, `compose`) are pure, so the
+//! tests run without a terminal; `Screen` and `FullScreen` are the parts that talk to one.
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
+use regex::Regex;
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -33,6 +36,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
 const PLACEHOLDER: &str = "Ask anything · / commands · ! shell command";
 const AGAIN: &str = "Press Ctrl-C again to quit";
 const AGAIN_FOR: Duration = Duration::from_millis(1500);
+// while the model works (Python's InputArea)
+const BUSY_PLACEHOLDER: &str = "Write to the model; it reads this before its next step";
+const BUSY_HINT: &str = "enter queues a message";
+const MODEL_LATER: &str = "Alt-P switches the model once it is done (esc stops it)";
+const STILL_WORKING: &str = "The model is working: Esc stops the turn; Ctrl-D again stops it and quits";
+const CTRL_D_AGAIN: Duration = Duration::from_secs(3);
+/// How long "The model has read it already" stays, when ↑ comes too late to take a queued message back.
+pub const READ_ALREADY_FOR: Duration = Duration::from_secs(2);
 const PICKER_ROWS: usize = 10;
 const MENU_ROWS: usize = 8;
 /// Commands that are nothing without what follows them: Enter in the menu writes them and waits for the rest.
@@ -116,6 +127,11 @@ pub enum Outcome {
     Submit(String),
     Quit,
     Model,
+    /// Ctrl-C or Esc while the model works: stop the turn.
+    Stop,
+    /// ↑ on an empty input while messages are queued: the last one back into the input, if the model has not read
+    /// it.
+    TakeBack,
 }
 
 /// The text being written, its history and the state of the keys that act twice (Ctrl-C) or toggle (`?`).
@@ -136,6 +152,11 @@ pub struct Input {
     pub menu_at: usize,
     /// Esc closed the menu; typing opens it again.
     menu_closed: bool,
+    /// The model is working: Enter queues, Ctrl-C and Esc stop it (set by the session).
+    pub busy: bool,
+    /// The messages waiting for the model's next step, oldest first (set by the session).
+    pub queued: Vec<String>,
+    last_ctrl_d: Option<Instant>,
 }
 
 impl Input {
@@ -152,7 +173,37 @@ impl Input {
             commands: vec![],
             menu_at: 0,
             menu_closed: false,
+            busy: false,
+            queued: vec![],
+            last_ctrl_d: None,
         }
+    }
+
+    /// A short note in the footer, in place of the hint, for *seconds* (Python's `InputArea.flash`).
+    pub fn flash(&mut self, text: &str, seconds: Duration, now: Instant) {
+        self.flash = Some((text.to_string(), now + seconds));
+    }
+
+    /// *text* in the input with the cursor at its end: a queued message taken back, a command to run later.
+    pub fn put(&mut self, text: &str) {
+        self.set(text.to_string());
+        self.hist = None;
+        self.menu_at = 0;
+        self.menu_closed = false;
+    }
+
+    /// Messages the model did not get, back in the input before what is being typed, the cursor after them
+    /// (Python's `InputArea.give_back`).
+    pub fn give_back(&mut self, text: &str) {
+        if !self.text.trim().is_empty() {
+            self.text = format!("{text}\n\n{}", self.text);
+        } else {
+            self.text = text.to_string();
+        }
+        self.at = text.len();
+        self.hist = None;
+        self.menu_at = 0;
+        self.menu_closed = false;
     }
 
     pub fn with_commands(mut self, commands: &[(&str, &str)]) -> Input {
@@ -303,6 +354,29 @@ impl Input {
         if key == Key::Char('?') && self.text.is_empty() {
             self.help = !self.help;
             return Outcome::Edit;
+        }
+        if self.busy {
+            // as Python's InputArea binds these while the model works
+            match key {
+                Key::CtrlC => return Outcome::Stop,
+                Key::Esc if !self.help => return Outcome::Stop,
+                Key::Model => {
+                    self.flash(MODEL_LATER, Duration::from_secs(2), now);
+                    return Outcome::Edit;
+                }
+                Key::Up if self.text.is_empty() && !self.queued.is_empty() && !self.help => return Outcome::TakeBack,
+                // the first press only says what a second one does; said here, not in the conversation: it is
+                // about this key, not about the work
+                Key::CtrlD
+                    if self.text.is_empty()
+                        && !self.last_ctrl_d.is_some_and(|t| now.duration_since(t) <= CTRL_D_AGAIN) =>
+                {
+                    self.last_ctrl_d = Some(now);
+                    self.flash(STILL_WORKING, CTRL_D_AGAIN, now);
+                    return Outcome::Edit;
+                }
+                _ => {}
+            }
         }
         if self.help && matches!(key, Key::Esc | Key::CtrlC) {
             self.help = false;
@@ -663,18 +737,21 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let rule = paint("2", &"─".repeat(width));
-    // the line above the input, which shows the activity while the model works (Python's InputArea)
-    let mut rows = vec![String::new(), rule.clone()];
+    // the line above the input (Python's InputArea); while the model works, what it is doing and what waits for it
+    let mut rows = if input.busy { busy_rows(&input.queued, width) } else { vec![String::new()] };
+    rows.push(rule.clone());
+    let top = rows.len();
     let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
     let prompt = paint("36;1", "› ");
     if input.text.is_empty() {
-        rows.push(prompt.clone() + &paint("2", &fit(PLACEHOLDER, width - 3)));
+        let placeholder = if input.busy { BUSY_PLACEHOLDER } else { PLACEHOLDER };
+        rows.push(prompt.clone() + &paint("2", &fit(placeholder, width - 3)));
     } else {
         for (i, line) in lines.iter().enumerate() {
             rows.push(if i == 0 { prompt.clone() } else { "  ".into() } + line);
         }
     }
-    let cursor = (2 + crow, 2 + ccol);
+    let cursor = (top + crow, 2 + ccol);
     rows.push(rule);
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
@@ -683,11 +760,29 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     } else {
         let (hint, flash) = match input.flash_text(now) {
             Some(f) => (f, true),
-            None => ("? for shortcuts", false),
+            None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
         };
         rows.push(footer_row(footer, hint, flash, width));
     }
     Frame { rows, cursor }
+}
+
+/// Above the input while the model works, as Python's `InputArea._layout` and `Session.activity` lay it out: the
+/// thread going on from the log (┆); the activity line, left empty until it is ported; each queued message with
+/// when the model gets it (the last one with the key that takes it back, where that fits); then a blank line.
+fn busy_rows(queued: &[String], width: usize) -> Vec<String> {
+    let mut rows = vec![paint("2", " ┆"), String::new()];
+    for (n, text) in queued.iter().enumerate() {
+        let first = crate::util::splitlines(text).next().unwrap_or("");
+        let mut note = " · at the next step".to_string();
+        if n + 1 == queued.len() && width_of(first) + note.chars().count() + 26 <= width {
+            note += " · ↑ takes it back";
+        }
+        let room = width.saturating_sub(8 + note.chars().count()).max(12);
+        rows.push(paint("2", " │  ") + &paint("36", "↳ ") + &paint("2", &(fit(first, room) + &note)));
+    }
+    rows.push(String::new());
+    rows
 }
 
 #[derive(Debug, PartialEq)]
@@ -1085,7 +1180,7 @@ pub fn read_line(input: &mut Input, footer: &Footer) -> io::Result<Read> {
         }
         let outcome = input.handle(key, Instant::now());
         let done = match outcome {
-            Outcome::Edit => continue,
+            Outcome::Edit | Outcome::Stop | Outcome::TakeBack => continue,
             Outcome::Submit(text) => Read::Line(text),
             Outcome::Quit => Read::Quit,
             Outcome::Model => Read::Model,
@@ -1109,6 +1204,302 @@ pub fn pick(p: &mut Picker) -> io::Result<Option<String>> {
         };
         screen.clear()?;
         return Ok(result);
+    }
+}
+
+// ---- the full screen ------------------------------------------------------------------------------------------- //
+
+/// How many lines of the log the terminal keeps when the session ends (Python's `ui.SCROLLBACK_LINES`).
+pub const SCROLLBACK_LINES: usize = 5000;
+/// Into the alternate screen, with line wrap off and bracketed paste on; out of it with wrap on and the cursor shown
+/// (Python's `Session.run`: prompt_toolkit turns wrap off while it draws, and left off every long line in the shell
+/// afterwards would be cut at the edge).
+const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?2004h";
+const LEAVE: &str = "\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h";
+
+/// Everything the interactive session prints, for the full screen (Python's `tui.ScreenLog`): the renderer writes
+/// here as to a terminal, colour codes included, and the pane above the input shows the newest lines. Scrolling back
+/// through it is not ported yet.
+pub struct ScreenLog {
+    lines: Mutex<Vec<String>>,
+}
+
+impl Default for ScreenLog {
+    fn default() -> Self {
+        ScreenLog { lines: Mutex::new(vec![String::new()]) }
+    }
+}
+
+impl ScreenLog {
+    pub fn write(&self, text: &str) {
+        let mut lines = self.lines.lock().unwrap();
+        let mut parts = text.split('\n');
+        if let (Some(first), Some(last)) = (parts.next(), lines.last_mut()) {
+            last.push_str(first);
+        }
+        lines.extend(parts.map(str::to_string));
+    }
+
+    /// Every line, the last one being where the next print goes (empty after a whole line).
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    /// The newest lines that fit in *height* rows, oldest first, as the screen shows them. A last line still empty
+    /// is where the next print goes, not a line.
+    pub fn view(&self, height: usize) -> Vec<String> {
+        let lines = self.lines.lock().unwrap();
+        let count = lines.len() - usize::from(lines.last().is_some_and(String::is_empty));
+        lines[count.saturating_sub(height)..count].iter().map(|l| shown(l)).collect()
+    }
+}
+
+/// The renderer's output on the full screen: what it writes goes into the log. A character split between two
+/// writes waits for its end.
+pub struct LogWriter {
+    log: Arc<ScreenLog>,
+    carry: Vec<u8>,
+}
+
+impl LogWriter {
+    pub fn new(log: Arc<ScreenLog>) -> LogWriter {
+        LogWriter { log, carry: vec![] }
+    }
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.carry.extend_from_slice(buf);
+        let used = match std::str::from_utf8(&self.carry) {
+            Ok(text) => {
+                self.log.write(text);
+                self.carry.len()
+            }
+            Err(e) if e.error_len().is_none() => {
+                let n = e.valid_up_to();
+                self.log.write(std::str::from_utf8(&self.carry[..n]).unwrap_or_default());
+                n
+            }
+            Err(_) => {
+                self.log.write(&String::from_utf8_lossy(&self.carry));
+                self.carry.len()
+            }
+        };
+        self.carry.drain(..used);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The marks Python's log keeps for a copy (where the text starts beside the thread, where a line was wrapped);
+/// never shown.
+fn strip_marks(line: &str) -> String {
+    line.chars().filter(|c| !('\u{2062}'..='\u{2064}').contains(c)).collect()
+}
+
+/// A log line as the screen shows it (Python's `ScreenLog._read`): what follows its last carriage return, without
+/// OSC sequences (prompt_toolkit reads none: their words would stay) or marks.
+fn shown(line: &str) -> String {
+    static OSC: OnceLock<Regex> = OnceLock::new();
+    let osc = OSC.get_or_init(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap());
+    let tail = line.rsplit('\r').next().unwrap_or(line);
+    strip_marks(&osc.replace_all(tail, ""))
+}
+
+/// What the terminal keeps once the full screen is left (Python's `Session.run`): the newest *keep* log lines, each
+/// closing its colours, the last one (where the next print would go) too, so a blank line comes before what follows.
+pub fn scrollback(lines: &[String], keep: usize) -> String {
+    lines[lines.len().saturating_sub(keep)..]
+        .iter()
+        .map(|l| strip_marks(l.rsplit('\r').next().unwrap_or(l)) + "\x1b[0m\n")
+        .collect()
+}
+
+/// The whole screen, *height* rows: the log in the pane above *f*, from the pane's top while it is short and with
+/// its newest line at the pane's foot once it is full (Python's log window over the input area), then *f*. A frame
+/// taller than the screen keeps its end.
+pub fn compose(log: &ScreenLog, f: &Frame, height: usize) -> Frame {
+    let need = f.rows.len().min(height);
+    let pane = height - need;
+    let skip = f.rows.len() - need;
+    let mut rows = log.view(pane);
+    rows.resize(pane, String::new());
+    rows.extend(f.rows[skip..].iter().cloned());
+    Frame { rows, cursor: (pane + f.cursor.0.saturating_sub(skip), f.cursor.1) }
+}
+
+/// *row* cut to *width* cells, for a screen that does not wrap (there a longer row would pile its tail into the last
+/// cell): colour codes kept, other terminal sequences and control characters left out, tabs as spaces.
+fn clip(row: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let mut chars = row.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    let mut seq = String::from("\x1b[");
+                    for d in chars.by_ref() {
+                        seq.push(d);
+                        if ('@'..='~').contains(&d) {
+                            break;
+                        }
+                    }
+                    if seq.ends_with('m') {
+                        out.push_str(&seq);
+                    }
+                }
+                Some(']') => {
+                    while let Some(d) = chars.next() {
+                        if d == '\x07' || (d == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let (text, w) = match c {
+            '\t' => (" ".repeat(8 - used % 8), 8 - used % 8),
+            c if c.is_control() => continue,
+            c => (c.to_string(), c.width().unwrap_or(0)),
+        };
+        if used + w > width {
+            break;
+        }
+        out.push_str(&text);
+        used += w;
+    }
+    out
+}
+
+/// The terminal on one fixed full screen for the whole session, as the Python Freehand runs it: the alternate screen
+/// (entered once and left once, at the end), raw mode, no line wrap, bracketed paste. The mouse stays the
+/// terminal's, so its own selection works. Each draw writes only the rows that changed. Dropping it gives the
+/// terminal back as it was.
+pub struct FullScreen {
+    out: io::Stdout,
+    /// The rows as last drawn, at `size`; a new size draws them all again.
+    shown: Vec<String>,
+    size: (u16, u16),
+    cursor: (usize, usize),
+    /// Entered here: dropping it leaves the screen (a picker drawn over the session's screen leaves it as is).
+    own: bool,
+}
+
+impl FullScreen {
+    pub fn enter() -> io::Result<FullScreen> {
+        terminal::enable_raw_mode()?;
+        let mut screen = FullScreen::over();
+        screen.own = true;
+        write!(screen.out, "{ENTER}\x1b[H\x1b[2J")?;
+        screen.out.flush()?;
+        Ok(screen)
+    }
+
+    fn over() -> FullScreen {
+        FullScreen { out: io::stdout(), shown: vec![], size: (0, 0), cursor: (0, 0), own: false }
+    }
+
+    /// (columns, rows)
+    pub fn size(&self) -> (usize, usize) {
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        (w.max(1) as usize, h.max(1) as usize)
+    }
+
+    /// Draw *f*, one row per terminal row as `compose` makes it, and put the cursor where it says.
+    pub fn draw(&mut self, f: &Frame) -> io::Result<()> {
+        let (width, height) = self.size();
+        let size = (width as u16, height as u16);
+        let mut buf = String::new();
+        if size != self.size {
+            // a new size, or drawn over: everything again on a clean screen
+            self.size = size;
+            self.shown.clear();
+            buf.push_str("\x1b[0m\x1b[2J");
+        }
+        let changed: Vec<usize> =
+            (0..f.rows.len().min(height)).filter(|&i| self.shown.get(i) != Some(&f.rows[i])).collect();
+        if buf.is_empty() && changed.is_empty() && self.cursor == f.cursor {
+            return Ok(());
+        }
+        buf.push_str("\x1b[?25l");
+        for i in changed {
+            buf.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", i + 1, clip(&f.rows[i], width)));
+        }
+        let (row, col) = (f.cursor.0.min(height - 1), f.cursor.1.min(width - 1));
+        buf.push_str(&format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1));
+        self.out.write_all(buf.as_bytes())?;
+        self.out.flush()?;
+        self.shown = f.rows.clone();
+        self.cursor = f.cursor;
+        Ok(())
+    }
+
+    /// Something else drew on the screen (a picker, an editor, Ctrl-L): the next draw starts over.
+    pub fn invalidate(&mut self) {
+        self.size = (0, 0);
+    }
+
+    /// The next key, or None when *wait* passed first.
+    pub fn key(&self, wait: Option<Duration>) -> io::Result<Option<Key>> {
+        if let Some(w) = wait {
+            if !event::poll(w)? {
+                return Ok(None);
+            }
+        }
+        Ok(key_of(&event::read()?))
+    }
+}
+
+impl Drop for FullScreen {
+    fn drop(&mut self) {
+        if self.own {
+            let _ = write!(self.out, "\x1b[0m{LEAVE}");
+            let _ = self.out.flush();
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+}
+
+/// Leave the full screen for a program that takes the terminal itself (an editor, a question asked in it), and come
+/// back once *f* returns; the screen must then be drawn again. The editor may have left the alternate screen itself.
+pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
+    let mut out = io::stdout();
+    let _ = write!(out, "\x1b[0m{LEAVE}");
+    let _ = out.flush();
+    let _ = terminal::disable_raw_mode();
+    let result = f();
+    let _ = terminal::enable_raw_mode();
+    let _ = write!(out, "{ENTER}");
+    let _ = out.flush();
+    result
+}
+
+/// Run *f* with the terminal's own line discipline on the full screen, so that Ctrl-C stops a command it runs.
+pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
+    let _ = terminal::disable_raw_mode();
+    let result = f();
+    let _ = terminal::enable_raw_mode();
+    result
+}
+
+/// The picker on the full screen, the log above it, until the person chooses or backs out.
+pub fn pick_over(log: &ScreenLog, p: &mut Picker) -> io::Result<Option<String>> {
+    let mut screen = FullScreen::over();
+    loop {
+        let (width, height) = screen.size();
+        screen.draw(&compose(log, &picker_frame(p, width), height))?;
+        let Some(key) = screen.key(None)? else { continue };
+        match p.handle(key) {
+            Pick::Edit => continue,
+            Pick::Chosen(v) => return Ok(Some(v)),
+            Pick::Cancel => return Ok(None),
+        }
     }
 }
 
@@ -1669,5 +2060,193 @@ mod tests {
         ed.load_history(&path).unwrap();
         assert_eq!(ed.history().len(), 3);
         assert_eq!(ed.history().get(0, rustyline::history::SearchDirection::Forward).unwrap().unwrap().entry, "a\nb");
+    }
+
+    // ---- while the model works (tests/test_tui_details.py, test_tui_fixes.py) ---------------------------------- //
+
+    fn busy(queued: &[&str]) -> Input {
+        let mut input = Input::new(vec!["sent before".into()]);
+        input.busy = true;
+        input.queued = queued.iter().map(|q| q.to_string()).collect();
+        input
+    }
+
+    #[test]
+    fn while_the_model_works_ctrl_c_and_esc_stop_it_and_keep_what_is_typed() {
+        let mut input = busy(&[]);
+        keys(&mut input, "next");
+        assert_eq!(input.handle(Key::CtrlC, Instant::now()), Outcome::Stop);
+        assert_eq!(input.handle(Key::Esc, Instant::now()), Outcome::Stop);
+        assert_eq!(input.text, "next");
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("next".into()));
+        // the session queues it
+    }
+
+    #[test]
+    fn esc_closes_the_menu_or_the_shortcuts_before_it_stops_the_model() {
+        let mut input = busy(&[]).with_commands(&[("/help", "commands and keys")]);
+        keys(&mut input, "/");
+        assert!(input.menu_visible());
+        assert_eq!(input.handle(Key::Esc, Instant::now()), Outcome::Edit);
+        assert!(!input.menu_visible());
+        input.handle(Key::Backspace, Instant::now());
+        input.handle(Key::Char('?'), Instant::now());
+        assert!(input.help);
+        assert_eq!(input.handle(Key::Esc, Instant::now()), Outcome::Edit);
+        assert!(!input.help);
+        assert_eq!(input.handle(Key::Esc, Instant::now()), Outcome::Stop);
+    }
+
+    #[test]
+    fn ctrl_d_while_the_model_works_asks_in_a_flash_then_stops_it_and_quits() {
+        let mut input = busy(&[]);
+        let t0 = Instant::now();
+        assert_eq!(input.handle(Key::CtrlD, t0), Outcome::Edit);
+        assert_eq!(input.flash_text(t0), Some(STILL_WORKING));
+        assert_eq!(input.handle(Key::CtrlD, t0 + Duration::from_secs(1)), Outcome::Quit);
+        // after the note has gone, the next one asks again
+        let mut input = busy(&[]);
+        input.handle(Key::CtrlD, t0);
+        assert_eq!(input.handle(Key::CtrlD, t0 + Duration::from_secs(4)), Outcome::Edit);
+        // with text it deletes, as it does between turns
+        keys(&mut input, "ab");
+        input.handle(Key::Home, t0);
+        assert_eq!(input.handle(Key::CtrlD, t0), Outcome::Edit);
+        assert_eq!(input.text, "b");
+    }
+
+    #[test]
+    fn alt_p_while_the_model_works_says_when_it_can() {
+        let mut input = busy(&[]);
+        let t0 = Instant::now();
+        assert_eq!(input.handle(Key::Model, t0), Outcome::Edit);
+        assert_eq!(input.flash_text(t0), Some(MODEL_LATER));
+        assert_eq!(input.flash_text(t0 + Duration::from_millis(2100)), None);
+    }
+
+    #[test]
+    fn up_on_an_empty_input_asks_for_the_last_queued_message_and_otherwise_walks_the_history() {
+        let mut input = busy(&["oops, not this"]);
+        assert_eq!(input.handle(Key::Up, Instant::now()), Outcome::TakeBack);
+        input.put("oops, not this");
+        assert_eq!((input.text.as_str(), input.at), ("oops, not this", 14));
+        input.text.clear();
+        input.at = 0;
+        input.queued.clear();
+        assert_eq!(input.handle(Key::Up, Instant::now()), Outcome::Edit);
+        assert_eq!(input.text, "sent before");
+    }
+
+    #[test]
+    fn messages_given_back_go_before_what_is_typed() {
+        let mut input = Input::new(vec![]);
+        keys(&mut input, "typed meanwhile");
+        input.give_back("and then this");
+        assert_eq!(input.text, "and then this\n\ntyped meanwhile");
+        assert_eq!(input.at, "and then this".len());
+        let mut empty = Input::new(vec![]);
+        keys(&mut empty, "  ");
+        empty.give_back("first\n\nsecond");
+        assert_eq!(empty.text, "first\n\nsecond");
+    }
+
+    #[test]
+    fn while_the_model_works_the_frame_shows_the_thread_the_queue_and_what_enter_does() {
+        let input = busy(&["first\nmore lines", "second"]);
+        let f = input_frame(&input, 80, &footer(), Instant::now());
+        let rows: Vec<String> = f.rows.iter().map(|r| plain(r)).collect();
+        assert_eq!(rows[0], " ┆");
+        assert_eq!(rows[1], ""); // the activity line, not ported yet
+        assert_eq!(rows[2], " │  ↳ first · at the next step");
+        assert_eq!(rows[3], " │  ↳ second · at the next step · ↑ takes it back");
+        assert_eq!(rows[4], "");
+        assert_eq!(rows[5], "─".repeat(80));
+        assert_eq!(rows[6], format!("› {BUSY_PLACEHOLDER}"));
+        assert!(rows[8].starts_with("  claude-opus-5-5 · high   enter queues a message"), "{}", rows[8]);
+        assert_eq!(f.cursor, (6, 2));
+        // where it does not fit the key is left out, and a long message is cut
+        let long = "x".repeat(60);
+        let f = input_frame(&busy(&[long.as_str()]), 40, &footer(), Instant::now());
+        assert_eq!(plain(&f.rows[2]), format!(" │  ↳ {}… · at the next step", "x".repeat(12)));
+        // between turns: one empty line above the input
+        assert_eq!(plain(&input_frame(&Input::new(vec![]), 80, &footer(), Instant::now()).rows[0]), "");
+    }
+
+    // ---- the full screen (tests/test_fullscreen.py) ------------------------------------------------------------ //
+
+    fn log_of(text: &str) -> ScreenLog {
+        let log = ScreenLog::default();
+        log.write(text);
+        log
+    }
+
+    #[test]
+    fn the_log_takes_what_is_written_as_a_terminal_would() {
+        let log = ScreenLog::default();
+        log.write("a");
+        log.write("b\nc\n");
+        assert_eq!(log.lines(), vec!["ab", "c", ""]);
+        assert_eq!(log.view(10), vec!["ab", "c"]); // the empty last line is where the next print goes
+        log.write("d");
+        assert_eq!(log.view(10), vec!["ab", "c", "d"]);
+    }
+
+    #[test]
+    fn the_pane_shows_the_newest_lines_that_fit() {
+        let log = log_of("1\n2\n3\n4\n5\n");
+        assert_eq!(log.view(3), vec!["3", "4", "5"]);
+        assert_eq!(log.view(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_log_line_shows_what_follows_its_last_carriage_return_without_osc_or_marks() {
+        let log = log_of("old\rnew \x1b]8;;http://x\x07link\x1b]8;;\x1b\\ \u{2064}text\u{2063}\n");
+        assert_eq!(log.view(1), vec!["new link text"]);
+    }
+
+    #[test]
+    fn the_log_writer_waits_for_the_end_of_a_split_character() {
+        let log = Arc::new(ScreenLog::default());
+        let mut w = LogWriter::new(log.clone());
+        let bytes = "é\n".as_bytes();
+        w.write_all(&bytes[..1]).unwrap();
+        assert_eq!(log.lines(), vec![""]);
+        w.write_all(&bytes[1..]).unwrap();
+        assert_eq!(log.lines(), vec!["é", ""]);
+        writeln!(w, "\x1b[2mdim\x1b[0m").unwrap();
+        assert_eq!(log.view(5), vec!["é", "\x1b[2mdim\x1b[0m"]);
+    }
+
+    fn small_frame() -> Frame {
+        Frame { rows: (0..4).map(|i| format!("f{i}")).collect(), cursor: (2, 3) }
+    }
+
+    #[test]
+    fn the_screen_has_the_log_above_the_frame_from_the_top_until_the_pane_is_full() {
+        let short = compose(&log_of("one\ntwo\n"), &small_frame(), 8);
+        assert_eq!(short.rows, vec!["one", "two", "", "", "f0", "f1", "f2", "f3"]);
+        assert_eq!(short.cursor, (6, 3));
+        let long = compose(&log_of("1\n2\n3\n4\n5\n6\n"), &small_frame(), 8);
+        assert_eq!(long.rows[..4], ["3", "4", "5", "6"]);
+        // a frame taller than the screen keeps its end, and the cursor stays on its row
+        let tall = compose(&log_of("1\n"), &small_frame(), 3);
+        assert_eq!(tall.rows, vec!["f1", "f2", "f3"]);
+        assert_eq!(tall.cursor, (1, 3));
+    }
+
+    #[test]
+    fn rows_are_cut_at_the_edge_keeping_their_colours_and_nothing_else_of_the_terminal() {
+        assert_eq!(clip("abcdef", 4), "abcd");
+        assert_eq!(clip("\x1b[1mab\x1b[0mcd", 3), "\x1b[1mab\x1b[0mc");
+        assert_eq!(clip("a\x1b[2Jb\x1b]0;title\x07c\x07d", 10), "abcd");
+        assert_eq!(clip("日本語", 5), "日本"); // a wide character that does not fit whole is left out
+        assert_eq!(clip("a\tb", 10), "a       b");
+    }
+
+    #[test]
+    fn leaving_writes_the_log_with_its_colours_closed_and_a_blank_line_after_it() {
+        let lines: Vec<String> = ["\x1b[1m › hi\x1b[0m", "x\rreply \u{2064}text", ""].map(String::from).to_vec();
+        assert_eq!(scrollback(&lines, 5000), "\x1b[1m › hi\x1b[0m\x1b[0m\nreply text\x1b[0m\n\x1b[0m\n");
+        assert_eq!(scrollback(&lines, 1), "\x1b[0m\n");
     }
 }
