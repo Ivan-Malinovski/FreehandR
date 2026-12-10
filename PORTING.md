@@ -55,6 +55,9 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `freehand trace --verify`, Python and Rust, on a Rust session | 2 of 2 requests rebuild exactly as sent |
 | `tool_specs("root")` and `DEFAULT_CONFIG` | equal to Python (run `cargo run -q --example dump_specs`, see AGENTS.md) |
 
+`scripts/parity.sh` repeats the list, export and trace checks with both programs on a copy of a whole Freehand
+home, and names every session whose output differs.
+
 ## File map
 
 | Python (`Upstream` branch) | Rust (`main` branch) |
