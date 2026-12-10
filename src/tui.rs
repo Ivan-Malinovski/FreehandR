@@ -402,10 +402,14 @@ pub struct Frame {
     pub cursor: (usize, usize),
 }
 
-/// The footer's text: the model (and its effort) on the left; the context used and the cost on the right.
+/// The footer under the input box, as Python's `InputArea.footer_parts` gives it: the model and its effort, the
+/// share of the context window the last request used, and what follows the bar.
 pub struct Footer {
     pub model: String,
-    pub right: String,
+    /// None before the first request.
+    pub level: Option<f64>,
+    /// Its parts joined by " · ": the cost, when there is one to show.
+    pub tail: String,
 }
 
 fn paint(code: &str, text: &str) -> String {
@@ -485,27 +489,127 @@ fn wrap(text: &str, at: usize, room: usize) -> (Vec<String>, (usize, usize)) {
     (rows, cursor)
 }
 
+/// Cells: a context bar shorter than this is a percentage instead (Python's `tui.BAR_MIN`).
+const BAR_MIN: usize = 8;
+
+/// How many cells the footer's bar gets in a footer this wide (0: no room for a bar): Python's `meter.bar_width`
+/// for its default bar, the wide line.
+fn bar_width(columns: usize) -> usize {
+    match columns {
+        0..72 => 0,
+        72..90 => 16,
+        90..100 => 24,
+        100..140 => 40,
+        _ => 48,
+    }
+}
+
+/// How many of *n* bar cells the share *level* fills, as Python's `meter.bar` draws a line: the fill ends on a
+/// whole cell, rounded half up, and from half a percent on any use at all shows one cell.
+fn bar_fill(level: f64, n: usize) -> usize {
+    let pct = level * 100.0;
+    let ke = pct / 100.0 * n as f64;
+    let whole = ke.floor();
+    let filled = whole as usize + usize::from(ke - whole >= 0.5);
+    filled.max(usize::from(pct >= 0.5)).min(n)
+}
+
+/// The footer's percentage for a share, as Python's `round(level * 100)` gives it: halves to the even neighbour.
+fn percent(level: f64) -> i64 {
+    (level * 100.0).round_ties_even() as i64
+}
+
+/// A run of the footer's text and the terminal code it is painted in ("" for none).
+type Piece = (&'static str, String);
+
+/// The footer row, as Python's `InputArea._footer` lays it out: the model and a hint on the left; the context and
+/// the cost on the right. A row too short for all of it first shortens the bar, then gives things up in this
+/// order: the bar (a percentage stays), the cost, the hint, the rest of the right side. Something just said (a
+/// flash) takes the hint's place and is never given up.
 fn footer_row(footer: &Footer, hint: &str, flash: bool, width: usize) -> String {
-    let model = format!("  {}", footer.model);
-    let right = if footer.right.is_empty() { String::new() } else { format!("{}  ", footer.right) };
-    let gap = "   ";
-    for (with_right, with_hint) in [(true, true), (false, true), (false, false)] {
-        let r = if with_right { right.as_str() } else { "" };
-        let used = width_of(&model) + if with_hint { width_of(gap) + width_of(hint) } else { 0 } + width_of(r);
-        if used < width {
-            let mut out = paint("2", &model);
-            if with_hint {
-                out += gap;
-                out += &if flash { paint("33", hint) } else { paint("2", hint) };
+    let parts: Vec<&str> = footer.tail.split(" · ").filter(|t| !t.is_empty()).collect();
+    let (cost, rest): (Vec<&str>, Vec<&str>) = parts.iter().partition(|t| t.contains('$'));
+    let hint_code = if flash { "33" } else { "2" };
+    let build = |n: usize, with_cost: bool, with_hint: bool, with_rest: bool| -> (Vec<Piece>, Vec<Piece>) {
+        let mut right: Vec<Piece> = vec![];
+        match footer.level {
+            Some(level) if n > 0 => {
+                let filled = bar_fill(level, n);
+                right.push(("2", "context ".into()));
+                right.push(("36", "━".repeat(filled)));
+                right.push(("2", "━".repeat(n - filled)));
+                right.push(("", " ".into()));
+                right.push(("2", format!("{:>3}%", percent(level))));
             }
-            out += &" ".repeat(width - used - 1);
-            return out + &paint("2", r);
+            Some(level) => right.push(("2", format!("{}% context", percent(level)))),
+            None => {}
+        }
+        for text in cost.iter().filter(|_| with_cost).chain(rest.iter().filter(|_| with_rest)) {
+            let lead = if right.is_empty() { "" } else { "   " };
+            right.push(("2", format!("{lead}{text}")));
+        }
+        right.push(("", "  ".into()));
+        let mut left: Vec<Piece> = vec![("2", format!("  {}", footer.model))];
+        if with_hint {
+            left.push(("", "   ".into()));
+            left.push((hint_code, hint.to_string()));
+        }
+        (left, right)
+    };
+    let size = |pieces: &[Piece]| pieces.iter().map(|(_, t)| width_of(t)).sum::<usize>();
+    let nominal = if footer.level.is_some() { bar_width(width) } else { 0 };
+    let tries = [
+        (true, true, true, true),
+        (false, true, true, true),
+        (false, false, true, true),
+        (false, false, flash, true),
+        (false, false, flash, false),
+    ];
+    for (bar, with_cost, with_hint, with_rest) in tries {
+        let n = if bar { nominal } else { 0 };
+        let (left, right) = build(n, with_cost, with_hint, with_rest);
+        let over = (size(&left) + size(&right) + 2) as isize - width as isize;
+        if over <= 0 {
+            return footer_line(left, right, width);
+        }
+        if n as isize - over >= BAR_MIN as isize {
+            let (left, right) = build(n - over as usize, with_cost, with_hint, with_rest);
+            return footer_line(left, right, width);
         }
     }
-    if flash {
-        return paint("33", &fit(&format!("  {hint}"), width.saturating_sub(1)));
+    // narrower still: what was just said, or the model
+    let left = if flash {
+        vec![("", "  ".to_string()), (hint_code, hint.to_string())]
+    } else {
+        vec![("2", format!("  {}", fit(&footer.model, width.saturating_sub(4).max(1))))]
+    };
+    footer_line(left, vec![], width)
+}
+
+/// The footer's two sides with the room between them, cut at the edge of the row as the full screen cuts it.
+fn footer_line(left: Vec<Piece>, right: Vec<Piece>, width: usize) -> String {
+    let used: usize = left.iter().chain(&right).map(|(_, t)| width_of(t)).sum();
+    let gap: Piece = ("", " ".repeat(width.saturating_sub(used)));
+    let mut out = String::new();
+    let mut room = width;
+    for (code, text) in left.into_iter().chain([gap]).chain(right) {
+        let mut kept = String::new();
+        let mut cut = false;
+        for c in text.chars() {
+            let (c, w) = cell(c);
+            if w > room {
+                cut = true;
+                break;
+            }
+            kept.push(c);
+            room -= w;
+        }
+        out += &if code.is_empty() { kept } else { paint(code, &kept) };
+        if cut {
+            break;
+        }
     }
-    paint("2", &fit(&model, width.saturating_sub(1)))
+    out
 }
 
 /// The shortcuts in as many columns as fit, filled down the columns so related keys stay together.
@@ -1023,7 +1127,7 @@ mod tests {
     }
 
     fn footer() -> Footer {
-        Footer { model: "claude-opus-5-5 · high".into(), right: "12% context · $0.40".into() }
+        Footer { model: "claude-opus-5-5 · high".into(), level: Some(0.12), tail: "$0.40".into() }
     }
 
     #[test]
@@ -1320,9 +1424,7 @@ mod tests {
         assert_eq!(rows[1], "─".repeat(80));
         assert_eq!(rows[2], "› hello");
         assert_eq!(rows[3], "─".repeat(80));
-        assert!(rows[4].starts_with("  claude-opus-5-5 · high   ? for shortcuts"), "{}", rows[4]);
-        assert!(rows[4].ends_with("12% context · $0.40  "), "{}", rows[4]);
-        assert_eq!(width_of(&rows[4]), 79);
+        assert_eq!(rows[4], expand("  claude-opus-5-5 · high   ? for shortcuts  context [13]  12%   $0.40  "));
         assert_eq!(f.cursor, (2, 7));
     }
 
@@ -1333,13 +1435,98 @@ mod tests {
         assert_eq!(f.cursor, (2, 2));
     }
 
+    /// *s* with `{n}` read as n spaces and `[n]` as n cells of the context bar.
+    fn expand(s: &str) -> String {
+        let re = regex::Regex::new(r"\{(\d+)\}|\[(\d+)\]").unwrap();
+        re.replace_all(s, |c: &regex::Captures| match (c.get(1), c.get(2)) {
+            (Some(n), _) => " ".repeat(n.as_str().parse().unwrap()),
+            (_, Some(n)) => "━".repeat(n.as_str().parse().unwrap()),
+            _ => unreachable!(),
+        })
+        .into_owned()
+    }
+
     #[test]
-    fn a_narrow_footer_gives_up_the_context_first_then_the_hint() {
-        let input = Input::new(vec![]);
-        let row = plain(&input_frame(&input, 45, &footer(), Instant::now()).rows[4]);
-        assert!(row.contains("? for shortcuts") && !row.contains("context"), "{row}");
-        let row = plain(&input_frame(&input, 30, &footer(), Instant::now()).rows[4]);
-        assert_eq!(row.trim_end(), "  claude-opus-5-5 · high");
+    fn the_footer_gives_things_up_in_the_order_python_does() {
+        // What Python's InputArea._footer drew for these footers (upstream 1abb49f), cut at the edge of the row: the
+        // width, the share of the context window, the cost, what was just said, and the row
+        let cases = [
+            (80, Some(0.12), "$0.40", None, "  claude-opus-5-5 · high   ? for shortcuts  context [13]  12%   $0.40  "),
+            (100, Some(0.002), "", None, "  claude-opus-5-5 · high   ? for shortcuts   context [40]   0%  "),
+            (120, None, "", None, "  claude-opus-5-5 · high   ? for shortcuts{78}"),
+            (45, Some(0.12), "$0.40", None, "  claude-opus-5-5 · high{8}12% context  "),
+            (30, Some(0.12), "$0.40", None, "  claude-opus-5-5 · high{6}"),
+            (
+                80,
+                Some(0.12),
+                "$0.40",
+                Some("Press Ctrl-C again to quit"),
+                "  claude-opus-5-5 · high   Press Ctrl-C again to quit{6}12% context   $0.40  ",
+            ),
+            (72, Some(1.0), "$12.34", None, "  claude-opus-5-5 · high   ? for shortcuts{7}100% context   $12.34  "),
+            (20, Some(0.12), "$0.40", None, "  claude-opus-5-5…  "),
+            (20, Some(0.12), "$0.40", Some("Press Ctrl-C again to quit"), "  Press Ctrl-C again"),
+            (100, Some(0.025), "", None, "  claude-opus-5-5 · high   ? for shortcuts   context [40]   2%  "),
+            (
+                140,
+                Some(0.5),
+                "$1.00",
+                None,
+                "  claude-opus-5-5 · high   ? for shortcuts{27}context [48]  50%   $1.00  ",
+            ),
+            (71, Some(0.3), "", None, "  claude-opus-5-5 · high   ? for shortcuts{16}30% context  "),
+            (60, None, "$0.40", None, "  claude-opus-5-5 · high   ? for shortcuts{11}$0.40  "),
+        ];
+        for (width, level, tail, flash, want) in cases {
+            let footer = Footer { model: "claude-opus-5-5 · high".into(), level, tail: tail.into() };
+            let row = plain(&footer_row(&footer, flash.unwrap_or("? for shortcuts"), flash.is_some(), width));
+            assert_eq!(row, expand(want), "width {width}, {level:?}, {tail:?}, {flash:?}");
+        }
+    }
+
+    #[test]
+    fn the_bar_and_its_percentage_are_drawn_as_python_draws_them() {
+        // (share, cells, cells filled), from Python's meter.footer for its default wide bar
+        for (level, n, filled) in [
+            (0.12, 13, 2),
+            (0.002, 40, 0),
+            (0.005, 40, 1),
+            (0.0125, 40, 1),
+            (0.025, 40, 1),
+            (0.5, 48, 24),
+            (1.0, 16, 16),
+            (0.0, 16, 0),
+            (0.49, 10, 5),
+            (0.04, 12, 1),
+            (0.99, 24, 24),
+            (0.3, 8, 2),
+            (0.03125, 16, 1),
+            (0.09375, 16, 2),
+            (0.15625, 16, 3),
+            (0.46875, 16, 8),
+            (0.53125, 16, 9),
+            (0.96875, 16, 16),
+            (0.0125, 40, 1),
+            (0.0375, 40, 2),
+            (0.0625, 40, 3),
+            (0.1875, 40, 8),
+            (0.5125, 40, 21),
+            (0.9875, 40, 40),
+            (0.0049, 40, 0),
+            (0.005, 40, 1),
+        ] {
+            assert_eq!(bar_fill(level, n), filled, "{level} of {n}");
+        }
+        // (columns, cells), from meter.bar_width
+        for (columns, cells) in
+            [(0, 0), (71, 0), (72, 16), (89, 16), (90, 24), (99, 24), (100, 40), (139, 40), (140, 48), (300, 48)]
+        {
+            assert_eq!(bar_width(columns), cells, "{columns}");
+        }
+        // (share, percentage), from Python's round(level * 100)
+        for (level, pct) in [(0.025, 2), (0.125, 12), (0.135, 14), (0.005, 0), (0.015, 2), (0.995, 100)] {
+            assert_eq!(percent(level), pct, "{level}");
+        }
     }
 
     #[test]

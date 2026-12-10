@@ -154,24 +154,23 @@ pub fn status_text(agent: &Agent) -> String {
     )
 }
 
-/// The footer under the input: "claude-opus-5-5 · high" on the left, "12% context · $0.40" on the right.
+/// The footer under the input, as Python's `ui.footer_parts` and `ui.context_share` give it: the model and its
+/// effort ("claude-opus-5-5 · high"), the share of the context window the last request used (None before the
+/// first one), and the cost once it reaches a cent.
 pub fn footer(agent: &Agent) -> crate::tui::Footer {
-    let effort = agent.cfg.get("reasoning_effort").map(py).unwrap_or_default();
-    let last = agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0);
-    let window = agent.cfg.get("context_window").and_then(Value::as_i64);
-    footer_text(&agent.model(), &effort, last, window, &cost_text(agent, false))
+    footer_of(&agent.cfg, &agent.meta)
 }
 
-fn footer_text(model: &str, effort: &str, last: i64, window: Option<i64>, cost: &str) -> crate::tui::Footer {
-    let model = if effort.is_empty() || effort == "None" { model.to_string() } else { format!("{model} · {effort}") };
-    let mut right = vec![];
-    if let Some(w) = window.filter(|w| *w > 0) {
-        right.push(format!("{:.0}% context", 100.0 * last as f64 / w as f64));
+fn footer_of(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> crate::tui::Footer {
+    let get = |k: &str| py(cfg.get(k).unwrap_or(&Value::Null));
+    let window = cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w != 0.0);
+    let used = meta.get("last_context_tokens").and_then(Value::as_f64).filter(|u| *u != 0.0);
+    let spent = meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+    crate::tui::Footer {
+        model: format!("{} · {}", get("model"), get("reasoning_effort")),
+        level: window.zip(used).map(|(w, u)| (u / w).min(1.0)),
+        tail: if spent >= 0.01 { cost_of(meta, false) } else { String::new() },
     }
-    if !cost.is_empty() {
-        right.push(cost.to_string());
-    }
-    crate::tui::Footer { model, right: right.join(" · ") }
 }
 
 /// `freehand -p --json`: one JSON object per line on stdout for what the agent does.
@@ -851,11 +850,66 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_names_the_model_and_effort_and_shows_context_and_cost() {
-        let f = footer_text("claude-opus-5-5", "high", 120_000, Some(1_000_000), "$0.40");
-        assert_eq!((f.model.as_str(), f.right.as_str()), ("claude-opus-5-5 · high", "12% context · $0.40"));
-        let f = footer_text("gpt-6.1-sol", "None", 0, None, "");
-        assert_eq!((f.model.as_str(), f.right.as_str()), ("gpt-6.1-sol", ""));
+    fn the_footer_shows_what_python_shows() {
+        // A session's config (over the defaults) and meta, and what Python's ui.footer_parts and ui.context_share
+        // returned for them (upstream 1abb49f): the model and effort, the share of the window, the cost
+        let cases = [
+            (
+                json!({"model": "claude-opus-5-5", "reasoning_effort": "high", "context_window": 1000000}),
+                json!({"last_context_tokens": 120000, "input_tokens": 1000, "cost_usd": 0.4}),
+                "claude-opus-5-5 · high",
+                Some(0.12),
+                "$0.40",
+            ),
+            (
+                json!({"model": "gpt-6.1-sol", "reasoning_effort": "high", "context_window": 500000}),
+                json!({"last_context_tokens": 1000, "input_tokens": 1000, "cost_usd": 0.004}),
+                "gpt-6.1-sol · high",
+                Some(0.002),
+                "",
+            ),
+            (
+                json!({"model": "gpt-6.1-sol", "reasoning_effort": "low", "context_window": null}),
+                json!({"last_context_tokens": 1000, "input_tokens": 1000, "cost_usd": 2.0}),
+                "gpt-6.1-sol · low",
+                None,
+                "$2.00",
+            ),
+            (
+                json!({"model": "m", "context_window": 1000}),
+                json!({"last_context_tokens": 5000, "input_tokens": 10, "cost_usd": 0.5, "auth": "chatgpt"}),
+                "m · high",
+                Some(1.0),
+                "≈$0.50",
+            ),
+            (
+                json!({"model": "m", "reasoning_effort": "none", "context_window": 1000}),
+                json!({"input_tokens": 0, "cost_usd": 0.0}),
+                "m · none",
+                None,
+                "",
+            ),
+            (
+                json!({"model": "m", "reasoning_effort": "max", "context_window": 1000}),
+                json!({"last_context_tokens": 10, "input_tokens": 10, "cost_usd": 0.02, "cost_known": false}),
+                "m · max",
+                Some(0.01),
+                "",
+            ),
+            (
+                json!({"model": "m", "reasoning_effort": null, "context_window": 0}),
+                json!({"last_context_tokens": 10, "cost_usd": 0.01, "input_tokens": 5}),
+                "m · None",
+                None,
+                "$0.01",
+            ),
+        ];
+        for (cfg, meta, model, level, tail) in cases {
+            let mut c = crate::runtime::agent::default_config();
+            c.extend(cfg.as_object().unwrap().clone());
+            let f = footer_of(&c, meta.as_object().unwrap());
+            assert_eq!((f.model.as_str(), f.level, f.tail.as_str()), (model, level, tail), "{cfg} {meta}");
+        }
     }
 
     #[test]
