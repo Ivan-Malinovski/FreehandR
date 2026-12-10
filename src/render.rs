@@ -9,7 +9,7 @@ use crate::pyjson;
 use crate::rich::{self, seg, under, Line, Seg};
 use crate::runtime::agent::Agent;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -112,7 +112,12 @@ pub fn viewed_note(viewed: &[Value]) -> String {
 }
 
 pub fn cost_text(agent: &Agent, long: bool) -> String {
-    let m = &agent.meta;
+    cost_of(&agent.meta, long)
+}
+
+/// What a session cost, from its meta: "$0.40", on a ChatGPT plan "≈$0.40" (with " at API prices" when *long*),
+/// and nothing when the price is unknown or no call has been made.
+fn cost_of(m: &Map<String, Value>, long: bool) -> String {
     let known = m.get("cost_known").map(|v| crate::util::truthy(Some(v))).unwrap_or(true);
     if !known || m.get("input_tokens").and_then(Value::as_i64).unwrap_or(0) == 0 {
         return String::new();
@@ -500,6 +505,13 @@ impl Renderer {
     }
 
     /// A note set apart from what came before, under the thread while a turn is open.
+    /// The line an interactive session leaves in the terminal when it ends, after a blank line, as the Python
+    /// full screen prints it below the conversation when it closes.
+    pub fn goodbye(&mut self, text: &str) {
+        self.close_line();
+        self.print(&[vec![], vec![seg(clean(text), "dim")]]);
+    }
+
     pub fn notice(&mut self, text: &str, style: &str) {
         self.close_line();
         self.gap("notice");
@@ -733,6 +745,22 @@ impl Renderer {
     }
 }
 
+/// The line left in the terminal when an interactive session ends: what it used, and how to come back to it
+/// (Python's `Interactive.goodbye`).
+pub fn goodbye_text(meta: &Map<String, Value>, session: &str) -> String {
+    let n = |k: &str| meta.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let mut parts = vec!["Session saved".to_string()];
+    if n("input_tokens") != 0.0 {
+        parts.push(format!("{} in · {} out", kfmt(n("input_tokens")), kfmt(n("output_tokens"))));
+    }
+    let cost = cost_of(meta, false);
+    if !cost.is_empty() {
+        parts.push(cost);
+    }
+    parts.push(format!("freehand -c resumes it here (or --resume {session})"));
+    parts.join(" · ")
+}
+
 /// The key a session signs with, named as /status lists the credentials: "NAME saved" or "NAME in the
 /// environment" ("" for none).
 pub fn key_text(env: &str) -> String {
@@ -828,6 +856,41 @@ mod tests {
         assert_eq!((f.model.as_str(), f.right.as_str()), ("claude-opus-5-5 · high", "12% context · $0.40"));
         let f = footer_text("gpt-6.1-sol", "None", 0, None, "");
         assert_eq!((f.model.as_str(), f.right.as_str()), ("gpt-6.1-sol", ""));
+    }
+
+    #[test]
+    fn the_goodbye_line_says_what_the_session_used() {
+        // What Python's Interactive.goodbye returned for the same meta (upstream 1abb49f).
+        let cases = [
+            (json!({"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}), ""),
+            (json!({"input_tokens": 1000, "output_tokens": 50, "cost_usd": 0.0}), " · 1.0K in · 50 out · $0.00"),
+            (
+                json!({"input_tokens": 2_500_000, "output_tokens": 12_345, "cost_usd": 3.456}),
+                " · 2.5M in · 12.3K out · $3.46",
+            ),
+            (
+                json!({"input_tokens": 999, "output_tokens": 1001, "cost_usd": 0.004, "auth": "chatgpt"}),
+                " · 999 in · 1.0K out · ≈$0.00",
+            ),
+            (
+                json!({"input_tokens": 48_200, "output_tokens": 0, "cost_usd": 1.0, "cost_known": false}),
+                " · 48.2K in · 0 out",
+            ),
+        ];
+        for (meta, used) in cases {
+            let want =
+                format!("Session saved{used} · freehand -c resumes it here (or --resume 20261211-000000-abcdef)");
+            assert_eq!(goodbye_text(meta.as_object().unwrap(), "20261211-000000-abcdef"), want);
+        }
+    }
+
+    #[test]
+    fn the_goodbye_is_set_apart_by_a_blank_line() {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.goodbye("Session saved · freehand -c resumes it here (or --resume x)");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "\nSession saved · freehand -c resumes it here (or --resume x)\n");
     }
 
     #[test]

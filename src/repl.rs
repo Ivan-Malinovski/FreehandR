@@ -270,6 +270,15 @@ impl Repl {
             }
         }
         let _ = tui::write_history(&history, &input.history, 1000);
+        let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut r = self.renderer.lock().unwrap();
+        if std::io::stdout().is_terminal() {
+            // what the session used and how to come back to it, below the conversation, where the Python full
+            // screen leaves it when it closes
+            r.goodbye(&render::goodbye_text(&self.agent.meta, &name));
+        } else {
+            r.notice("Session saved · freehand -c resumes it here", "dim");
+        }
         0
     }
 

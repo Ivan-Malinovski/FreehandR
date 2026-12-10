@@ -100,8 +100,10 @@ DROP = {"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NO_COLOR"}
 
 def masker(versions: set[str]):
     version = "|".join(re.escape(v) for v in sorted(versions, key=len, reverse=True))
+    # a session id, also one the terminal wrapped: that one keeps its line break, so the lines still pair up
+    session = r"\b" + "\n?".join([r"\d"] * 8 + ["-"] + [r"\d"] * 6 + ["-"] + ["[0-9a-f]"] * 6) + r"\b"
     rules = [(re.compile(p), r) for p, r in [
-        (r"\b\d{8}-\d{6}-[0-9a-f]{6}\b", "<session>"),
+        (session, lambda m: re.sub(r"[^\n]+", "<session>", m.group())),
         (r"127\.0\.0\.1:\d+", "127.0.0.1:<port>"),
         (r"\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?", "<time>"),
         (r"\b\d+(\.\d+)?(?=(ms|s)\b)", "<n>"),
