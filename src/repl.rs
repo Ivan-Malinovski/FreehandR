@@ -195,7 +195,12 @@ impl Repl {
         let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
         let provider = self.agent.provider.name();
-        let extra = if provider == crate::runtime::providers::RESPONSES { vec![] } else { vec![provider.to_string()] };
+        let mut extra =
+            if provider == crate::runtime::providers::RESPONSES { vec![] } else { vec![provider.to_string()] };
+        // how the session signs, without the link for managing a plan
+        let plan = render::plan_text(&self.agent);
+        let plan = plan.split(" · Manage").next().unwrap_or_default();
+        extra.push(plan.strip_prefix("Using ").unwrap_or(plan).to_string());
         let home = std::env::var("HOME").ok();
         let lines = [
             tui::about_line(&parts, &extra, room),

@@ -450,6 +450,78 @@ impl Renderer {
     }
 }
 
+/// The key a session signs with, named as /status lists the credentials: "NAME saved" or "NAME in the
+/// environment" ("" for none).
+pub fn key_text(env: &str) -> String {
+    if env.is_empty() {
+        String::new()
+    } else if std::env::var(env).is_ok_and(|v| !v.is_empty()) {
+        format!("{env} in the environment")
+    } else if crate::runtime::providers::api_key(env).is_some() {
+        format!("{env} saved")
+    } else {
+        String::new()
+    }
+}
+
+/// The `host:port` of an address as Python's `urlparse(...).netloc` reads it, or "the server" when it has none.
+pub fn netloc(api_base: &str) -> String {
+    let scheme = api_base.find("://").filter(|&i| {
+        let s = &api_base[..i];
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    let rest = scheme.map_or(api_base, |i| &api_base[i + 1..]);
+    let host = rest.strip_prefix("//").map(|r| &r[..r.find(['/', '?', '#']).unwrap_or(r.len())]).unwrap_or("");
+    if host.is_empty() {
+        "the server".into()
+    } else {
+        host.to_string()
+    }
+}
+
+/// How this session signs its requests: which credential, and the service when it is not the provider's own
+/// (a gateway). Its words match /status's list of credentials, so the two never seem to disagree.
+pub fn plan_text(agent: &Agent) -> String {
+    use crate::runtime::providers;
+    let cfg = |k: &str| agent.cfg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let provider = Some(cfg("provider")).filter(|p| !p.is_empty()).unwrap_or_else(|| providers::RESPONSES.into());
+    let env = cfg("api_key_env");
+    let base = cfg("api_base").trim_end_matches('/').to_string();
+    let own = providers::get(Some(&provider)).map(|p| p.api_base().trim_end_matches('/').to_string());
+    let own = own.unwrap_or_default();
+    let via = if !base.is_empty() && !own.is_empty() && base != own {
+        format!(" via {}", netloc(&base))
+    } else {
+        String::new()
+    };
+    let key = key_text(&env);
+    if provider == providers::ANTHROPIC {
+        return if key.is_empty() {
+            "Anthropic API · no key: freehand login anthropic".into()
+        } else {
+            format!("Anthropic API{via} · {key}")
+        };
+    }
+    if provider == providers::COPILOT {
+        return "Using GitHub Copilot subscription (official SDK)".into();
+    }
+    if provider == providers::CHAT {
+        let base = Some(cfg("api_base")).filter(|b| !b.is_empty()).unwrap_or_else(|| "set api_base".into());
+        return format!("{base} · {}", if key.is_empty() { "no API key" } else { &key });
+    }
+    let kind = agent.meta.get("auth").and_then(Value::as_str).unwrap_or("");
+    if kind == "chatgpt" || (kind.is_empty() && crate::runtime::agent::plan_signs(&agent.cfg)) {
+        format!("Using ChatGPT plan · Manage usage: {}", crate::runtime::auth::USAGE_URL)
+    } else if !key.is_empty() {
+        format!("Using {key}{via}")
+    } else if kind == "api_key" {
+        format!("Using an API key{via}")
+    } else {
+        "Not signed in: /login, or set OPENAI_API_KEY".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
