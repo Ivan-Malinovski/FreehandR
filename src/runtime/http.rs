@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -235,10 +235,21 @@ enum Msg {
     ReadFail(NetError),
 }
 
+/// What a read with a deadline gave (see Streamed::next_line_until).
+#[derive(Debug)]
+pub enum Next {
+    Line(Vec<u8>),
+    End,
+    /// The deadline passed first.
+    Late,
+}
+
 /// A response being read line by line, as it arrives.
 pub struct Streamed {
     pub content_type: String,
     pub retry_after: Option<f64>,
+    /// How long the service may stay silent: the socket read timeout (the stream_idle_timeout_ms setting).
+    pub idle: Duration,
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     done: bool,
@@ -247,18 +258,33 @@ pub struct Streamed {
 impl Streamed {
     /// The next line with its line ending, or None at the end of the body.
     pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
+        loop {
+            match self.next_line_until(Instant::now() + TICK)? {
+                Next::Line(l) => return Ok(Some(l)),
+                Next::End => return Ok(None),
+                Next::Late => continue,
+            }
+        }
+    }
+
+    /// The next line with its line ending, the end of the body, or Late when `deadline` passes before either.
+    pub fn next_line_until(&mut self, deadline: Instant) -> Result<Next, ReadError> {
         if self.done {
-            return Ok(None);
+            return Ok(Next::End);
         }
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(ReadError::Cancelled);
             }
-            match self.rx.recv_timeout(TICK) {
-                Ok(Msg::Line(l)) => return Ok(Some(l)),
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(Next::Late);
+            }
+            match self.rx.recv_timeout(left.min(TICK)) {
+                Ok(Msg::Line(l)) => return Ok(Next::Line(l)),
                 Ok(Msg::End) => {
                     self.done = true;
-                    return Ok(None);
+                    return Ok(Next::End);
                 }
                 Ok(Msg::ReadFail(n)) => {
                     self.done = true;
@@ -349,7 +375,7 @@ pub fn post_streamed(
         }
         match rx.recv_timeout(TICK) {
             Ok(Msg::Head { content_type, retry_after }) => {
-                return Ok(Streamed { content_type, retry_after, rx, cancel, done: false });
+                return Ok(Streamed { content_type, retry_after, idle, rx, cancel, done: false });
             }
             Ok(Msg::Fail(e)) => return Err(e),
             Ok(_) => continue,

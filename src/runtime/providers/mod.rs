@@ -10,12 +10,12 @@ pub mod chat;
 pub mod convert;
 pub mod responses;
 
-use super::http::{self, NetError, PostError, ReadError, Streamed};
+use super::http::{self, NetError, Next, PostError, ReadError, Streamed};
 use crate::pyjson;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const COPILOT: &str = "copilot";
 pub const RESPONSES: &str = "openai-responses";
@@ -240,11 +240,15 @@ pub fn host_of(api_base: &str) -> String {
 pub struct Sse<'a> {
     stream: &'a mut Streamed,
     ended: bool,
+    /// When the last part of the reply came, and how long the stream may go without one (see stall_timeout).
+    seen: Instant,
+    limit: Duration,
 }
 
 impl<'a> Sse<'a> {
     pub fn new(stream: &'a mut Streamed) -> Self {
-        Sse { stream, ended: false }
+        let limit = stall_timeout(stream.idle);
+        Sse { stream, ended: false, seen: Instant::now(), limit }
     }
 
     pub fn next_event(&mut self) -> Result<Option<(Option<String>, String)>, CallError> {
@@ -254,15 +258,24 @@ impl<'a> Sse<'a> {
         let mut event: Option<String> = None;
         let mut data: Vec<String> = vec![];
         loop {
-            let raw = match self.stream.next_line() {
-                Ok(Some(l)) => l,
-                Ok(None) => {
+            let next = match self.seen.checked_add(self.limit) {
+                Some(deadline) => self.stream.next_line_until(deadline),
+                // A limit too far off for the clock: only the socket timeout applies.
+                None => self.stream.next_line().map(|l| l.map_or(Next::End, Next::Line)),
+            };
+            let raw = match next {
+                Ok(Next::Line(l)) => l,
+                Ok(Next::End) => {
                     self.ended = true;
                     return Ok(if data.is_empty() { None } else { Some((event, data.join("\n"))) });
                 }
+                Ok(Next::Late) => return Err(CallError::StreamInterrupted(stalled_text(self.limit))),
                 Err(ReadError::Cancelled) => return Err(CallError::Cancelled),
                 Err(ReadError::Net(n)) => return Err(CallError::StreamInterrupted(interrupted_text(&n))),
             };
+            if reply_data(&raw) {
+                self.seen = Instant::now();
+            }
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
@@ -291,6 +304,34 @@ fn interrupted_text(n: &NetError) -> String {
         NetError::Timeout(_) => "the service did not answer in time".into(),
         _ => format!("the connection was cut before the reply was finished ({})", n.message()),
     }
+}
+
+// A model can be quiet for minutes while the service shows it is alive: Claude thinking with the thinking text omitted
+// sends nothing but pings until the block is signed, and a long tool argument is held back until it is whole. So a
+// connection with keep-alives gets several times the silent one's limit, enough for any reply, but not forever.
+pub const KEEPALIVE_GRACE: u32 = 4;
+
+/// How long a stream may carry keep-alives without any part of the reply. `idle` is the stream_idle_timeout_ms
+/// setting, the limit for a silent connection.
+pub fn stall_timeout(idle: Duration) -> Duration {
+    idle * KEEPALIVE_GRACE
+}
+
+/// Whether an SSE line is part of the reply: a `data:` line of anything but a ping or keepalive event. Any byte resets
+/// the socket timeout, so a service, or a proxy in front of it, that has stopped producing a reply can hold a stream
+/// open for hours with SSE comments and ping events. Only these lines move a stream's stall deadline.
+fn reply_data(line: &[u8]) -> bool {
+    static KEEPALIVE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let keepalive = KEEPALIVE.get_or_init(|| {
+        regex::bytes::Regex::new(r#"^data:(?-u:\s)*\{(?-u:\s)*"type"(?-u:\s)*:(?-u:\s)*"(?:ping|keepalive)""#).unwrap()
+    });
+    line.starts_with(b"data:") && !keepalive.is_match(line)
+}
+
+/// What a stream that carried only keep-alives for `limit` reports (Python: _connection_problem of a StreamStalled).
+fn stalled_text(limit: Duration) -> String {
+    let secs = super::agent::fmt_g(limit.as_secs_f64());
+    format!("the service did not answer in time (only keep-alives and no reply data for {secs} s)")
 }
 
 /// A non-streamed reply that came with HTTP 200: an "error" body is a StreamFailure, anything not `complete` an
@@ -375,6 +416,24 @@ pub fn with_header_retry(err: CallError, header: Option<f64>) -> CallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reply_data_moves_the_stall_deadline() {
+        // Python's test_only_reply_data_resets_the_stall_watch (upstream 036da27).
+        let body = concat!(
+            ": keep-alive\n\n",
+            "event: ping\ndata: {\"type\": \"ping\"}\n\n",
+            "event: keepalive\ndata: {\"type\": \"keepalive\", \"sequence_number\": 1}\n\n",
+            "event: message\nretry: 5\n\n",
+            "data: {\"type\": \"response.created\"}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let data: Vec<&str> = body.split_inclusive('\n').filter(|l| reply_data(l.as_bytes())).collect();
+        assert_eq!(data, ["data: {\"type\": \"response.created\"}\n", "data: [DONE]\n"]);
+        assert_eq!(stall_timeout(Duration::from_secs(300)), Duration::from_secs(1200));
+        let text = "the service did not answer in time (only keep-alives and no reply data for 60 s)";
+        assert_eq!(stalled_text(Duration::from_secs(60)), text);
+    }
 
     #[test]
     fn deployment_names() {
