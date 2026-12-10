@@ -1714,4 +1714,30 @@ mod tests {
             assert!(!untrusted.contains("Use tabs.") && !untrusted.contains("<skills>"));
         });
     }
+
+    #[test]
+    fn export_splits_lines_where_python_does() {
+        // Python reads the journal and a command's output with str.splitlines(), which also ends a line at a
+        // lone \r, \x0c or U+2028. A raw U+2028 cuts its journal line in two, so Python's export leaves it out.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("20261211-000000-abcdef");
+        std::fs::create_dir_all(d.join("log/outputs")).unwrap();
+        let out = d.join("log/outputs/t001_c1.txt");
+        std::fs::write(&out, "$ printf demo\none\rtwo\x0cthree\r\nfour\r").unwrap();
+        let journal = format!(
+            "{{\"ts\": 1.0, \"turn\": 1, \"kind\": \"user\", \"text\": \"split\u{2028}me\"}}\n\
+             {{\"ts\": 1.5, \"turn\": 1, \"kind\": \"user\", \"text\": \"hello\"}}\n\
+             {{\"ts\": 2.0, \"turn\": 1, \"kind\": \"tool_call\", \"tool\": \"bash\", \"args\": {args}}}\n\
+             {{\"ts\": 3.0, \"turn\": 1, \"kind\": \"tool_result\", \"tool\": \"bash\", \"exit_code\": 0, \
+             \"killed\": false, \"duration_s\": 0.1, \"chars\": 25, \"output\": {out}}}\n",
+            args = Value::from("{\"command\": \"printf demo\"}"),
+            out = Value::from(out.to_str().unwrap()),
+        );
+        std::fs::write(d.join("log/journal.jsonl"), journal).unwrap();
+        // Both expected texts are what Python's export_markdown printed for this session.
+        let head = "# 20261211-000000-abcdef\n\nFreehand session `20261211-000000-abcdef` · None · openai-responses \
+                    None · started None\n\n## You\n\nhello\n\n````console\n$ printf demo\n";
+        assert_eq!(export_markdown(&d, 2), format!("{head}one\n… 2 lines …\nfour\n[exit 0, 0.1s]\n````\n"));
+        assert_eq!(export_markdown(&d, 60), format!("{head}one\ntwo\nthree\nfour\n[exit 0, 0.1s]\n````\n"));
+    }
 }
