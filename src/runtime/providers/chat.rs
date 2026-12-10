@@ -949,6 +949,34 @@ mod tests {
     }
 
     #[test]
+    fn responses_text_parts_are_normalized_on_the_wire() {
+        // Python's test of the same name (upstream 7011bcc). The transcript keeps its parts as they are.
+        let url = "data:image/png;base64,\
+            iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=";
+        let items = vec![json!({"role": "user", "content": [
+            {"type": "input_text", "text": "渲染检查：手册首屏截图"},
+            {"type": "input_image", "image_url": url}]})];
+        let original = items.clone();
+        let cfg = json!({"model": "deepseek-v4-pro"}).as_object().unwrap().clone();
+        let (mut ends, mut no_stream_options) = (vec![], false);
+        let req = Request {
+            cfg: &cfg,
+            prompt: "test",
+            items: &items,
+            tools: &[],
+            session_id: "s",
+            request_ends: &mut ends,
+            no_stream_options: &mut no_stream_options,
+        };
+        let body = Chat.body(&req);
+        let want = json!({"role": "user", "content": [
+            {"type": "text", "text": "渲染检查：手册首屏截图"},
+            {"type": "image_url", "image_url": {"url": url}}]});
+        assert_eq!(body["messages"].as_array().unwrap()[1..].to_vec(), vec![want]);
+        assert_eq!(items, original);
+    }
+
+    #[test]
     fn normalize_nested_image_url() {
         let items =
             vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"image_url": {"url": "data:x",

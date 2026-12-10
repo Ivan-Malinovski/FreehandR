@@ -605,3 +605,61 @@ fn the_fallback_summarizes_once_on_overflow_then_retries() {
     assert_eq!(a.run_turn(true).unwrap().0, "context_full");
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
+
+const IMAGE_URL: &str = "data:image/png;base64,\
+    iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=";
+
+/// A Chat Completions stream that answers with text.
+fn chat_text(text: &str) -> Reply {
+    let chunk = json!({"model": "m", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]});
+    Reply::Sse(sse(&[chunk]) + "data: [DONE]\n\n")
+}
+
+#[test]
+fn a_422_naming_a_message_restores_the_last_accepted_transcript() {
+    // Python's test_422_missing_tool_call_id_restores_last_accepted_transcript (upstream 7011bcc). Here the edit is
+    // written between turns, as in an_edited_transcript_is_adopted_before_the_next_call.
+    let rejection = "Failed to deserialize the JSON body into the target type: messages[121]: missing field \
+        `tool_call_id` at line 1 column 153954";
+    let fake = serve(vec![
+        chat_text("first"),
+        Reply::Status(422, json!({"error": {"message": rejection}}).to_string()),
+        chat_text("recovered"),
+    ]);
+    let (_tmp, root) = session(&fake, json!({"model": "fake", "provider": "openai-chat", "max_turns": null}), "t");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("hello", vec![], true).unwrap(), ("replied".to_string(), "first".to_string()));
+    let mut items = transcript(&root);
+    items.push(json!({"role": "tool", "content": "result without an id"}));
+    std::fs::write(root.join("transcript.json"), json!({"items": items}).to_string()).unwrap();
+    assert_eq!(a.submit("again", vec![], true).unwrap(), ("replied".to_string(), "recovered".to_string()));
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".state/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["transcript_edit_pending"], false);
+    assert!(!transcript(&root).iter().any(|i| i["role"] == "tool" && i.get("tool_call_id").is_none()));
+    assert_eq!(journal_kinds(&root).iter().filter(|k| *k == "transcript_revert").count(), 1);
+    assert!(reqs[2].body["messages"].to_string().contains("HTTP 422"));
+}
+
+#[test]
+fn a_schema_error_naming_image_url_is_not_an_image_rejection() {
+    // Python's test of the same name (upstream 7011bcc).
+    let message = "Failed to deserialize the JSON body into the target type: messages[1]: unknown variant \
+        `input_text`, expected one of `text`, `image_url`, `file`";
+    let error = || Reply::Status(422, json!({"error": {"message": message}}).to_string());
+    let fake = serve(vec![error(), error(), error()]);
+    let (_tmp, root) = session(&fake, json!({"model": "fake", "provider": "openai-chat", "max_turns": 5}), "t");
+    let image = json!({"type": "image_url", "image_url": {"url": IMAGE_URL}});
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items.push(json!({"role": "user", "content": [{"type": "text", "text": "Keep the investigation."}, image]}));
+    a.save_transcript(true).unwrap();
+    a.save_meta();
+    assert_eq!(a.run().unwrap(), 1);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    let items = transcript(&root);
+    assert!(items.iter().filter_map(|i| i["content"].as_array()).flatten().any(|p| *p == image));
+    assert!(!journal_kinds(&root).contains(&"image_strip".to_string()));
+}

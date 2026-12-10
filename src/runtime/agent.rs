@@ -2488,6 +2488,27 @@ mod tests {
     }
 
     #[test]
+    fn a_422_reverts_an_edit_only_when_it_names_a_message() {
+        // The cases of Python's test_422_recovery_is_bounded_and_unrelated_errors_do_not_revert, and the error of
+        // test_422_missing_tool_call_id_restores_last_accepted_transcript (upstream 7011bcc).
+        let missing_url = "Failed to deserialize the JSON body into the target type: messages[1].content: missing \
+            field `url`";
+        let missing_id = "Failed to deserialize the JSON body into the target type: messages[121]: missing field \
+            `tool_call_id` at line 1 column 153954";
+        for (message, reverts) in [
+            ("tools[0]: missing field `name`", false),
+            ("reasoning_effort: invalid value", false),
+            ("messages[1].content: exceeds the service size limit", false),
+            ("messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`", true),
+            (missing_url, true),
+            (missing_id, true),
+        ] {
+            let body = json!({"error": {"message": message}}).to_string();
+            assert_eq!(ModelError::new(422, &body).rejects_transcript_edit(), reverts, "{message}");
+        }
+    }
+
+    #[test]
     fn edits_rejected_by_the_api() {
         assert!(ModelError::new(400, "x").rejects_transcript_edit());
         let m = ModelError::new(422, r#"{"detail": "messages[3].content: missing field `text`"}"#);
