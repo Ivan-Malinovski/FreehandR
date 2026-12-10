@@ -58,6 +58,9 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 `scripts/parity.sh` repeats the list, export and trace checks with both programs on a copy of a whole Freehand
 home, and names every session whose output differs.
 
+`scripts/tui_parity.py` does the same for the terminal: it runs both programs in tmux with a fake model server,
+types the same keys into both and compares the screens. Its docstring says how to run it.
+
 ## File map
 
 | Python (`Upstream` branch) | Rust (`main` branch) |

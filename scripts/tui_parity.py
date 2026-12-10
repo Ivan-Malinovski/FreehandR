@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Compare what the Rust and the Python Freehand show in a terminal.
+
+Each scenario runs one program, then the other, in a pane of a private tmux server (other tmux sessions are not
+touched). Both runs use a fresh home in the same directories, a fake Responses API and the same keys, and the
+screen is captured at named points. Captures are compared after masking what changes between any two runs:
+durations, ports, session ids, dates and the version. Run it with the Python Freehand's interpreter, which supplies
+the fake server (tests/fakes.py) and writes the settings:
+
+    $FREEHAND_PY/.venv/bin/python scripts/tui_parity.py [-o DIR] [SCENARIO ...]
+
+FREEHAND_PY is the Python checkout (default ../FreeHand). FREEHAND_PY_BIN and FREEHAND_RS_BIN override the two
+programs (default: the checkout's .venv/bin/freehand and target/release/freehand). Captures stay in DIR (default: a
+new temporary directory) as SCENARIO/SHOT.SIDE.txt, the text plus a last line with the pane state (alternate
+screen, cursor, mouse, line wrap), and SHOT.SIDE.ansi with colours. Exit status 1: at least one capture differs.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PY_CHECKOUT = Path(os.environ.get("FREEHAND_PY") or ROOT.parent / "FreeHand").resolve()
+sys.path.insert(0, str(PY_CHECKOUT / "tests"))
+import freehand  # noqa: E402
+from fakes import FakeResponses, say  # noqa: E402
+
+PROGRAMS = {
+    "py": os.environ.get("FREEHAND_PY_BIN") or str(PY_CHECKOUT / ".venv/bin/freehand"),
+    "rs": os.environ.get("FREEHAND_RS_BIN") or str(ROOT / "target/release/freehand"),
+}
+WAIT_S = 10.0
+HELLO = "hello " * 60
+
+# A step is ("type", text), ("key", tmux key name, ...), ("wait", regex the screen must show), ("shot", name: the
+# screen once it holds still) or ("exit", name: everything left once the program ended, scrollback included).
+SCENARIOS: dict[str, dict] = {
+    # tests/test_fullscreen.py: test_quitting_gives_the_terminal_back_as_it_was
+    "turn": dict(size=(100, 30), key=True, replies=[[say(HELLO)]], steps=[
+        ("wait", r"Ask anything"), ("shot", "idle"),
+        ("type", "hi"), ("shot", "typed"),
+        ("key", "Enter"), ("wait", r"Worked for"), ("shot", "replied"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    "menus": dict(size=(100, 30), key=True, replies=[], steps=[
+        ("wait", r"Ask anything"),
+        ("type", "/"), ("shot", "commands"), ("key", "BSpace"),
+        ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    # tests/test_fullscreen.py: test_shortcuts_can_be_paged_in_a_small_terminal
+    "small-shortcuts": dict(size=(40, 12), settings={"auth": "none", "api_base": "http://127.0.0.1:1"}, steps=[
+        ("wait", r"Ask anything"), ("type", "?"), ("wait", r"1/3"), ("shot", "page1"),
+        ("key", "PageDown"), ("wait", r"2/3"), ("shot", "page2"),
+        ("key", "Down"), ("wait", r"3/3"), ("shot", "page3"),
+        ("key", "Escape"), ("key", "C-d"), ("exit", "exit"),
+    ]),
+    # tests/test_fullscreen.py: test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel
+    "small-setup": dict(size=(40, 12), steps=[
+        ("wait", r"Set up Freehand"), ("shot", "setup"),
+        ("key", "Down", "Down", "Down"), ("wait", r"Another service"), ("shot", "last-choice"),
+        ("key", "Escape"), ("wait", r"Ask anything"), ("shot", "cancelled"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+}
+
+TMUX_CONF = """\
+set -g default-shell /bin/sh
+set -g default-terminal xterm-256color
+set -g status off
+set -g escape-time 0
+set -g history-limit 50000
+set -wg remain-on-exit on
+"""
+# What the program left the terminal in, beside the text.
+STATE = ("alternate #{alternate_on}, cursor #{cursor_x},#{cursor_y} shown #{cursor_flag}, "
+         "mouse #{mouse_any_flag}#{mouse_button_flag}#{mouse_standard_flag}#{mouse_sgr_flag}, wrap #{wrap_flag}")
+SETUP = """\
+import json, sys
+from pathlib import Path
+from freehand import session
+for key, value in json.loads(sys.argv[1]).items():
+    session.save_setting(key, value)
+session.set_trust(Path(sys.argv[2]), True)
+"""
+DEAD = re.compile(r"(?m)^.*Pane is dead.*\n?")
+DROP = {"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NO_COLOR"}
+
+
+def masker(versions: set[str]):
+    version = "|".join(re.escape(v) for v in sorted(versions, key=len, reverse=True))
+    rules = [(re.compile(p), r) for p, r in [
+        (r"\b\d{8}-\d{6}-[0-9a-f]{6}\b", "<session>"),
+        (r"127\.0\.0\.1:\d+", "127.0.0.1:<port>"),
+        (r"\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?", "<time>"),
+        (r"\b\d+(\.\d+)?(?=(ms|s)\b)", "<n>"),
+        (rf"(?<![\w.])v?({version})(-r\d+)?( \(Rust\))?", "<version>"),
+    ]]
+
+    def mask(text: str) -> str:
+        for pattern, repl in rules:
+            text = pattern.sub(repl, text)
+        return text
+    return mask
+
+
+def environment(home: Path, freehand_home: Path) -> dict[str, str]:
+    """The person's environment around a fresh home, without credentials, Freehand variables or tmux."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.endswith("_API_KEY") and not k.startswith(("FREEHAND_", "TMUX")) and k not in DROP}
+    env.update(HOME=str(home), FREEHAND_HOME=str(freehand_home), LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8",
+               COLORTERM="truecolor")
+    return env
+
+
+def wait(check, seconds: float = WAIT_S) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.05)
+    return bool(check())
+
+
+class Pane:
+    """One program in a detached tmux pane of its own server."""
+
+    def __init__(self, conf: Path, env: dict[str, str], cwd: Path, argv: list[str], size: tuple[int, int]):
+        self.tmux = ["tmux", "-L", f"fh-tui-parity-{os.getpid()}", "-f", str(conf)]
+        self.env = env
+        cols, rows = size
+        self.run("new-session", "-d", "-s", "fh", "-x", str(cols), "-y", str(rows), "-c", str(cwd),
+                 " ".join(shlex.quote(a) for a in argv))
+        self.socket = Path(self.show("#{socket_path}"))
+
+    def run(self, *args: str) -> str:
+        return subprocess.run([*self.tmux, *args], env=self.env, capture_output=True, text=True, check=True).stdout
+
+    def screen(self, history: bool = False, ansi: bool = False) -> str:
+        args = ["capture-pane", "-p", "-t", "fh"] + (["-e"] if ansi else [])
+        return DEAD.sub("", self.run(*args, *(["-S", "-", "-E", "-"] if history else [])))
+
+    def show(self, fmt: str) -> str:
+        return self.run("display-message", "-p", "-t", "fh", fmt).strip()
+
+    def shot(self, mask, settle: bool = False, history: bool = False) -> tuple[str, str]:
+        text, still = self.settle(mask) if settle else (mask(self.screen(history)), True)
+        state = self.show(STATE) + ("" if still else ", still changing")
+        return f"{text}[{state}]\n", mask(self.screen(history, ansi=True))
+
+    def settle(self, mask, seconds: float = 4.0, still: float = 0.5) -> tuple[str, bool]:
+        end, last, since = time.monotonic() + seconds, None, time.monotonic()
+        while time.monotonic() < end:
+            now = mask(self.screen())
+            if now != last:
+                last, since = now, time.monotonic()
+            elif time.monotonic() - since >= still:
+                return now, True
+            time.sleep(0.1)
+        return last or "", False
+
+    def close(self) -> None:
+        subprocess.run([*self.tmux, "kill-server"], env=self.env, capture_output=True)
+        self.socket.unlink(missing_ok=True)  # tmux leaves the socket file behind
+
+
+class Run:
+    def __init__(self) -> None:
+        self.shots: dict[str, tuple[str, str]] = {}
+        self.notes: list[str] = []
+
+
+def run(side: str, scenario: dict, base: Path, mask) -> Run:
+    """Run one program through a scenario in base, emptied first so that both programs see the same paths."""
+    shutil.rmtree(base, ignore_errors=True)
+    home, freehand_home, work = base / "home", base / "freehand-home", base / "work"
+    for d in (home, freehand_home, work):
+        d.mkdir(parents=True)
+    srv = FakeResponses(scenario["replies"]) if "replies" in scenario else None
+    settings = {"theme": "dark", "session_titles": "off", **scenario.get("settings", {})}
+    if srv:
+        settings["api_base"] = srv.url
+    env = environment(home, freehand_home)
+    subprocess.run([sys.executable, "-c", SETUP, json.dumps(settings), str(work)], env=env, check=True)
+    if scenario.get("key"):
+        env["OPENAI_API_KEY"] = "sk-test"
+    conf = base / "tmux.conf"
+    conf.write_text(TMUX_CONF)
+    result = Run()
+    pane = Pane(conf, env, work, [PROGRAMS[side], *scenario.get("argv", [])], scenario["size"])
+    try:
+        for kind, *args in scenario["steps"]:
+            if kind == "type":
+                pane.run("send-keys", "-t", "fh", "-l", args[0])
+            elif kind == "key":
+                pane.run("send-keys", "-t", "fh", *args)
+            elif kind == "wait" and not wait(lambda: re.search(args[0], pane.screen())):
+                result.notes.append(f"timed out waiting for {args[0]!r}")
+                result.shots["timeout"] = pane.shot(mask)
+                break
+            elif kind == "shot":
+                result.shots[args[0]] = pane.shot(mask, settle=True)
+            elif kind == "exit":
+                if not wait(lambda: pane.show("#{pane_dead}") == "1"):
+                    result.notes.append("still running")
+                    result.shots["timeout"] = pane.shot(mask)
+                    break
+                status = pane.show("#{pane_dead_status}")
+                result.notes.append(f"exit {status}")
+                result.shots[args[0]] = pane.shot(mask, history=True)
+    finally:
+        pane.close()
+        if srv:
+            result.notes.append(f"{len(srv.requests)} requests")
+            srv.close()
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compare the screens of the Rust and the Python Freehand.")
+    parser.add_argument("-o", "--out", type=Path, help="where the captures go (default: a new temporary directory)")
+    parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help=f"default: all of {', '.join(SCENARIOS)}")
+    args = parser.parse_args()
+    unknown = [n for n in args.scenarios if n not in SCENARIOS]
+    if unknown:
+        parser.error(f"unknown scenario {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
+    for side, program in PROGRAMS.items():
+        if not os.access(program, os.X_OK):
+            print(f"{side}: {program} is not a program (set FREEHAND_{side.upper()}_BIN)", file=sys.stderr)
+            return 2
+    if not shutil.which("tmux"):
+        print("tmux is missing", file=sys.stderr)
+        return 2
+    out = (args.out or Path(tempfile.mkdtemp(prefix="fh-tui-parity-"))).resolve()
+    scratch = Path(tempfile.mkdtemp(prefix="fh-tui-run-")).resolve()
+    rs_version = re.search(r'(?m)^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
+    mask = masker({freehand.__version__, rs_version.split("-r")[0]})
+    differing = shots = lines = 0
+    try:
+        for name in args.scenarios or SCENARIOS:
+            runs = {side: run(side, SCENARIOS[name], scratch / "run", mask) for side in PROGRAMS}
+            folder = out / name
+            folder.mkdir(parents=True, exist_ok=True)
+            print(f"== {name}: " + "; ".join(f"{side} {', '.join(r.notes)}" for side, r in runs.items()))
+            for shot in dict.fromkeys([*runs["py"].shots, *runs["rs"].shots]):
+                shots += 1
+                texts = {}
+                for side, r in runs.items():
+                    if shot in r.shots:
+                        text, ansi = r.shots[shot]
+                        (folder / f"{shot}.{side}.txt").write_text(text)
+                        (folder / f"{shot}.{side}.ansi").write_text(ansi)
+                        texts[side] = text
+                if texts.get("py") == texts.get("rs"):
+                    print(f"  {shot:<12} same")
+                    continue
+                differing += 1
+                if len(texts) == 1:
+                    side, text = next(iter(texts.items()))
+                    lines += len(text.splitlines())
+                    print(f"  {shot:<12} only {side}")
+                    continue
+                a, b = texts["py"].splitlines(), texts["rs"].splitlines()
+                diff = difflib.unified_diff(a, b, "py", "rs", lineterm="")
+                (folder / f"{shot}.diff").write_text("\n".join(diff) + "\n")
+                changed = sum(x != y for x, y in itertools.zip_longest(a, b))
+                lines += changed
+                print(f"  {shot:<12} differs in {changed} of {max(len(a), len(b))} lines")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print(f"{differing} of {shots} captures differ, in {lines} lines; captures: {out}")
+    return 1 if differing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
