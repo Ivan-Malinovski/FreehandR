@@ -381,7 +381,9 @@ impl ModelError {
             // Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
             static A: OnceLock<Regex> = OnceLock::new();
             static B: OnceLock<Regex> = OnceLock::new();
-            return regex(&A, r"(?i)\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b").is_match(&message)
+            // The Python pattern ends in the lookahead (?=\s|:|$), which the regex crate lacks. A plain group
+            // gives the same is_match result.
+            return regex(&A, r"(?i)\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?:\s|:|$)").is_match(&message)
                 && regex(&B, r"(?i)\b(?:missing field|invalid type|unknown variant|unknown field)\b")
                     .is_match(&message);
         }
@@ -2208,7 +2210,7 @@ because waiting does not start a server"),
                         continue;
                     }
                     let image_rejected = ((exc.status == 400 || exc.status == 422)
-                        && regex(&IMG, r"(?i)image|vision|multimodal").is_match(&exc.body))
+                        && regex(&IMG, r"(?i)\b(?:image|vision|multimodal)\b").is_match(&exc.body))
                         || (exc.status == 200 && image_input_error(&exc.body));
                     if image_rejected && self.provider.strip_images(&mut self.items) > 0 {
                         // A rejected image part poisons every later request: drop the attachments and keep going.
