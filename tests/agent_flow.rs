@@ -6,7 +6,10 @@ mod common;
 use common::*;
 use freehand::runtime::agent::{Agent, TurnError, NO_RESULT};
 use serde_json::{json, Value};
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// A session directory with the given config (api_base, key variable and workdir filled in).
@@ -662,4 +665,142 @@ fn a_schema_error_naming_image_url_is_not_an_image_rejection() {
     let items = transcript(&root);
     assert!(items.iter().filter_map(|i| i["content"].as_array()).flatten().any(|p| *p == image));
     assert!(!journal_kinds(&root).contains(&"image_strip".to_string()));
+}
+
+// A stream that carries only keep-alives is as stalled as a silent one (Python's tests/test_stream_stall.py, upstream
+// 036da27). The socket timeout counts bytes, and a service, or a proxy in front of it, that has stopped producing a
+// reply can go on sending SSE comments or ping events for hours. Each one used to reset the timeout, so the call
+// neither failed nor was retried. Python's WebSocket case has no counterpart here: this port streams over HTTP only.
+
+const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+const COMMENT: &str = ": keep-alive\n\n";
+const SERVER_GIVES_UP: Duration = Duration::from_secs(8);
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+fn event(name: &str, data: Value) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
+}
+
+/// An event stream that starts with `head` and then carries only `beat`, every 20 ms, until the client hangs up or,
+/// when it never does, for SERVER_GIVES_UP. The receiver learns whether the client hung up.
+fn stall(head: &str, beat: &str) -> (Reply, mpsc::Receiver<bool>) {
+    let (tx, rx) = mpsc::channel();
+    let (head, beat) = (format!("{SSE_HEAD}{head}"), beat.to_string());
+    let reply = Reply::Raw(Box::new(move |s: &mut TcpStream| {
+        let end = Instant::now() + SERVER_GIVES_UP;
+        let mut hung_up = s.write_all(head.as_bytes()).is_err();
+        while !hung_up && Instant::now() < end {
+            hung_up = s.write_all(beat.as_bytes()).and_then(|()| s.flush()).is_err();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = tx.send(hung_up);
+    }));
+    (reply, rx)
+}
+
+/// The first request is answered with `head` and then only `beat`, the retry with `done`. With stream_idle_timeout_ms
+/// at 300, the client gives up on the keep-alives after 1.2 s (four times as long), retries, and keeps only the reply
+/// that finished.
+fn keepalives_only_are_retried(mut config: Value, head: &str, beat: &str, done: Reply) {
+    let (reply, hung_up) = stall(head, beat);
+    let fake = serve(vec![reply, done]);
+    config["stream_idle_timeout_ms"] = json!(300);
+    if config["provider"] == "anthropic" {
+        config["api_base"] = json!(fake.base);
+    }
+    let (_tmp, root) = session(&fake, config, "t");
+    let (tx, observed) = mpsc::channel();
+    let mut a = agent(&root);
+    a.observer = Some(Box::new(move |kind: &str, data: &Value| {
+        if kind == "retry" {
+            let _ = tx.send(data.clone());
+        }
+    }));
+    assert_eq!(a.run().unwrap(), 0);
+    let log = std::fs::read_to_string(root.join("log/harness.log")).unwrap();
+    assert!(log.contains("(stream retry 1)"), "{log}");
+    let gave_up = hung_up.recv_timeout(SERVER_GIVES_UP + Duration::from_secs(2));
+    assert_eq!(gave_up, Ok(true), "the client waited on keep-alives until the server stopped sending them");
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    let items = Value::Array(transcript(&root)).to_string();
+    assert!(items.contains("done") && !items.contains("half a "), "{items}");
+    let retries: Vec<Value> = observed.try_iter().collect();
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    assert_eq!((&retries[0]["layer"], &retries[0]["attempt"]), (&json!("stream"), &json!(1)));
+    let detail = "the service did not answer in time (only keep-alives and no reply data for 1.2 s)";
+    assert_eq!(retries[0]["detail"], detail);
+}
+
+fn anthropic_head() -> String {
+    let message = json!({"id": "msg_0", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}});
+    event("message_start", json!({"type": "message_start", "message": message}))
+}
+
+fn responses_head() -> String {
+    event("response.created", json!({"type": "response.created", "response": {"id": "resp_0"}}))
+}
+
+#[test]
+fn keepalives_only_anthropic_ping() {
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic"});
+    let done = anthropic_reply(&[json!({"type": "text", "text": "done"})], "end_turn");
+    keepalives_only_are_retried(config, &anthropic_head(), PING, done);
+}
+
+#[test]
+fn keepalives_only_anthropic_comment() {
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic"});
+    let done = anthropic_reply(&[json!({"type": "text", "text": "done"})], "end_turn");
+    keepalives_only_are_retried(config, &anthropic_head(), COMMENT, done);
+}
+
+#[test]
+fn keepalives_only_chat_comment() {
+    let half = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "half a "}}]});
+    let config = json!({"model": "some/model", "provider": "openai-chat"});
+    keepalives_only_are_retried(config, &format!("data: {half}\n\n"), COMMENT, chat_text("done"));
+}
+
+#[test]
+fn keepalives_only_responses_comment() {
+    keepalives_only_are_retried(json!({"model": "gpt-6.1-sol"}), &responses_head(), COMMENT, responses_text("done"));
+}
+
+#[test]
+fn keepalives_only_responses_keepalive() {
+    let beat = event("keepalive", json!({"type": "keepalive", "sequence_number": 7}));
+    keepalives_only_are_retried(json!({"model": "gpt-6.1-sol"}), &responses_head(), &beat, responses_text("done"));
+}
+
+/// Each part of the reply comes well within the keep-alive limit; the whole of it takes longer than the limit.
+#[test]
+fn a_slow_reply_between_keepalives_is_not_cut() {
+    let texts = ["slow ", "but ", "all ", "of ", "it ", "there"];
+    let blocks: Vec<Value> = texts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+    let Reply::Sse(events) = anthropic_reply(&blocks, "end_turn") else { panic!("not an event stream") };
+    let (tx, took) = mpsc::channel();
+    let reply = Reply::Raw(Box::new(move |s: &mut TcpStream| {
+        let began = Instant::now();
+        let _ = s.write_all(SSE_HEAD.as_bytes());
+        for part in events.split_inclusive("\n\n") {
+            let _ = s.write_all(part.as_bytes());
+            // A twelfth of the limit between two parts: a loaded machine that stretches the sleeps does not reach it.
+            for _ in 0..2 {
+                let _ = s.write_all(format!("{PING}{COMMENT}").as_bytes()).and_then(|()| s.flush());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = tx.send(began.elapsed());
+    }));
+    let fake = serve(vec![reply]);
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
+        "stream_idle_timeout_ms": 300});
+    let (_tmp, root) = session(&fake, config, "t");
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    // The limit for a stream of keep-alives is four times stream_idle_timeout_ms: 1.2 s.
+    let took = took.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(took > Duration::from_millis(1200), "the reply has to outlast the limit for this to show anything");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert!(Value::Array(transcript(&root)).to_string().contains("there"));
 }

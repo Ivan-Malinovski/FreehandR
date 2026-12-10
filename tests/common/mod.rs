@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -38,6 +38,8 @@ impl Req {
 pub enum Reply {
     Sse(String),
     Status(u16, String),
+    /// The test writes the whole answer itself, status line and headers included.
+    Raw(Box<dyn FnOnce(&mut TcpStream) + Send>),
 }
 
 pub struct Fake {
@@ -83,6 +85,10 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             seen.lock().unwrap().push(Req { path, headers, body });
             let out = match replies.next() {
+                Some(Reply::Raw(answer)) => {
+                    answer(&mut stream);
+                    continue;
+                }
                 Some(Reply::Sse(text)) => format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: \
                     close\r\n\r\n{text}"
