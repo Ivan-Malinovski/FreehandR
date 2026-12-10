@@ -195,9 +195,61 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// Python's `str.splitlines()`: besides `\n` and `\r\n`, a lone `\r`, `\x0b`, `\x0c`, `\x1c` to `\x1e`, U+0085,
+/// U+2028 and U+2029 end a line too. Use it where the Python code calls `splitlines()`, so that both programs see
+/// the same lines.
+pub fn splitlines(text: &str) -> SplitLines<'_> {
+    SplitLines(text)
+}
+
+/// The iterator of `splitlines`.
+pub struct SplitLines<'a>(&'a str);
+
+impl<'a> Iterator for SplitLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let ends =
+            |c: char| matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        let Some((i, c)) = self.0.char_indices().find(|&(_, c)| ends(c)) else {
+            return Some(std::mem::take(&mut self.0));
+        };
+        let line = &self.0[..i];
+        let rest = &self.0[i + c.len_utf8()..];
+        self.0 = if c == '\r' { rest.strip_prefix('\n').unwrap_or(rest) } else { rest };
+        Some(line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splitlines_ends_lines_where_python_does() {
+        // Each expected list is what Python 3.12 returned for the same text.
+        let cases: [(&str, &[&str]); 13] = [
+            ("", &[]),
+            ("a", &["a"]),
+            ("a\n", &["a"]),
+            ("a\n\n", &["a", ""]),
+            ("\n", &[""]),
+            ("a\r\nb", &["a", "b"]),
+            ("a\rb", &["a", "b"]),
+            ("a\n\rb", &["a", "", "b"]),
+            ("a\r", &["a"]),
+            ("\r\n", &[""]),
+            ("a\r\r\nb", &["a", "", "b"]),
+            ("1\x0b2\x0c3\x1c4\x1d5\x1e6\u{85}7\u{2028}8\u{2029}9", &["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+            ("x\x1fy\x1b z", &["x\x1fy\x1b z"]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(splitlines(text).collect::<Vec<_>>(), want, "{text:?}");
+        }
+    }
 
     #[test]
     fn sha_matches_known_digest() {

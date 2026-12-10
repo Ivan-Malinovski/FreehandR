@@ -228,7 +228,7 @@ impl Chat {
         }
         record_message(&dir, agent.items.len(), text);
         if self.title.is_empty() {
-            self.title = session::clip_title(text.lines().next().unwrap_or(""), 80);
+            self.title = session::clip_title(util::splitlines(text).next().unwrap_or(""), 80);
         }
         self.conv.sent(text, false);
         self.started = Some(util::now());

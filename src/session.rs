@@ -978,7 +978,11 @@ pub fn first_user_text(d: &Path) -> String {
                 _ => String::new(),
             };
             let text = text.rsplit("</context>").next().unwrap_or("").trim().to_string();
-            return if text.is_empty() { String::new() } else { clip_title(text.lines().next().unwrap_or(""), 80) };
+            return if text.is_empty() {
+                String::new()
+            } else {
+                clip_title(util::splitlines(&text).next().unwrap_or(""), 80)
+            };
         }
     }
     String::new()
@@ -1123,7 +1127,7 @@ pub fn set_title(d: &Path, title: &str) -> std::io::Result<()> {
 pub fn clean_title(reply: &str) -> String {
     static LABEL: OnceLock<Regex> = OnceLock::new();
     let label = LABEL.get_or_init(|| Regex::new(r"(?i)^(title|标题)\s*[:：]\s*").unwrap());
-    let mut line = reply.trim().lines().find(|x| !x.trim().is_empty()).unwrap_or("").to_string();
+    let mut line = util::splitlines(reply.trim()).find(|x| !x.trim().is_empty()).unwrap_or("").to_string();
     let wrap: &[char] = &['*', '_', '`', '"', '\'', '“', '”', '‘', '’', '「', '」', '『', '』'];
     for _ in 0..2 {
         line = line.trim().trim_start_matches('#').trim().trim_matches(wrap).trim().to_string();
@@ -1176,7 +1180,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     let fence = "````";
     let mut open_console = false;
     let lines = std::fs::read_to_string(d.join("log/journal.jsonl")).unwrap_or_default();
-    for raw in lines.lines() {
+    for raw in util::splitlines(&lines) {
         let Ok(ev) = serde_json::from_str::<Value>(raw) else { continue };
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         if open_console && ["user", "assistant", "tool_call", "transcript_edit", "interrupt"].contains(&kind) {
@@ -1237,7 +1241,8 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .map(|t| t.split_once('\n').map(|(_, r)| r.to_string()).unwrap_or(t))
                     .unwrap_or_default();
-                let mut body: Vec<String> = body_text.trim_end_matches('\n').lines().map(str::to_string).collect();
+                let mut body: Vec<String> =
+                    util::splitlines(body_text.trim_end_matches('\n')).map(str::to_string).collect();
                 if body.len() > max_output_lines {
                     let half = max_output_lines / 2;
                     let n = body.len();
@@ -1418,7 +1423,7 @@ pub fn user_file() -> Option<PathBuf> {
 
 /// The `key: value` lines between the two `---` lines that open a SKILL.md.
 pub fn front_matter(text: &str) -> Map<String, Value> {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = util::splitlines(text).collect();
     let mut out = Map::new();
     if lines.first().map(|l| l.trim() != "---").unwrap_or(true) {
         return out;
