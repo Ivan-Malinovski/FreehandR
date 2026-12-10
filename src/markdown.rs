@@ -1,0 +1,427 @@
+//! Markdown in the terminal, laid out the way the Python Freehand shows it: rich's `Markdown` with the Freehand's
+//! own elements (`ui.Md`). Headings are bold without their #s, code blocks unindented and unboxed, list items take
+//! "-" and "1.", tables sit in full boxes and a rule is "---". pulldown-cmark parses it, with the two extensions
+//! rich turns on in markdown-it: tables and strikethrough.
+
+use crate::rich::{self, seg, under, Line, Seg};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::iter::Peekable;
+
+/// A block of the document, as rich's elements hold it.
+#[derive(Debug, Clone)]
+enum Block {
+    /// A paragraph or a heading: its text, wrapped to the width.
+    Text(Vec<Seg>),
+    Code {
+        lang: String,
+        code: String,
+    },
+    Quote {
+        style: String,
+        blocks: Vec<Block>,
+    },
+    List {
+        start: Option<u64>,
+        items: Vec<Item>,
+    },
+    Rule(String),
+    Table {
+        head: Vec<Cell>,
+        rows: Vec<Vec<Cell>>,
+    },
+    /// HTML, which rich leaves out; it still counts as a block for the blank lines between blocks.
+    Html,
+}
+
+#[derive(Debug, Clone)]
+struct Item {
+    style: String,
+    blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone)]
+struct Cell {
+    text: Vec<Seg>,
+    align: Alignment,
+}
+
+fn is_inline(ev: &Event) -> bool {
+    match ev {
+        Event::Text(_)
+        | Event::Code(_)
+        | Event::SoftBreak
+        | Event::HardBreak
+        | Event::InlineHtml(_)
+        | Event::FootnoteReference(_)
+        | Event::TaskListMarker(_) => true,
+        Event::Start(t) => {
+            matches!(t, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+        }
+        Event::End(t) => {
+            matches!(t, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image)
+        }
+        _ => false,
+    }
+}
+
+struct Reader<'a> {
+    events: Peekable<Parser<'a>>,
+    /// rich's style stack: the styles entered so far, outermost first.
+    styles: Vec<String>,
+}
+
+impl Reader<'_> {
+    fn style(&self) -> String {
+        self.styles.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    fn with<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.styles.push(name.to_string());
+        let out = f(self);
+        self.styles.pop();
+        out
+    }
+
+    /// The blocks up to the end of the container being read (or of the document).
+    fn blocks(&mut self) -> Vec<Block> {
+        let mut out = vec![];
+        while let Some(ev) = self.events.peek() {
+            if is_inline(ev) {
+                // a tight list item's text comes without a paragraph; markdown-it gives it a hidden one
+                let text = self.with("markdown.paragraph", |r| r.inline(true));
+                out.push(Block::Text(text));
+                continue;
+            }
+            match self.events.next().unwrap() {
+                Event::End(_) => break,
+                Event::Rule => out.push(Block::Rule(under(&self.style(), "markdown.hr"))),
+                Event::Start(tag) => match tag {
+                    Tag::Paragraph => out.push(Block::Text(self.with("markdown.paragraph", |r| r.inline(false)))),
+                    Tag::Heading { level, .. } => {
+                        let name = format!("markdown.h{}", level as usize);
+                        out.push(Block::Text(self.with(&name, |r| r.inline(false))));
+                    }
+                    Tag::BlockQuote(_) => {
+                        let (style, blocks) = self.with("markdown.block_quote", |r| (r.style(), r.blocks()));
+                        out.push(Block::Quote { style, blocks });
+                    }
+                    Tag::CodeBlock(kind) => {
+                        let lang = match kind {
+                            CodeBlockKind::Fenced(info) => info.trim().split(' ').next().unwrap_or("").to_string(),
+                            CodeBlockKind::Indented => String::new(),
+                        };
+                        out.push(Block::Code { lang, code: self.code() });
+                    }
+                    Tag::List(start) => out.push(Block::List { start, items: self.items() }),
+                    Tag::Table(aligns) => out.push(self.table(&aligns)),
+                    Tag::HtmlBlock => {
+                        self.skip();
+                        out.push(Block::Html);
+                    }
+                    _ => self.skip(),
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Everything up to the end of the element just started.
+    fn skip(&mut self) {
+        let mut depth = 1;
+        while depth > 0 {
+            match self.events.next() {
+                Some(Event::Start(_)) => depth += 1,
+                Some(Event::End(_)) => depth -= 1,
+                None => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn code(&mut self) -> String {
+        let mut code = String::new();
+        loop {
+            match self.events.next() {
+                Some(Event::Text(t)) => code.push_str(&t),
+                Some(Event::End(_)) | None => break,
+                _ => {}
+            }
+        }
+        code
+    }
+
+    fn items(&mut self) -> Vec<Item> {
+        let mut items = vec![];
+        loop {
+            match self.events.next() {
+                Some(Event::Start(Tag::Item)) => {
+                    let (style, blocks) = self.with("markdown.item", |r| (r.style(), r.blocks()));
+                    items.push(Item { style, blocks });
+                }
+                Some(Event::End(_)) | None => break,
+                _ => {}
+            }
+        }
+        items
+    }
+
+    fn table(&mut self, aligns: &[Alignment]) -> Block {
+        let (mut head, mut rows, mut row) = (vec![], vec![], vec![]);
+        loop {
+            match self.events.next() {
+                Some(Event::End(TagEnd::TableHead)) => head = std::mem::take(&mut row),
+                Some(Event::End(TagEnd::TableRow)) => rows.push(std::mem::take(&mut row)),
+                Some(Event::Start(Tag::TableCell)) => {
+                    let align = aligns.get(row.len()).copied().unwrap_or(Alignment::None);
+                    row.push(Cell { text: self.inline(false), align });
+                }
+                Some(Event::End(TagEnd::Table)) | None => break,
+                _ => {}
+            }
+        }
+        Block::Table { head, rows }
+    }
+
+    /// The text of a paragraph, heading or table cell, up to its end (*implicit*: up to the next block).
+    fn inline(&mut self, implicit: bool) -> Vec<Seg> {
+        let mut out = vec![];
+        // the links being read: rich keeps a link's text plain and shows its address after it
+        let mut links: Vec<(String, String)> = vec![];
+        while let Some(ev) = self.events.peek() {
+            if implicit && !is_inline(ev) {
+                break;
+            }
+            match self.events.next().unwrap() {
+                Event::Text(t) => self.text(&mut out, &mut links, &t),
+                Event::Code(t) => {
+                    self.styles.push("markdown.code".into());
+                    self.text(&mut out, &mut links, &t);
+                    self.styles.pop();
+                }
+                Event::SoftBreak => self.text(&mut out, &mut links, " "),
+                Event::HardBreak => self.text(&mut out, &mut links, "\n"),
+                Event::Start(Tag::Emphasis) => self.styles.push("markdown.em".into()),
+                Event::Start(Tag::Strong) => self.styles.push("markdown.strong".into()),
+                Event::Start(Tag::Strikethrough) => self.styles.push("markdown.s".into()),
+                Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                    self.styles.pop();
+                }
+                Event::Start(Tag::Link { dest_url, .. }) => links.push((String::new(), dest_url.to_string())),
+                Event::End(TagEnd::Link) => {
+                    if let Some((text, url)) = links.pop() {
+                        self.with("markdown.link", |r| r.text(&mut out, &mut links, &text));
+                        self.text(&mut out, &mut links, " (");
+                        self.with("markdown.link_url", |r| r.text(&mut out, &mut links, &url));
+                        self.text(&mut out, &mut links, ")");
+                    }
+                }
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    let mut alt = String::new();
+                    loop {
+                        match self.events.next() {
+                            Some(Event::Text(t) | Event::Code(t)) => alt.push_str(&t),
+                            Some(Event::End(TagEnd::Image)) | None => break,
+                            _ => {}
+                        }
+                    }
+                    if alt.is_empty() {
+                        alt = dest_url.trim_matches('/').rsplit('/').next().unwrap_or("").to_string();
+                    }
+                    self.text(&mut out, &mut links, &format!("\u{1f306} {alt} "));
+                }
+                Event::End(_) if !implicit => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// *t* where rich puts it: into the link being read, else into the text in the current style.
+    fn text(&self, out: &mut Vec<Seg>, links: &mut [(String, String)], t: &str) {
+        if let Some((text, _)) = links.last_mut() {
+            text.push_str(t);
+            return;
+        }
+        let style = self.style();
+        match out.last_mut() {
+            Some(last) if last.style == style => last.text.push_str(t),
+            _ => out.push(seg(t, style)),
+        }
+    }
+}
+
+/// *text* as Markdown, in lines at most *width* cells wide: rich's blocks with a blank line between them (none
+/// after a rule), and without padding at the ends of lines.
+pub fn render(text: &str, width: usize) -> Vec<Line> {
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let mut reader = Reader { events: Parser::new_ext(text, opts).peekable(), styles: vec![] };
+    let mut out = vec![];
+    let mut new_line = false;
+    for b in reader.blocks() {
+        if new_line {
+            out.push(vec![]);
+        }
+        out.extend(block(&b, width));
+        new_line = !matches!(b, Block::Rule(_));
+    }
+    out
+}
+
+/// The blocks inside a quote or a list item: one after another, without blank lines (rich's `Renderables`).
+fn stack(blocks: &[Block], width: usize) -> Vec<Line> {
+    blocks.iter().flat_map(|b| block(b, width)).collect()
+}
+
+fn prefixed(mark: Seg, line: Line) -> Line {
+    let mut out = vec![mark];
+    out.extend(line);
+    out
+}
+
+fn styled(line: Line, style: &str) -> Line {
+    line.into_iter().map(|s| seg(s.text, under(style, &s.style))).collect()
+}
+
+fn block(b: &Block, width: usize) -> Vec<Line> {
+    let width = width.max(1);
+    match b {
+        Block::Text(text) => rich::wrap(text, width),
+        Block::Code { lang, code } => code_block(lang, code, width),
+        Block::Quote { style, blocks } => stack(blocks, width.saturating_sub(4))
+            .into_iter()
+            .map(|l| prefixed(seg("\u{258c} ", style.clone()), styled(l, style)))
+            .collect(),
+        Block::List { start, items } => list(*start, items, width),
+        Block::Rule(style) => vec![vec![seg("---", style.clone())]],
+        Block::Table { head, rows } => table(head, rows, width),
+        Block::Html => vec![],
+    }
+}
+
+/// The Freehand's `_CodeBlock`: plain text when there is no language, else rich's `Syntax` with word wrap (each
+/// line wrapped on its own, tabs every 4 columns).
+fn code_block(lang: &str, code: &str, width: usize) -> Vec<Line> {
+    let code = code.trim_end();
+    if matches!(lang, "" | "text" | "default" | "plaintext") {
+        return rich::wrap(&[seg(code, "markdown.code")], width);
+    }
+    code.split('\n').flat_map(|l| rich::wrap_tabs(&[seg(l, "")], width, 4)).collect()
+}
+
+/// The Freehand's `_ListItem`: "- " before a bullet item, "N." left-aligned in the width of the list's last
+/// number plus two before a numbered one (rich counts one past the last item).
+fn list(start: Option<u64>, items: &[Item], width: usize) -> Vec<Line> {
+    let mut out = vec![];
+    match start {
+        None => {
+            for it in items {
+                for (i, l) in stack(&it.blocks, width.saturating_sub(2)).into_iter().enumerate() {
+                    let mark = seg(if i == 0 { "- " } else { "  " }, "markdown.item.bullet");
+                    out.push(prefixed(mark, styled(l, &it.style)));
+                }
+            }
+        }
+        Some(first) => {
+            let last = first + items.len() as u64;
+            let w = last.to_string().len() + 2;
+            for (k, it) in items.iter().enumerate() {
+                for (i, l) in stack(&it.blocks, width.saturating_sub(w)).into_iter().enumerate() {
+                    let mark = if i == 0 { format!("{:<w$}", format!("{}.", first + k as u64)) } else { " ".repeat(w) };
+                    out.push(prefixed(seg(mark, "markdown.item.number"), styled(l, &it.style)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A table in a full box (rich's `box.SQUARE`), a line between rows. For now each column is as wide as its widest
+/// cell; rich's way of narrowing columns that do not fit comes next.
+fn table(head: &[Cell], rows: &[Vec<Cell>], _width: usize) -> Vec<Line> {
+    let n = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let mut widths = vec![1; n];
+    for row in std::iter::once(head).chain(rows.iter().map(Vec::as_slice)) {
+        for (i, c) in row.iter().enumerate() {
+            widths[i] = widths[i].max(rich::line_len(&c.text));
+        }
+    }
+    let border = "markdown.table.border";
+    let rule = |l: &str, m: &str, r: &str| -> Line {
+        let parts: Vec<String> = widths.iter().map(|w| "\u{2500}".repeat(w + 2)).collect();
+        vec![seg(format!("{l}{}{r}", parts.join(m)), border)]
+    };
+    // the Freehand's `_Table` centers the headings; a cell keeps the alignment its column was given
+    let row_line = |cells: &[Cell], head: bool| -> Line {
+        let mut l = vec![seg("\u{2502}", border)];
+        for (i, w) in widths.iter().enumerate() {
+            let text = cells.get(i).map(|c| c.text.clone()).unwrap_or_default();
+            let pad = w - rich::line_len(&text);
+            let align = if head { Alignment::Center } else { cells.get(i).map_or(Alignment::None, |c| c.align) };
+            let left = match align {
+                Alignment::Center => pad / 2,
+                Alignment::Right => pad,
+                Alignment::Left | Alignment::None => 0,
+            };
+            l.push(seg(" ".repeat(1 + left), ""));
+            l.extend(text);
+            l.push(seg(" ".repeat(pad - left + 1), ""));
+            l.push(seg("\u{2502}", border));
+        }
+        l
+    };
+    let mut out = vec![rule("\u{250c}", "\u{252c}", "\u{2510}")];
+    if !head.is_empty() {
+        out.push(row_line(head, true));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 || !head.is_empty() {
+            out.push(rule("\u{251c}", "\u{253c}", "\u{2524}"));
+        }
+        out.push(row_line(r, false));
+    }
+    out.push(rule("\u{2514}", "\u{2534}", "\u{2518}"));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(text: &str, width: usize) -> Vec<String> {
+        render(text, width).iter().map(|l| rich::plain(l)).collect()
+    }
+
+    #[test]
+    fn paragraphs_join_their_lines_and_are_set_apart() {
+        assert_eq!(plain("one\ntwo\n\nthree", 40), ["one two", "", "three"]);
+    }
+
+    #[test]
+    fn lists_take_a_dash_or_a_number() {
+        assert_eq!(plain("- a\n- b\n  - c", 40), ["- a", "- b", "  - c"]);
+        assert_eq!(plain("1. a\n2. b", 40), ["1. a", "2. b"]);
+    }
+
+    #[test]
+    fn links_show_their_address() {
+        assert_eq!(plain("see [the docs](https://x.dev)", 60), ["see the docs (https://x.dev)"]);
+    }
+
+    #[test]
+    fn tables_center_their_headings_and_align_cells_as_their_columns_say() {
+        // what the Python Freehand's Md printed for the same table, 40 cells wide, but for the blank line rich
+        // puts before a table that opens the text: the reply's gutter drops it, in Python as here
+        let text = "| h1 | h2 | h3 |\n|:--|:-:|--:|\n| a | bbbbbb | c |\n| dddd | e | ffff |";
+        let want = [
+            "┌──────┬────────┬──────┐",
+            "│  h1  │   h2   │  h3  │",
+            "├──────┼────────┼──────┤",
+            "│ a    │ bbbbbb │    c │",
+            "├──────┼────────┼──────┤",
+            "│ dddd │   e    │ ffff │",
+            "└──────┴────────┴──────┘",
+        ];
+        assert_eq!(plain(text, 40), want);
+    }
+}
