@@ -7,6 +7,7 @@ pub mod conversation;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod markdown;
+pub mod meter;
 pub mod pyjson;
 pub mod render;
 pub mod repl;

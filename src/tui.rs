@@ -7,6 +7,7 @@
 //! The editing rules (`Input`, `Picker`) and the drawing (`input_frame`, `picker_frame`, `compose`) are pure, so the
 //! tests run without a terminal; `Screen` and `FullScreen` are the parts that talk to one.
 
+use crate::meter;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
 use regex::Regex;
@@ -157,6 +158,12 @@ pub struct Input {
     pub busy: bool,
     /// The messages waiting for the model's next step, oldest first (set by the session).
     pub queued: Vec<String>,
+    /// What the model is doing, the lines above the queued messages while it works (set by the session).
+    pub activity: Vec<String>,
+    /// The context edit playing on the stage between the activity line and the input (set by the session).
+    pub slam: Option<Arc<meter::Slam>>,
+    /// The footer's bar: one of `meter::KINDS` (Python's `context_bar` setting).
+    pub bar_kind: &'static str,
     last_ctrl_d: Option<Instant>,
 }
 
@@ -176,6 +183,9 @@ impl Input {
             menu_closed: false,
             busy: false,
             queued: vec![],
+            activity: vec![],
+            slam: None,
+            bar_kind: "wide",
             last_ctrl_d: None,
         }
     }
@@ -568,72 +578,82 @@ fn wrap(text: &str, at: usize, room: usize) -> (Vec<String>, (usize, usize)) {
 /// Cells: a context bar shorter than this is a percentage instead (Python's `tui.BAR_MIN`).
 const BAR_MIN: usize = 8;
 
-/// How many cells the footer's bar gets in a footer this wide (0: no room for a bar): Python's `meter.bar_width`
-/// for its default bar, the wide line.
-fn bar_width(columns: usize) -> usize {
-    match columns {
-        0..72 => 0,
-        72..90 => 16,
-        90..100 => 24,
-        100..140 => 40,
-        _ => 48,
-    }
-}
-
-/// How many of *n* bar cells the share *level* fills, as Python's `meter.bar` draws a line: the fill ends on a
-/// whole cell, rounded half up, and from half a percent on any use at all shows one cell.
-fn bar_fill(level: f64, n: usize) -> usize {
-    let pct = level * 100.0;
-    let ke = pct / 100.0 * n as f64;
-    let whole = ke.floor();
-    let filled = whole as usize + usize::from(ke - whole >= 0.5);
-    filled.max(usize::from(pct >= 0.5)).min(n)
-}
-
 /// The footer's percentage for a share, as Python's `round(level * 100)` gives it: halves to the even neighbour.
 fn percent(level: f64) -> i64 {
     (level * 100.0).round_ties_even() as i64
 }
 
 /// A run of the footer's text and the terminal code it is painted in ("" for none).
-type Piece = (&'static str, String);
+type Piece = (String, String);
+
+fn piece(code: &str, text: impl Into<String>) -> Piece {
+    (code.to_string(), text.into())
+}
+
+/// *cells* as runs of one colour each, for a row that is cut at its edge piece by piece.
+fn cell_pieces(cells: &[meter::Cell]) -> Vec<Piece> {
+    let mut out: Vec<Piece> = vec![];
+    for c in cells {
+        let code = c.sgr();
+        match out.last_mut() {
+            Some((last, text)) if *last == code => text.push(c.ch),
+            _ => out.push((code, c.ch.to_string())),
+        }
+    }
+    out
+}
 
 /// The footer row, as Python's `InputArea._footer` lays it out: the model and a hint on the left; the context and
 /// the cost on the right. A row too short for all of it first shortens the bar, then gives things up in this
 /// order: the bar (a percentage stays), the cost, the hint, the rest of the right side. Something just said (a
-/// flash) takes the hint's place and is never given up.
-fn footer_row(footer: &Footer, hint: &str, flash: bool, width: usize) -> String {
+/// flash) takes the hint's place and is never given up. While a slam plays the bar is up on the stage, so its place
+/// here stays empty. Also where the bar is, (column, cells): where the stage's bar travels from and back to.
+fn footer_row(
+    footer: &Footer,
+    hint: &str,
+    flash: bool,
+    width: usize,
+    kind: &str,
+    slam: bool,
+) -> (String, (usize, usize)) {
     let parts: Vec<&str> = footer.tail.split(" · ").filter(|t| !t.is_empty()).collect();
     let (cost, rest): (Vec<&str>, Vec<&str>) = parts.iter().partition(|t| t.contains('$'));
     let hint_code = if flash { "33" } else { "2" };
-    let build = |n: usize, with_cost: bool, with_hint: bool, with_rest: bool| -> (Vec<Piece>, Vec<Piece>) {
+    let build = |n: usize, with_cost: bool, with_hint: bool, with_rest: bool| -> (Vec<Piece>, Vec<Piece>, String) {
+        let label = match footer.level {
+            Some(_) if n > 0 => "context ".to_string(),
+            Some(level) => format!("{}% context", percent(level)),
+            None => String::new(),
+        };
         let mut right: Vec<Piece> = vec![];
-        match footer.level {
-            Some(level) if n > 0 => {
-                let filled = bar_fill(level, n);
-                right.push(("2", "context ".into()));
-                right.push(("36", "━".repeat(filled)));
-                right.push(("2", "━".repeat(n - filled)));
-                right.push(("", " ".into()));
-                right.push(("2", format!("{:>3}%", percent(level))));
+        if !label.is_empty() {
+            right.push(piece("2", label.clone()));
+        }
+        if n > 0 {
+            let cells = meter::footer(footer.level.unwrap_or(0.0), n, &meter::DARK, kind);
+            if slam {
+                right.push(piece("", " ".repeat(cells.len())));
+            } else {
+                right.extend(cell_pieces(&cells));
             }
-            Some(level) => right.push(("2", format!("{}% context", percent(level)))),
-            None => {}
         }
         for text in cost.iter().filter(|_| with_cost).chain(rest.iter().filter(|_| with_rest)) {
             let lead = if right.is_empty() { "" } else { "   " };
-            right.push(("2", format!("{lead}{text}")));
+            right.push(piece("2", format!("{lead}{text}")));
         }
-        right.push(("", "  ".into()));
-        let mut left: Vec<Piece> = vec![("2", format!("  {}", footer.model))];
+        right.push(piece("", "  "));
+        let mut left: Vec<Piece> = vec![piece("2", format!("  {}", footer.model))];
         if with_hint {
-            left.push(("", "   ".into()));
-            left.push((hint_code, hint.to_string()));
+            left.push(piece("", "   "));
+            left.push(piece(hint_code, hint));
         }
-        (left, right)
+        (left, right, label)
     };
     let size = |pieces: &[Piece]| pieces.iter().map(|(_, t)| width_of(t)).sum::<usize>();
-    let nominal = if footer.level.is_some() { bar_width(width) } else { 0 };
+    let origin = |right: &[Piece], label: &str, n: usize| {
+        (width.saturating_sub(size(right)) + width_of(label), if n > 0 { n } else { 12 })
+    };
+    let nominal = if footer.level.is_some() { meter::bar_width(width, kind) } else { 0 };
     let tries = [
         (true, true, true, true),
         (false, true, true, true),
@@ -641,31 +661,35 @@ fn footer_row(footer: &Footer, hint: &str, flash: bool, width: usize) -> String 
         (false, false, flash, true),
         (false, false, flash, false),
     ];
+    let mut label = String::new();
     for (bar, with_cost, with_hint, with_rest) in tries {
-        let n = if bar { nominal } else { 0 };
-        let (left, right) = build(n, with_cost, with_hint, with_rest);
-        let over = (size(&left) + size(&right) + 2) as isize - width as isize;
+        let mut n = if bar { nominal } else { 0 };
+        let (mut left, mut right, mut l) = build(n, with_cost, with_hint, with_rest);
+        let mut over = (size(&left) + size(&right) + 2) as isize - width as isize;
+        if over > 0 && n as isize - over >= BAR_MIN as isize {
+            n -= over as usize;
+            (left, right, l) = build(n, with_cost, with_hint, with_rest);
+            over = 0;
+        }
         if over <= 0 {
-            return footer_line(left, right, width);
+            let at = origin(&right, &l, n);
+            return (footer_line(left, right, width), at);
         }
-        if n as isize - over >= BAR_MIN as isize {
-            let (left, right) = build(n - over as usize, with_cost, with_hint, with_rest);
-            return footer_line(left, right, width);
-        }
+        label = l;
     }
     // narrower still: what was just said, or the model
     let left = if flash {
-        vec![("", "  ".to_string()), (hint_code, hint.to_string())]
+        vec![piece("", "  "), piece(hint_code, hint)]
     } else {
-        vec![("2", format!("  {}", fit(&footer.model, width.saturating_sub(4).max(1))))]
+        vec![piece("2", format!("  {}", fit(&footer.model, width.saturating_sub(4).max(1))))]
     };
-    footer_line(left, vec![], width)
+    (footer_line(left, vec![], width), origin(&[], &label, 0))
 }
 
 /// The footer's two sides with the room between them, cut at the edge of the row as the full screen cuts it.
 fn footer_line(left: Vec<Piece>, right: Vec<Piece>, width: usize) -> String {
     let used: usize = left.iter().chain(&right).map(|(_, t)| width_of(t)).sum();
-    let gap: Piece = ("", " ".repeat(width.saturating_sub(used)));
+    let gap: Piece = piece("", " ".repeat(width.saturating_sub(used)));
     let mut out = String::new();
     let mut room = width;
     for (code, text) in left.into_iter().chain([gap]).chain(right) {
@@ -680,7 +704,7 @@ fn footer_line(left: Vec<Piece>, right: Vec<Piece>, width: usize) -> String {
             kept.push(c);
             room -= w;
         }
-        out += &if code.is_empty() { kept } else { paint(code, &kept) };
+        out += &if code.is_empty() { kept } else { paint(&code, &kept) };
         if cut {
             break;
         }
@@ -739,8 +763,24 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let rule = paint("2", &"─".repeat(width));
-    // the line above the input (Python's InputArea); while the model works, what it is doing and what waits for it
-    let mut rows = if input.busy { busy_rows(&input.queued, width) } else { vec![String::new()] };
+    let (hint, flash) = match input.flash_text(now) {
+        Some(f) => (f, true),
+        None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
+    };
+    // the footer first: the stage's bar travels from where the footer's bar is
+    let (footer, origin) = footer_row(footer, hint, flash, width, input.bar_kind, input.slam.is_some());
+    // the lines above the input (Python's InputArea): while the model works, what it is doing and what waits for
+    // it; while a context edit plays, the stage instead
+    let mut rows = match &input.slam {
+        Some(slam) => {
+            let mut rows = vec![if input.busy { paint("2", " ┆") } else { String::new() }];
+            let stage = meter::stage(slam, width, &meter::DARK, origin, Some(meter::mono_of(now)), input.bar_kind);
+            rows.extend(stage.iter().map(|row| meter::paint(row)));
+            rows
+        }
+        None if input.busy => busy_rows(&input.activity, &input.queued, width),
+        None => vec![String::new()],
+    };
     rows.push(rule.clone());
     let top = rows.len();
     let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
@@ -760,20 +800,20 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     } else if input.help {
         rows.extend(help_rows(width));
     } else {
-        let (hint, flash) = match input.flash_text(now) {
-            Some(f) => (f, true),
-            None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
-        };
-        rows.push(footer_row(footer, hint, flash, width));
+        rows.push(footer);
     }
     Frame { rows, cursor }
 }
 
 /// Above the input while the model works, as Python's `InputArea._layout` and `Session.activity` lay it out: the
-/// thread going on from the log (┆); the activity line, left empty until it is ported; each queued message with
-/// when the model gets it (the last one with the key that takes it back, where that fits); then a blank line.
-fn busy_rows(queued: &[String], width: usize) -> Vec<String> {
-    let mut rows = vec![paint("2", " ┆"), String::new()];
+/// thread going on from the log (┆); the activity line and what is under it; each queued message with when the
+/// model gets it (the last one with the key that takes it back, where that fits); then a blank line.
+fn busy_rows(activity: &[String], queued: &[String], width: usize) -> Vec<String> {
+    let mut rows = vec![paint("2", " ┆")];
+    if activity.is_empty() {
+        rows.push(String::new());
+    }
+    rows.extend(activity.iter().cloned());
     for (n, text) in queued.iter().enumerate() {
         let first = crate::util::splitlines(text).next().unwrap_or("");
         let mut note = " · at the next step".to_string();
@@ -784,6 +824,95 @@ fn busy_rows(queued: &[String], width: usize) -> Vec<String> {
         rows.push(paint("2", " │  ") + &paint("36", "↳ ") + &paint("2", &(fit(first, room) + &note)));
     }
     rows.push(String::new());
+    rows
+}
+
+/// What the activity line says, read off the renderer and the session as Python's `Session.activity` reads them.
+#[derive(Debug, Clone, Default)]
+pub struct Doing {
+    /// What the model is doing: the reasoning step's title, writing, running a command, a retry ("Stopping" once
+    /// the person stopped the turn).
+    pub doing: String,
+    /// Seconds since the turn started.
+    pub elapsed: f64,
+    /// Characters streamed this turn; a token is about four.
+    pub chars: usize,
+    /// The turn is being stopped: its key is not offered again.
+    pub stopping: bool,
+    /// The command running now, for how many seconds, and the last lines it has written.
+    pub command: Option<(String, f64, Vec<String>)>,
+}
+
+/// *text* in one colour ("#rrggbb").
+fn colour(text: &str, fg: &str) -> String {
+    meter::paint(&text.chars().map(|c| meter::Cell::fg(c, fg)).collect::<Vec<_>>())
+}
+
+/// A line of a command's output as text to show in a cell grid: tabs set out, colours and other escapes left out
+/// (Python's `ui.plain_line`).
+fn plain_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for c in line.chars() {
+        match c {
+            '\t' => {
+                let n = 4 - col % 4;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
+            '\n' | '\r' => {
+                out.push(c);
+                col = 0;
+            }
+            _ => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    crate::render::clean(&out)
+}
+
+/// The activity line while the model works, as Python's `Session.activity` draws it: a dot that breathes in the
+/// accent; what the model is doing with a band of light running along it; how long the turn has taken, how much
+/// has streamed and the key that stops it (a narrow screen gives up the key, then the count). Under it a running
+/// command with its own clock and the last lines it has written. *now* (seconds on any clock) moves the light.
+pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
+    let p = &meter::DARK;
+    let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
+    let mut line = colour(" ● ", &meter::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0));
+    let mut parts = vec![crate::render::duration(d.elapsed)];
+    let tokens = (d.chars as f64 / 4.0).round_ties_even();
+    if tokens != 0.0 {
+        parts.push(format!("↓ {} tokens", crate::render::kfmt(tokens).to_lowercase()));
+    }
+    if !d.stopping {
+        parts.push("esc to interrupt".into());
+    }
+    let joined = |parts: &[String]| format!("  {}", parts.join(" · "));
+    // what is being done comes before the key and the count
+    while parts.len() > 1 && width_of(&d.doing) + joined(&parts).chars().count() + 5 > width {
+        parts.pop();
+    }
+    let tail = joined(&parts);
+    let mut doing = fit(&d.doing, width.saturating_sub(tail.chars().count() + 6).max(12));
+    if !doing.ends_with('…') {
+        doing.push('…');
+    }
+    let light = meter::shimmer(doing.chars().count(), now, p, true);
+    line += &meter::paint(&doing.chars().zip(light).map(|(c, fg)| meter::Cell::fg(c, fg)).collect::<Vec<_>>());
+    line += &paint("2", &tail);
+    let mut rows = vec![line];
+    if let Some((command, secs, lines)) = &d.command {
+        let clock = format!(" · {}", crate::render::duration(*secs));
+        let first = crate::util::splitlines(command.trim()).next().unwrap_or("");
+        let room = width.saturating_sub(8 + clock.chars().count()).max(12);
+        rows.push(paint("2", " │  ") + &colour("$ ", p.shell) + &fit(first, room) + &paint("2", &clock));
+        // the tail of what it has written so far
+        for l in lines {
+            rows.push(paint("2", " │    ") + &paint("2", &fit(&plain_line(l), width.saturating_sub(8).max(12))));
+        }
+    }
     rows
 }
 
@@ -1947,15 +2076,40 @@ mod tests {
         ];
         for (width, level, tail, flash, want) in cases {
             let footer = Footer { model: "claude-opus-5-5 · high".into(), level, tail: tail.into() };
-            let row = plain(&footer_row(&footer, flash.unwrap_or("? for shortcuts"), flash.is_some(), width));
-            assert_eq!(row, expand(want), "width {width}, {level:?}, {tail:?}, {flash:?}");
+            let (row, _) =
+                footer_row(&footer, flash.unwrap_or("? for shortcuts"), flash.is_some(), width, "wide", false);
+            assert_eq!(plain(&row), expand(want), "width {width}, {level:?}, {tail:?}, {flash:?}");
         }
     }
 
     #[test]
+    fn the_footer_says_where_its_bar_is_and_leaves_its_place_empty_while_a_slam_plays() {
+        let footer = Footer { model: "claude-opus-5-5 · high".into(), level: Some(0.12), tail: "$0.40".into() };
+        let (row, (col, n)) = footer_row(&footer, "? for shortcuts", false, 80, "wide", false);
+        let row = plain(&row);
+        let first = row.find('━').unwrap();
+        assert_eq!((width_of(&row[..first]), n), (col, 13));
+        let (playing, at) = footer_row(&footer, "? for shortcuts", false, 80, "wide", true);
+        assert_eq!(at, (col, n));
+        assert_eq!(plain(&playing), expand("  claude-opus-5-5 · high   ? for shortcuts  context {18}   $0.40  "));
+        // no room for a bar: the stage's bar is 12 cells
+        let narrow = Footer { tail: String::new(), ..footer };
+        assert_eq!(footer_row(&narrow, "? for shortcuts", false, 45, "wide", false).1 .1, 12);
+    }
+
+    #[test]
     fn the_bar_and_its_percentage_are_drawn_as_python_draws_them() {
+        // the fill in the accent, the track in the rule's colour, the percentage dim, as meter.footer paints them
+        let accent = meter::DARK.accent.to_lowercase();
+        let filled = |level: f64, n: usize| {
+            let cells = meter::footer(level, n, &meter::DARK, "wide");
+            cells[..n].iter().filter(|c| c.fg.as_deref() == Some(accent.as_str())).count()
+        };
+        let footer = Footer { model: "m".into(), level: Some(0.5), tail: String::new() };
+        let (row, _) = footer_row(&footer, "", false, 100, "wide", false);
+        assert!(row.contains("\x1b[38;2;164;139;255m━") && row.contains("\x1b[38;2;85;85;92m━"), "{row:?}");
         // (share, cells, cells filled), from Python's meter.footer for its default wide bar
-        for (level, n, filled) in [
+        for (level, n, want) in [
             (0.12, 13, 2),
             (0.002, 40, 0),
             (0.005, 40, 1),
@@ -1983,13 +2137,13 @@ mod tests {
             (0.0049, 40, 0),
             (0.005, 40, 1),
         ] {
-            assert_eq!(bar_fill(level, n), filled, "{level} of {n}");
+            assert_eq!(filled(level, n), want, "{level} of {n}");
         }
         // (columns, cells), from meter.bar_width
         for (columns, cells) in
             [(0, 0), (71, 0), (72, 16), (89, 16), (90, 24), (99, 24), (100, 40), (139, 40), (140, 48), (300, 48)]
         {
-            assert_eq!(bar_width(columns), cells, "{columns}");
+            assert_eq!(meter::bar_width(columns, "wide"), cells, "{columns}");
         }
         // (share, percentage), from Python's round(level * 100)
         for (level, pct) in [(0.025, 2), (0.125, 12), (0.135, 14), (0.005, 0), (0.015, 2), (0.995, 100)] {
