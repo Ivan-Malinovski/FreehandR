@@ -78,7 +78,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
-| `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), a smaller part of it; the input is pinned to the bottom of the terminal |
+| `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), a smaller part of it: the alternate screen with the log above the input and footer |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
@@ -96,7 +96,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1) | ported |
-| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
+| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -105,7 +105,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, Esc to stop, search, rewind, copying a mouse selection | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
+| The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, scrolling the log and reflowing it on resize, search, rewind, mouse reporting and copying a mouse selection | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` keeps the activity line's row empty while the model works; the pane shows the newest lines that fit |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
@@ -124,8 +124,15 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 ## Known differences
 
-1. The interactive mode draws its input with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit,
-   and only between turns: while the model works the terminal is in its normal mode, and Ctrl-C stops the turn.
+1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit.
+   It leaves mouse reporting off (Python's `mouse` setting turns it on for the wheel and its own selection), so the
+   terminal's own selection works until those are ported. While the model works the footer shows the session as it
+   was when the turn began, and `/status` and `/usage` go back into the input to run after the turn, as the other
+   commands do; Python runs them during the turn. The `/resume` list and question, and the trust question that
+   `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before; Python shows its
+   `/resume` list on the full screen.
+   `!command` runs with the terminal in its normal mode and no "Running" line: Ctrl-C stops it (during a turn, the
+   turn too), where Python's Esc stops only the command.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
 3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.5-r1 (Rust)`
