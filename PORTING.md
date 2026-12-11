@@ -95,8 +95,8 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
-| Headless mode `-p`, with `--json` events (schema 1) | ported |
-| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit | ported, simpler than Python |
+| Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
+| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -105,7 +105,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, scrolling the log and reflowing it on resize, search, rewind, mouse reporting and copying a mouse selection | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` keeps the activity line's row empty while the model works; the pane shows the newest lines that fit |
+| The rest of the full-screen TUI: the `@` file menu, scrolling the log and reflowing it on resize, search, rewind, mouse reporting and copying a mouse selection, a turn's commands folded in the log into one "Running N shell commands…" / "Ran N shell commands" line whose outputs Ctrl+O shows (the port prints each command with the head of its output, as a headless run does), the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the pane shows the newest lines that fit; the full screen is drawn in the dark palette with the wide bar |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
@@ -124,13 +124,14 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 ## Known differences
 
-1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit.
-   It leaves mouse reporting off (Python's `mouse` setting turns it on for the wheel and its own selection), so the
-   terminal's own selection works until those are ported. While the model works the footer shows the session as it
-   was when the turn began, and `/status` and `/usage` go back into the input to run after the turn, as the other
-   commands do; Python runs them during the turn. The `/resume` list and question, and the trust question that
-   `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before; Python shows its
-   `/resume` list on the full screen.
+1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit. It
+   leaves mouse reporting off (Python's `mouse` setting turns it on for the wheel and its own selection), so the
+   terminal's own selection works until those are ported. While the model works the footer shows the session as it was
+   when the turn began (after a context edit, the runtime's estimate of the edited context, as in Python), so its
+   context bar does not follow the turn's requests as Python's does, and `/status` and `/usage` go back into the input
+   to run after the turn, as the other commands do; Python runs them during the turn. The `/resume` list and question,
+   and the trust question that `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before;
+   Python shows its `/resume` list on the full screen.
    `!command` runs with the terminal in its normal mode and no "Running" line: Ctrl-C stops it (during a turn, the
    turn too), where Python's Esc stops only the command. Ctrl-Z does nothing meanwhile, as in Python; in the input
    box Python's Ctrl-Z sends Freehand to the shell (`fg` brings it back), which is not ported. A panic in the program
@@ -147,3 +148,8 @@ types the same keys into both and compares the screens. Its docstring says how t
    When the model gets a `!command`'s output, the queued messages on screen stay as they are; Python's
    `Session.observe` drops the oldest one, so a message typed at that moment can vanish from sight while still
    waiting to be sent.
+6. The theme of a headless run's activity line comes from the `theme` setting, or for `auto` from `COLORFGBG`;
+   Python first asks the terminal for its background (OSC 11) when stdin and stdout are terminals. Its other lines
+   are faint or in plain ANSI colours (`render::sgr`), where Python uses the theme's colours. Python also leaves a
+   blank line before the status line that ends a headless run (`Renderer.gap`), also when stderr is not a
+   terminal; this port does not.
