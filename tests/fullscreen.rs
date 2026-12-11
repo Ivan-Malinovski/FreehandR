@@ -247,7 +247,7 @@ fn quitting_gives_the_terminal_back_as_it_was_and_leaves_the_conversation_in_its
     assert!(raw.find("\x1b[?1049h").is_some_and(|at| at < welcome), "the welcome is drawn on the alternate screen");
     assert_eq!(mode(&raw, 7), Some(false), "no line wrap on the full screen");
     pty.send("hi\r");
-    pty.wait_for("Worked for", 1);
+    pty.wait_input("Worked for", "Ask anything"); // the turn is over: Ctrl-D now quits, not asks
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     // the terminal's own settings too: line editing, echo, and Ctrl-C and Ctrl-Z for the shell
@@ -459,6 +459,43 @@ fn a_command_that_outlasts_the_turn_gives_its_output_to_the_session() {
     wait_until(|| has("out41"), "the command's output in the saved conversation", &pty);
     pty.send("\x04\x04"); // twice: once is enough between turns, a turn needs a second
     assert_eq!(pty.wait_exit(), 0);
+}
+
+/// A command that rewrites the session's transcript as one message of about 15K tokens: a context edit well past half
+/// a percent of the window, so the stage plays.
+const EDIT: &str = concat!(
+    r#"{ printf '%s' '{"items": [{"type": "message", "role": "user", "#,
+    r#""content": [{"type": "input_text", "text": "'; "#,
+    r#"head -c 60000 /dev/zero | tr '\0' x; printf '%s' '"}]}]}'; } > "$FREEHAND_SESSION/transcript.json""#,
+);
+
+#[test]
+fn a_prompt_given_with_the_command_plays_the_stage_when_its_turn_edits_the_context() {
+    // the first turn starts before the screen draws: the stage needs the session's context window by then too
+    let fake = serve(vec![responses_call("c1", EDIT), responses_text("done")]);
+    let mut pty = Pty::start_args(&fake.base, false, &["edit it"]);
+    pty.wait_for("The model is editing its own context", 1);
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+}
+
+#[test]
+fn quitting_while_the_turns_end_waits_for_the_stage_cuts_it_short() {
+    // the reply has come, and the turn's end waits for the slam to play out; the person quits meanwhile: the stage
+    // is cut short and its line kept, not waited out with the screen frozen
+    let fake = serve(vec![responses_call("c1", EDIT), responses_text("done")]);
+    let mut pty = Pty::start_args(&fake.base, false, &["edit it"]);
+    pty.wait_for("The model is editing its own context", 1);
+    wait_until(|| fake.requests.lock().unwrap().len() == 2, "the reply", &pty);
+    std::thread::sleep(Duration::from_millis(500)); // the turn's end is now waiting for the stage
+    let t0 = Instant::now();
+    pty.send("\x04\x04"); // a turn needs a second
+    assert_eq!(pty.wait_exit(), 0);
+    assert!(t0.elapsed() < Duration::from_secs(4), "quitting took {:?}", t0.elapsed());
+    let raw = pty.raw();
+    let scrollback = plain(&raw[raw.rfind("\x1b[?1049l").unwrap()..]);
+    assert!(scrollback.contains("The model edited its own context"), "the stage's line is kept: {scrollback}");
 }
 
 #[test]

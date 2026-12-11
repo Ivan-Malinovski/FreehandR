@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const HELP: &[(&str, &str)] = &[
@@ -226,12 +226,18 @@ struct Staging {
 }
 
 impl Staging {
+    /// The stage, also after a panic while it was held (it holds nothing a half-done change can break): the screen's
+    /// next frame and the next turn go on.
+    fn lock(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// An event on its way to the renderer: false when it goes on, true when the stage takes it. An edit big enough
     /// to see starts a slam when none plays (Python's `Session.observe` and `context_edited`): from the share of the
     /// window before it to the estimate after, which the footer shows until the turn ends. A second edit while one
     /// plays only moves the bar, and everything waits behind the stage.
     fn hold(&self, kind: &str, data: &Value) -> bool {
-        let mut st = self.stage.lock().unwrap();
+        let mut st = self.lock();
         if kind == "transcript_edit" {
             let num = |k: &str| data.get(k).and_then(Value::as_f64);
             let (before, after) = match (st.window, num("tokens_before").filter(|t| *t != 0.0), num("tokens_after_est"))
@@ -255,17 +261,18 @@ impl Staging {
     fn release(&self, st: &mut Stage, renderer: &Mutex<Renderer>) {
         st.slam = None;
         let held = std::mem::take(&mut st.held);
-        let mut r = renderer.lock().unwrap();
+        // a turn's end may go on: it needs the stage, which is still taken, so its lines come after these; and a
+        // bug in printing them leaves it nothing to wait for
+        self.closed.notify_all();
+        let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
         for (kind, data) in held {
             r.observe(&kind, &data);
         }
-        drop(r);
-        self.closed.notify_all();
     }
 
     /// Release what was held once the slam has played (the screen's tick); true while it still plays.
     fn tick(&self, renderer: &Mutex<Renderer>) -> bool {
-        let mut st = self.stage.lock().unwrap();
+        let mut st = self.lock();
         match &st.slam {
             Some(slam) if slam.done(None) => self.release(&mut st, renderer),
             Some(_) => return true,
@@ -277,14 +284,44 @@ impl Staging {
     /// Before a turn's last lines: let the stage close, or cut it short (*cut*), so its line comes first (Python's
     /// `Session.wait_stage`).
     fn wait(&self, renderer: &Mutex<Renderer>, cut: bool) {
-        let st = self.stage.lock().unwrap();
+        let st = self.lock();
         let most = Duration::from_secs_f64(meter::TOTAL / meter::FPS + 1.0);
         let (mut st, _) = self
             .closed
             .wait_timeout_while(st, if cut { Duration::ZERO } else { most }, |st| st.slam.is_some())
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         if st.slam.is_some() {
             self.release(&mut st, renderer);
+        }
+    }
+}
+
+/// After a turn ended in a bug: the stage cut short, so its line and what it held come first, as when a turn fails
+/// (Python's `wait_stage(cut=True)`); then what went wrong and where (*panics*), kept off the full screen (there it
+/// would be drawn over), and the turn closed in the log.
+fn stopped_unexpectedly(renderer: &Mutex<Renderer>, stage: &Staging, panics: Vec<String>) {
+    renderer.clear_poison();
+    stage.wait(renderer, true);
+    let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+    for message in panics {
+        r.error(&message);
+    }
+    r.close_turn(vec![crate::rich::seg("the turn stopped unexpectedly", "err")]);
+}
+
+/// The stage's tick on the screen thread: true while the slam plays. What the stage held was printed on the worker
+/// before there was a stage, where a bug ends the turn (`Repl::recover`); here one is reported in the log (with
+/// *panics*, where it happened) and the screen goes on.
+fn tick_stage(stage: &Staging, renderer: &Mutex<Renderer>, panics: impl FnOnce() -> Vec<String>) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage.tick(renderer))) {
+        Ok(playing) => playing,
+        Err(_) => {
+            renderer.clear_poison();
+            let mut r = renderer.lock().unwrap();
+            for message in panics() {
+                r.error(&message);
+            }
+            false
         }
     }
 }
@@ -478,15 +515,8 @@ impl Repl {
     /// After a turn ended in a bug (a panic in the worker): the session goes on, the turn is closed in the log, and
     /// what was queued goes back in the input.
     fn recover(&mut self) -> Vec<String> {
-        self.renderer.clear_poison();
         self.queued.clear_poison();
-        let mut r = self.renderer.lock().unwrap();
-        // what went wrong and where, kept off the full screen (there it would be drawn over)
-        for message in tui::take_panics() {
-            r.error(&message);
-        }
-        r.close_turn(vec![crate::rich::seg("the turn stopped unexpectedly", "err")]);
-        drop(r);
+        stopped_unexpectedly(&self.renderer, &self.stage, tui::take_panics());
         self.close_queue()
     }
 
@@ -840,7 +870,7 @@ impl Live {
     fn run(mut repl: Repl, first: Option<String>) -> i32 {
         let log = Arc::new(tui::ScreenLog::default());
         let mut r = Renderer::new(Box::new(tui::LogWriter::new(log.clone())), true);
-        r.live = true;
+        (r.live, r.activity) = (true, true);
         *repl.renderer.lock().unwrap() = r;
         repl.log = Some(log.clone());
         let mut screen = match tui::FullScreen::enter() {
@@ -873,6 +903,7 @@ impl Live {
 
     /// Draw, read a key, act on it, until the person leaves.
     fn keys(&mut self, screen: &mut tui::FullScreen, first: Option<String>) -> std::io::Result<()> {
+        self.sync_window();
         if let Some(text) = first {
             if self.submit(&text) == Flow::Quit {
                 return Ok(());
@@ -882,12 +913,9 @@ impl Live {
             if !self.collect() {
                 return Ok(()); // the worker is gone without the session
             }
-            if let Some(repl) = &self.repl {
-                let window = repl.agent.cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w > 0.0);
-                self.stage.stage.lock().unwrap().window = window;
-            }
-            let playing = self.stage.tick(&self.renderer);
-            self.input.slam = self.stage.stage.lock().unwrap().slam.clone();
+            self.sync_window();
+            let playing = tick_stage(&self.stage, &self.renderer, tui::take_panics);
+            self.input.slam = self.stage.lock().slam.clone();
             let now = Instant::now();
             self.input.busy = self.turn.is_some();
             self.input.queued = self.queued.lock().unwrap().messages.clone();
@@ -931,12 +959,23 @@ impl Live {
         }
     }
 
+    /// The session's context window, for the stage: kept up between turns, and set as a turn starts, since a message
+    /// given with the command starts one before the screen's loop. Only the full screen sets it: with no window an
+    /// edit is not held, as there is no screen to play it.
+    fn sync_window(&self) {
+        if let Some(repl) = &self.repl {
+            let window = repl.agent.cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w > 0.0);
+            self.stage.lock().window = window;
+        }
+    }
+
     /// The activity line and what is under it while the model works (Python's `Session.activity`), read off the
     /// renderer; nothing between turns.
     fn activity(&self, width: usize) -> Vec<String> {
         let Some(t) = &self.turn else { return vec![] };
         let now = crate::util::now();
-        let mut r = self.renderer.lock().unwrap();
+        // a panic on the worker may have left it poisoned, until `recover` clears that: the screen reads it anyway
+        let mut r = self.renderer.lock().unwrap_or_else(PoisonError::into_inner);
         let doing = tui::Doing {
             doing: if t.stopping { "Stopping".into() } else { r.doing(now) },
             elapsed: now - t.t0,
@@ -953,7 +992,7 @@ impl Live {
             (Some(repl), _) => render::footer(&repl.agent),
             // after a context edit, the estimate the stage landed on
             (None, Some(t)) => {
-                let estimate = self.stage.stage.lock().unwrap().estimate;
+                let estimate = self.stage.lock().estimate;
                 tui::Footer { level: estimate.or(t.was.footer.level), ..t.was.footer.clone() }
             }
             (None, None) => tui::Footer { model: String::new(), level: None, tail: String::new() },
@@ -1035,6 +1074,7 @@ impl Live {
 
     /// Send *text* as a turn: the session goes to a worker thread until the turn ends.
     fn start(&mut self, text: &str) {
+        self.sync_window();
         let Some(mut repl) = self.repl.take() else { return };
         let shared = repl.agent.shared.clone();
         // from here on a stop is kept, also one that comes before the worker calls the model (Python's start_turn)
@@ -1048,10 +1088,10 @@ impl Live {
             trusted: repl.trusted(),
         };
         self.queued.lock().unwrap().open = true;
-        self.stage.stage.lock().unwrap().estimate = None;
+        self.stage.lock().estimate = None;
         {
             let mut r = self.renderer.lock().unwrap();
-            r.stream_chars = 0;
+            r.start_turn();
             r.server = render::netloc(repl.agent.cfg.get("api_base").and_then(Value::as_str).unwrap_or(""));
         }
         let (tx, done) = mpsc::channel();
@@ -1128,6 +1168,10 @@ impl Live {
         let mut goodbye = None;
         if let Some(t) = self.turn.take() {
             t.shared.cancel();
+            // the screen goes, and its stage with it: what it held is printed now, so a turn's end waiting for the
+            // slam goes on at once; with no window, a later edit is not held for a screen that will not play it
+            self.stage.lock().window = None;
+            self.stage.wait(&self.renderer, true);
             match t.done.recv_timeout(STOPPING_FOR) {
                 Ok(ended) => self.repl = Some(ended.repl),
                 Err(_) => goodbye = Some(render::goodbye_text(&t.was.meta, &t.was.name)),
@@ -1198,10 +1242,83 @@ mod tests {
     fn staged(window: f64) -> (Staging, Arc<Mutex<Renderer>>, Buf) {
         let buf = Buf::default();
         let mut r = Renderer::new(Box::new(buf.clone()), false);
-        r.live = true;
+        (r.live, r.activity) = (true, true); // as on the full screen, which has the stage
         let stage = Staging::default();
         stage.stage.lock().unwrap().window = Some(window);
         (stage, Arc::new(Mutex::new(r)), buf)
+    }
+
+    /// A writer that panics on its first write, as a bug in printing would.
+    struct Boom(Arc<std::sync::atomic::AtomicBool>, Buf);
+
+    impl Write for Boom {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            assert!(self.0.swap(true, std::sync::atomic::Ordering::SeqCst), "a bug in printing");
+            self.1.write(b)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panic_while_the_stage_is_held_leaves_it_usable() {
+        // a bug on the worker while it holds the stage (in `hold`) must not stop the screen's next frame, nor the
+        // next turn's stage
+        let (stage, renderer, _) = staged(10_000.0);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = stage.stage.lock().unwrap();
+            panic!("a bug while the stage is held");
+        }));
+        assert!(stage.stage.is_poisoned());
+        let edit = json!({"when": "mid-turn", "tokens_before": 7_800, "tokens_after_est": 1_560});
+        assert!(stage.hold("transcript_edit", &edit));
+        assert!(stage.tick(&renderer));
+        stage.wait(&renderer, true);
+        assert!(stage.stage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slam.is_none());
+    }
+
+    #[test]
+    fn a_bug_in_printing_what_the_stage_held_does_not_take_the_screen_down() {
+        // the screen thread prints what the stage held once the slam has played: a panic there is reported, the
+        // renderer goes on, and the turn's end does not wait out the stage's longest wait
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(Boom(Arc::default(), buf.clone())), false);
+        (r.live, r.activity) = (true, true);
+        let renderer = Arc::new(Mutex::new(r));
+        let stage = Arc::new(Staging::default());
+        let start = meter::mono() - meter::TOTAL / meter::FPS - 1.0;
+        stage.stage.lock().unwrap().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
+        stage.stage.lock().unwrap().held.push(("compaction_start".into(), json!({})));
+        let waiting = {
+            let (stage, renderer) = (stage.clone(), renderer.clone());
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                stage.wait(&renderer, false);
+                t0.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200)); // the turn's end waits for the stage
+        assert!(!tick_stage(&stage, &renderer, || vec!["where it went wrong".into()]));
+        assert!(!renderer.is_poisoned());
+        assert!(waiting.join().unwrap() < Duration::from_secs(2));
+        assert!(text(&buf).contains("where it went wrong"), "{:?}", text(&buf));
+    }
+
+    #[test]
+    fn a_turn_that_ends_in_a_bug_cuts_the_stage_and_prints_its_line_first() {
+        // as when a turn fails (Python's `wait_stage(cut=True)`): the stage's line, then what went wrong
+        let (stage, renderer, buf) = staged(10_000.0);
+        let edit = json!({"when": "mid-turn", "tokens_before": 7_800, "tokens_after_est": 1_560});
+        assert!(stage.hold("transcript_edit", &edit));
+        stopped_unexpectedly(&renderer, &stage, vec!["where it went wrong".into()]);
+        assert!(stage.stage.lock().unwrap().slam.is_none());
+        let printed = text(&buf);
+        let at = |what: &str| printed.find(what);
+        let (edit, error, stopped) =
+            (at("The model edited its own context"), at("where it went wrong"), at("the turn stopped unexpectedly"));
+        assert!(edit.is_some() && edit < error && error < stopped, "{printed}");
     }
 
     fn text(buf: &Buf) -> String {

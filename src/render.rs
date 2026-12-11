@@ -369,8 +369,8 @@ impl Spinner {
         self.label = None;
         if let Some((tx, thread)) = self.turning.take() {
             drop(tx);
-            let _ = thread.join();
-            let mut out = self.stream.lock().unwrap();
+            let _ = thread.join(); // a panic painting a frame ended the thread: the line is cleared all the same
+            let mut out = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = out.write_all(b"\r\x1b[K");
             let _ = out.flush();
         }
@@ -423,6 +423,10 @@ pub struct Renderer {
     pub width: Option<usize>,
     /// The interactive session, which leaves reasoning out unless `thinking` is "full".
     pub live: bool,
+    /// An activity line shows what the model does (the full screen): a retry and a context edit are said there
+    /// and on its stage, not in lines of their own. The interactive session on an output that is not a terminal
+    /// has none.
+    pub activity: bool,
     /// Show reasoning summaries: "off", "titles" or "full".
     pub thinking: String,
     /// A streamed reply line is in progress.
@@ -474,6 +478,7 @@ impl Renderer {
             color,
             width: None,
             live: false,
+            activity: false,
             thinking: "titles".into(),
             open: false,
             partial: String::new(),
@@ -823,8 +828,25 @@ impl Renderer {
         self.in_turn = true;
     }
 
+    /// A turn starts (Python's `Session.start_turn` zeroes the count of what it streams): a command the last one
+    /// left without its end (a turn that broke off) is not running in this one.
+    pub fn start_turn(&mut self) {
+        self.stream_chars = 0;
+        self.forget_command();
+    }
+
+    /// The command under way is over without a `tool_end`: a stop cancels it, and the agent leaves the call there.
+    /// Python's `Renderer.interrupted` keeps it, so its activity line says "Running" through the next turn.
+    fn forget_command(&mut self) {
+        if self.tool.take().is_some() {
+            (self.tool_file, self.tail) = (None, (None, vec![]));
+            (self.phase, self.phase_t0) = ("thinking", crate::util::now());
+        }
+    }
+
     /// The person stopped the turn.
     pub fn interrupted(&mut self) {
+        self.forget_command();
         self.settle();
         self.close_turn(vec![seg("Interrupted", "err"), seg(" \u{b7} tell the model what to do instead", "dim")]);
     }
@@ -1022,7 +1044,7 @@ impl Renderer {
                     self.dim(&t);
                 }
             }
-            "retry" if self.live => {
+            "retry" if self.activity => {
                 // the activity line says why and counts down; the call streams the whole reply again, and what was
                 // cut off stays in the log, which cannot take it back
                 self.retried(data, false);
@@ -1053,7 +1075,7 @@ impl Renderer {
                 if let Some(v) = data.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
                     let t = format!(" ◉ The model viewed {}", viewed_note(v));
                     self.dim(&t);
-                } else if self.live {
+                } else if self.activity {
                     self.context_edit(data);
                 } else {
                     let who = if data.get("when").and_then(Value::as_str) == Some("between turns") {
@@ -1188,6 +1210,17 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_spinner_whose_paint_panics_stops_without_a_panic() {
+        // a bug in painting a frame ends the spinner's thread with its stream's lock held: stopping it (also as
+        // the renderer is dropped) must not panic in turn
+        let paint: Paint = Arc::new(|_: char, _: &str| -> String { panic!("a bug in painting") });
+        let mut sp = Spinner::new(Box::new(Buf::default()), true, paint);
+        sp.start("thinking");
+        std::thread::sleep(Duration::from_millis(400));
+        sp.stop();
     }
 
     #[test]
@@ -1657,6 +1690,52 @@ mod tests {
         assert_eq!(r.doing(now), "Waiting for 127.0.0.1:4000 to answer");
         r.observe("stream", &json!({"event": "response.created", "data": {}}));
         assert_eq!(r.doing(now), "Thinking"); // it answered: the model thinks
+    }
+
+    #[test]
+    fn a_retry_and_a_context_edit_keep_their_lines_where_no_activity_line_shows_them() {
+        // the interactive session prints to stdout when that is not a terminal: no activity line and no stage
+        // there, so a retry and an edit keep the lines they had; the full screen says them on its activity line
+        // and its stage
+        for (activity, shown) in [(false, true), (true, false)] {
+            let buf = Buf::default();
+            let mut r = Renderer::new(Box::new(buf.clone()), false);
+            r.live = true;
+            r.activity = activity;
+            r.observe("model_call", &json!({"turn": 1}));
+            r.observe("retry", &json!({"reason": "HTTP 429", "status": 429, "wait_s": 8, "attempt": 1}));
+            r.observe("transcript_edit", &json!({"when": "mid-turn", "before": 3, "after": 1}));
+            let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.contains(" ↻ HTTP 429; retrying in 8s"), shown, "{text:?}");
+            assert_eq!(text.contains(" ↺ The model edited the context: 3 → 1 items"), shown, "{text:?}");
+            assert_eq!(text.contains("The model edited its own context"), !shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_a_stop_or_a_broken_turn_left_running_is_not_running_in_the_next_turn() {
+        // a stopped bash call has no tool_end; Python's Renderer.interrupted keeps it, so its activity line says
+        // "Running" through the next turn until the next command ends
+        let mut r = Renderer::new(Box::new(Buf::default()), false);
+        (r.live, r.activity) = (true, true);
+        let now = crate::util::now();
+        let start = |r: &mut Renderer| {
+            r.observe("model_call", &json!({"turn": 1}));
+            let args = json!({"command": "sleep 60"});
+            r.observe("tool_start", &json!({"name": "bash", "args": args, "output": "/nonexistent/t001_c1.txt"}));
+            assert_eq!(r.doing(now), "Running");
+        };
+        start(&mut r);
+        r.interrupted();
+        r.observe("model_call", &json!({"turn": 2}));
+        r.observe("stream", &json!({"event": "response.output_text.delta", "data": {"delta": "Hi"}}));
+        assert_eq!(r.doing(now), "Writing");
+        assert!(r.running(now).is_none());
+        // a turn that broke off (a panic in the worker) says nothing more: the next one starts clean
+        start(&mut r);
+        r.start_turn();
+        assert_eq!(r.doing(now), "Thinking");
+        assert!(r.running(now).is_none());
     }
 
     #[test]

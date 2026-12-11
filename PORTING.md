@@ -153,3 +153,7 @@ types the same keys into both and compares the screens. Its docstring says how t
    are faint or in plain ANSI colours (`render::sgr`), where Python uses the theme's colours. Python also leaves a
    blank line before the status line that ends a headless run (`Renderer.gap`), also when stderr is not a
    terminal; this port does not.
+7. A bash call that a stop cuts off (or a turn that breaks off) is over: the next turn's activity line says what
+   that turn does. Python's `Renderer.interrupted` keeps the call, so its activity line says "Running" through the
+   next turn until another command ends. Quitting while a turn's end waits for the context bar's slam cuts the
+   slam short and prints its line at once; Python waits for the slam to play out first.
