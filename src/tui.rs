@@ -11,6 +11,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::{cursor, queue, terminal};
 use regex::Regex;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -478,6 +479,7 @@ pub struct Frame {
 
 /// The footer under the input box, as Python's `InputArea.footer_parts` gives it: the model and its effort, the
 /// share of the context window the last request used, and what follows the bar.
+#[derive(Clone)]
 pub struct Footer {
     pub model: String,
     /// None before the first request.
@@ -1217,6 +1219,14 @@ pub const SCROLLBACK_LINES: usize = 5000;
 const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?2004h";
 const LEAVE: &str = "\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h";
 
+/// Something was drawn on the full screen past its painter (a picker, an editor, a command's echo): the next draw
+/// starts over.
+static DRAWN_OVER: AtomicBool = AtomicBool::new(false);
+
+pub fn drawn_over() {
+    DRAWN_OVER.store(true, Ordering::SeqCst);
+}
+
 /// Everything the interactive session prints, for the full screen (Python's `tui.ScreenLog`): the renderer writes
 /// here as to a terminal, colour codes included, and the pane above the input shows the newest lines. Scrolling back
 /// through it is not ported yet.
@@ -1416,7 +1426,7 @@ impl FullScreen {
         let (width, height) = self.size();
         let size = (width as u16, height as u16);
         let mut buf = String::new();
-        if size != self.size {
+        if DRAWN_OVER.swap(false, Ordering::SeqCst) || size != self.size {
             // a new size, or drawn over: everything again on a clean screen
             self.size = size;
             self.shown.clear();
@@ -1477,6 +1487,7 @@ pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
     let _ = terminal::enable_raw_mode();
     let _ = write!(out, "{ENTER}");
     let _ = out.flush();
+    drawn_over();
     result
 }
 
@@ -1485,22 +1496,25 @@ pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
     let _ = terminal::disable_raw_mode();
     let result = f();
     let _ = terminal::enable_raw_mode();
+    drawn_over(); // what was typed meanwhile was echoed
     result
 }
 
 /// The picker on the full screen, the log above it, until the person chooses or backs out.
 pub fn pick_over(log: &ScreenLog, p: &mut Picker) -> io::Result<Option<String>> {
     let mut screen = FullScreen::over();
-    loop {
+    let chosen = loop {
         let (width, height) = screen.size();
         screen.draw(&compose(log, &picker_frame(p, width), height))?;
         let Some(key) = screen.key(None)? else { continue };
         match p.handle(key) {
             Pick::Edit => continue,
-            Pick::Chosen(v) => return Ok(Some(v)),
-            Pick::Cancel => return Ok(None),
+            Pick::Chosen(v) => break Some(v),
+            Pick::Cancel => break None,
         }
-    }
+    };
+    drawn_over();
+    Ok(chosen)
 }
 
 #[cfg(test)]

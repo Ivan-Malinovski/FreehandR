@@ -504,13 +504,6 @@ impl Renderer {
     }
 
     /// A note set apart from what came before, under the thread while a turn is open.
-    /// The line an interactive session leaves in the terminal when it ends, after a blank line, as the Python
-    /// full screen prints it below the conversation when it closes.
-    pub fn goodbye(&mut self, text: &str) {
-        self.close_line();
-        self.print(&[vec![], vec![seg(clean(text), "dim")]]);
-    }
-
     pub fn notice(&mut self, text: &str, style: &str) {
         self.close_line();
         self.gap("notice");
@@ -598,6 +591,24 @@ impl Renderer {
         let t = self.paint(code, &clean(text));
         let _ = writeln!(self.out, "{t}");
         let _ = self.out.flush();
+    }
+
+    /// Lines laid out elsewhere (the welcome), written as they are.
+    pub fn raw(&mut self, text: &str) {
+        let _ = writeln!(self.out, "{text}");
+        let _ = self.out.flush();
+    }
+
+    /// A command's answer, indented under the command, beside the thread while a turn is under way (Python's
+    /// `Renderer.info`).
+    pub fn info(&mut self, text: &str, style: &str) {
+        self.close_line();
+        self.in_reply = false;
+        self.printed = true;
+        let lead = self.lead();
+        let text = vec![seg(clean(text), style)];
+        let lines = gutter(self.cols(), &lead, Some(&lead[..]), |w| rich::wrap(&text, w));
+        self.print(&lines);
     }
 
     pub fn dim(&mut self, text: &str) {
@@ -939,15 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn the_goodbye_is_set_apart_by_a_blank_line() {
-        let buf = Buf::default();
-        let mut r = Renderer::new(Box::new(buf.clone()), false);
-        r.goodbye("Session saved · freehand -c resumes it here (or --resume x)");
-        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(text, "\nSession saved · freehand -c resumes it here (or --resume x)\n");
-    }
-
-    #[test]
     fn notes() {
         assert_eq!(kfmt(48200.0), "48.2K");
         assert_eq!(kfmt(999.0), "999");
@@ -1091,6 +1093,21 @@ mod tests {
             r.close_turn(vec![seg("error: boom", "err")]);
         });
         assert_eq!(text, B);
+    }
+
+    #[test]
+    fn an_answer_is_indented_under_its_command_and_beside_the_thread_while_a_turn_is_open() {
+        let text = shown(true, |r| {
+            r.command("/model");
+            r.info("/model runs once the model is done", "dim");
+            r.user("go", &[]);
+            r.info("Not sent: later · back in the input", "dim");
+        });
+        let band = format!(" › go{}", " ".repeat(35));
+        let want = format!(
+            " › /model\n  /model runs once the model is done\n\n{band}\n │  Not sent: later · back in the input\n"
+        );
+        assert_eq!(text, want);
     }
 
     #[test]

@@ -1,0 +1,274 @@
+//! The interactive session on its full screen as a person runs it: the program in a pseudo-terminal of its own,
+//! against the fake model server, with a home of its own (tests/test_fullscreen.py, tests/test_tui_details.py).
+mod common;
+
+use common::*;
+use regex::Regex;
+use serde_json::json;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The program in a pseudo-terminal of 100 x 30 cells. Its home and Freehand home are fresh folders whose settings
+/// send the model calls to *api_base* and trust the folder it works in; the key is the fake one.
+struct Pty {
+    master: std::fs::File,
+    out: Arc<Mutex<Vec<u8>>>,
+    child: Child,
+    _dirs: tempfile::TempDir,
+}
+
+impl Pty {
+    fn start(api_base: &str) -> Pty {
+        let dirs = tempfile::tempdir().unwrap();
+        let (home, freehand_home, work) =
+            (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
+        for d in [&home, &freehand_home, &work] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let settings = json!({"api_base": api_base, "theme": "dark", "session_titles": "off",
+            "projects": {freehand::session::project_key(&work): "trusted"}});
+        std::fs::write(freehand_home.join("config.json"), settings.to_string()).unwrap();
+        let mut size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills in two new descriptors, owned from here on.
+        let rc =
+            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
+        assert_eq!(rc, 0, "openpty");
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
+        // nothing of the person's environment: no keys, no Freehand home
+        cmd.env_clear()
+            .current_dir(&work)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("FREEHAND_HOME", &freehand_home)
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .env("OPENAI_API_KEY", KEY)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: only async-signal-safe calls between fork and exec; the terminal becomes the program's own.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        drop(cmd); // the copies of the terminal's end here close: reading ends when the program does
+        let out = Arc::new(Mutex::new(vec![]));
+        let (mut reader, sink) = (master.try_clone().unwrap(), out.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Pty { master, out, child, _dirs: dirs }
+    }
+
+    /// Everything the program wrote to the terminal.
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+    }
+
+    fn send(&mut self, keys: &str) {
+        self.master.write_all(keys.as_bytes()).unwrap();
+        self.master.flush().unwrap();
+    }
+
+    /// Wait until the screen has shown *what* (with the terminal codes taken out) *times* times.
+    fn wait_for(&self, what: &str, times: usize) {
+        wait_until(|| plain(&self.raw()).matches(what).count() >= times, &format!("{what:?} x{times}"), self);
+    }
+
+    fn wait_exit(&mut self) -> i32 {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                std::thread::sleep(Duration::from_millis(200)); // the last output, read by the thread
+                return status.code().unwrap_or(-1);
+            }
+            assert!(Instant::now() < end, "the program did not end; it showed:\n{}", plain(&self.raw()));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_until(check: impl Fn() -> bool, what: &str, pty: &Pty) {
+    let end = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < end, "timed out waiting for {what}; the screen showed:\n{}", plain(&pty.raw()));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The text of terminal output without its control sequences.
+fn plain(raw: &str) -> String {
+    let re = Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()=>][0-9A-Z]?").unwrap();
+    re.replace_all(raw, "").into_owned()
+}
+
+/// What the program left DEC private mode *n* in: set, reset, or None when it never touched it.
+fn mode(raw: &str, n: u32) -> Option<bool> {
+    let re = Regex::new(r"\x1b\[\?([0-9;]+)([hl])").unwrap();
+    let n = n.to_string();
+    re.captures_iter(raw).filter(|c| c[1].split(';').any(|p| p == n)).last().map(|c| &c[2] == "h")
+}
+
+fn reply_text(text: &str) -> String {
+    sse(&[
+        json!({"type": "response.output_text.delta", "delta": text}),
+        json!({"type": "response.output_item.done", "output_index": 0,
+               "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text",
+                   "text": text}]}}),
+        json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.1-sol",
+            "usage": usage()}}),
+    ])
+}
+
+/// A reply the server keeps until the sender says to send it (or is dropped), so the model is surely working.
+fn held(text: &str) -> (Reply, mpsc::Sender<()>) {
+    let (go, wait) = mpsc::channel();
+    let body = reply_text(text);
+    let reply = Reply::Raw(Box::new(move |stream| {
+        let _ = wait.recv_timeout(WAIT);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        let _ = stream.flush();
+    }));
+    (reply, go)
+}
+
+/// The text of the last message the person sent in a request (the first one carries the context block first).
+fn last_user_text(req: &Req) -> String {
+    let input = req.body["input"].as_array().cloned().unwrap_or_default();
+    let message = input.iter().rev().find(|i| i["role"] == "user").cloned().unwrap_or_default();
+    let parts = message["content"].as_array().cloned().unwrap_or_default();
+    parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("")
+}
+
+#[test]
+fn quitting_gives_the_terminal_back_as_it_was_and_leaves_the_conversation_in_its_scrollback() {
+    let fake = serve(vec![responses_text(&"hello ".repeat(60))]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    let raw = pty.raw();
+    let welcome = raw.find("Give the model a freehand!").unwrap();
+    assert!(raw.find("\x1b[?1049h").is_some_and(|at| at < welcome), "the welcome is drawn on the alternate screen");
+    assert_eq!(mode(&raw, 7), Some(false), "no line wrap on the full screen");
+    pty.send("hi\r");
+    pty.wait_for("Worked for", 1);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let raw = pty.raw();
+    // left as the full screen sets them, the shell afterwards would cut every long line at the edge (no wrapping) or
+    // print mouse movements as text
+    assert_eq!(mode(&raw, 1049), Some(false), "the alternate screen is left");
+    assert_eq!(mode(&raw, 7), Some(true), "lines wrap again");
+    assert_ne!(mode(&raw, 25), Some(false), "the cursor shows");
+    for mouse in [1000, 1002, 1003, 1006] {
+        assert_ne!(mode(&raw, mouse), Some(true), "mouse mode {mouse} is off");
+    }
+    assert_ne!(mode(&raw, 2004), Some(true), "bracketed paste is off");
+    assert_eq!(raw.matches("\x1b[?1049h").count(), 1, "the alternate screen is entered once");
+    // what was said stays in the scrollback, written out once the alternate screen is gone
+    let after = plain(raw.rsplit("\x1b[?1049l").next().unwrap());
+    assert!(after.contains("Freehand") && after.contains("› hi"), "{after}");
+    let (hello, saved) = (after.find("hello hello").unwrap(), after.find("Session saved").unwrap());
+    assert!(hello < saved && after.contains("--resume "), "{after}");
+    let before = after[..saved].replace("\r\n", "\n"); // the terminal starts each new line at its left edge
+    assert!(Regex::new(r"Worked for \d+s\n\n$").unwrap().is_match(&before), "a blank line before the goodbye: {after}");
+}
+
+#[test]
+fn a_message_written_while_the_model_works_waits_for_its_next_step() {
+    let (first, release) = held("first reply");
+    let fake = serve(vec![first, responses_text("second reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("first\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
+    pty.wait_for("enter queues a message", 1);
+    pty.send("second\r");
+    pty.wait_for("↳ second · at the next step", 1);
+    release.send(()).unwrap();
+    // the model had no next step: the message is the next turn
+    pty.wait_for("Worked for", 2);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(last_user_text(&requests[1]), "second");
+    let after = plain(pty.raw().rsplit("\x1b[?1049l").next().unwrap());
+    let order: Vec<usize> =
+        ["› first", "first reply", "› second", "second reply"].iter().map(|t| after.find(t).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{after}");
+}
+
+#[test]
+fn esc_stops_the_model_and_what_it_did_not_get_goes_back_before_what_is_typed() {
+    let (first, release) = held("too late");
+    let fake = serve(vec![first, responses_text("ok")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("run the long job\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
+    pty.send("and then this\r");
+    pty.wait_for("↳ and then this", 1);
+    pty.send("typed meanwhile");
+    pty.wait_for("› typed meanwhile", 1);
+    pty.send("\x1b");
+    pty.wait_for("Not sent: and then this · back in the input", 1);
+    pty.wait_for("Interrupted", 1);
+    drop(release); // the server goes on to the next request
+    pty.send("\r"); // what is in the input now
+    pty.wait_for("Worked for", 1);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(last_user_text(&requests[1]), "and then this\n\ntyped meanwhile");
+}
+
+#[test]
+fn up_on_an_empty_input_takes_back_a_queued_message_before_the_model_reads_it() {
+    let (first, release) = held("done");
+    let fake = serve(vec![first, responses_text("ok")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("run the job\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
+    pty.send("oops, not this\r");
+    pty.wait_for("↳ oops, not this", 1);
+    pty.send("\x1b[A");
+    pty.wait_for("› oops, not this", 1);
+    release.send(()).unwrap();
+    pty.wait_for("Worked for", 1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1, "nothing was left queued to send after the turn");
+    pty.send("\r"); // the message taken back, sent now
+    pty.wait_for("Worked for", 2);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(last_user_text(&requests[1]), "oops, not this");
+}

@@ -1,17 +1,21 @@
-//! The interactive session: the input box of `tui`, the conversation printed as it streams, Ctrl-C to stop a turn,
-//! and the slash commands. Most of the Python Freehand's full-screen interface (rewind, file snapshots, themes) is not
+//! The interactive session: the input box of `tui`, the conversation printed as it streams, Ctrl-C or Esc to stop a
+//! turn, and the slash commands. In a terminal it runs on one fixed full screen, as the Python Freehand's does: the
+//! conversation in a log above the input, which stays live while the model works (`Live`). Much of the Python
+//! Freehand's full-screen interface (the activity line, scrolling, search, rewind, file snapshots, themes) is not
 //! ported; the commands below act on the same session files.
 
 use crate::cli::{record_message, watch_interrupts, Cli};
 use crate::render::{self, Renderer};
-use crate::runtime::agent::{Agent, TurnError};
+use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::session;
 use crate::tui;
 use serde_json::{json, Map, Value};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const HELP: &[(&str, &str)] = &[
     ("/new", "start a new session in this directory"),
@@ -65,29 +69,44 @@ fn session_row(s: &session::Info) -> String {
     format!("{title}  ({}, {} call{}{cost})", s.id(), s.turns, if s.turns != 1 { "s" } else { "" })
 }
 
-fn pick_session(cwd: &Path, wanted: Option<&str>, latest: bool) -> Option<PathBuf> {
+/// The session *wanted* names, the newest in *cwd* (*latest*), or one chosen from a list asked in the terminal: on
+/// the full screen (*full*) the question leaves it for a moment. What went wrong goes to *say*.
+fn pick_session(
+    cwd: &Path,
+    wanted: Option<&str>,
+    latest: bool,
+    full: bool,
+    say: &mut dyn FnMut(&str),
+) -> Option<PathBuf> {
     if let Some(w) = wanted.filter(|w| !w.is_empty()) {
         let found = session::find(w);
         if found.is_none() {
-            eprintln!("No single session matches '{w}'.");
+            say(&format!("No single session matches '{w}'."));
         }
         return found;
     }
     let found = session::for_cwd(cwd, true);
     if found.is_empty() {
-        eprintln!("No earlier session in this directory; starting a new one.");
+        say("No earlier session in this directory; starting a new one.");
         return None;
     }
     if latest {
         return Some(found[0].path.clone());
     }
-    for (i, s) in found.iter().take(20).enumerate() {
-        eprintln!("{:>3}  {}", i + 1, session_row(s));
+    let ask = || {
+        for (i, s) in found.iter().take(20).enumerate() {
+            eprintln!("{:>3}  {}", i + 1, session_row(s));
+        }
+        let mut ed = rustyline::DefaultEditor::new().ok()?;
+        let answer = ed.readline("Resume which session? (number, Enter starts a new one) ").ok()?;
+        let n: usize = answer.trim().parse().ok()?;
+        found.get(n.checked_sub(1)?).map(|s| s.path.clone())
+    };
+    if full {
+        tui::suspended(ask)
+    } else {
+        ask()
     }
-    let mut ed = rustyline::DefaultEditor::new().ok()?;
-    let answer = ed.readline("Resume which session? (number, Enter starts a new one) ").ok()?;
-    let n: usize = answer.trim().parse().ok()?;
-    found.get(n.checked_sub(1)?).map(|s| s.path.clone())
 }
 
 pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) -> i32 {
@@ -95,8 +114,11 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
         eprintln!("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.");
         return 2;
     }
-    let mut d =
-        if args.cont || args.resume.is_some() { pick_session(cwd, args.resume.as_deref(), args.cont) } else { None };
+    let mut d = if args.cont || args.resume.is_some() {
+        pick_session(cwd, args.resume.as_deref(), args.cont, false, &mut |m| eprintln!("{m}"))
+    } else {
+        None
+    };
     let resumed = d.is_some();
     if let (Some(old), true) = (&d, args.fork) {
         match session::fork(old) {
@@ -162,22 +184,55 @@ pub struct Repl {
     fresh: bool,
     /// The models the picker offers, fetched once.
     models: Option<Vec<(String, String)>>,
+    /// On the full screen: the log the renderer writes to.
+    log: Option<Arc<tui::ScreenLog>>,
+    /// Messages typed while the model works (Python's `Session.queued`).
+    queued: Arc<Mutex<Queue>>,
+}
+
+/// Messages typed while the model works, under one lock with whether a turn takes them (Python's `Session.queued`
+/// and `queue_lock`).
+#[derive(Default)]
+struct Queue {
+    /// Oldest first, until the model gets them.
+    messages: Vec<String>,
+    /// A turn runs and takes messages; false once it has given back what it did not deliver.
+    open: bool,
 }
 
 impl Repl {
     pub fn open(dir: &Path, cwd: &Path) -> Result<Repl, String> {
+        let mut log = Renderer::stdout();
+        // the interactive session: reasoning stays out of the log unless /thinking full is set
+        log.live = true;
+        Repl::open_with(dir, cwd, Arc::new(Mutex::new(log)), Arc::default())
+    }
+
+    /// Open the session in *dir*, printing with *renderer* (the one already on screen when switching sessions).
+    fn open_with(
+        dir: &Path,
+        cwd: &Path,
+        renderer: Arc<Mutex<Renderer>>,
+        queued: Arc<Mutex<Queue>>,
+    ) -> Result<Repl, String> {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
-        let mut log = Renderer::stdout();
-        // the interactive session: reasoning stays out of the log unless /thinking full is set
-        log.live = true;
-        let renderer = Arc::new(Mutex::new(log));
-        let r2 = renderer.clone();
-        agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
+        let (r2, q2) = (renderer.clone(), queued.clone());
+        agent.observer = Some(Box::new(move |k, v| {
+            if k == "delivered" {
+                // the model has the oldest queued message now (Python's Session.observe)
+                let mut q = q2.lock().unwrap();
+                if !q.messages.is_empty() {
+                    q.messages.remove(0);
+                }
+            }
+            r2.lock().unwrap().observe(k, v)
+        }));
         let fresh = agent.items.is_empty();
-        Ok(Repl { dir: dir.to_path_buf(), cwd: cwd.to_path_buf(), agent, renderer, fresh, models: None })
+        let (dir, cwd) = (dir.to_path_buf(), cwd.to_path_buf());
+        Ok(Repl { dir, cwd, agent, renderer, fresh, models: None, log: None, queued })
     }
 
     fn say(&self, text: &str) {
@@ -212,11 +267,9 @@ impl Repl {
         let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
         let mut r = self.renderer.lock().unwrap();
         r.close_line();
-        let mut out = std::io::stdout();
         for row in tui::banner_rows(&version, &lines, width) {
-            let _ = writeln!(out, "{row}");
+            r.raw(&row);
         }
-        let _ = out.flush();
         // what comes next is set apart from the welcome, as in Python
         r.mark_printed();
         if let Some(t) = title.filter(|_| !self.fresh) {
@@ -227,10 +280,11 @@ impl Repl {
         }
     }
 
-    pub fn run(&mut self, first: Option<String>) -> i32 {
+    /// The session until the person leaves: on the full screen in a terminal, else with the input drawn in place
+    /// below what was printed (the output goes to a file or a pipe).
+    pub fn run(mut self, first: Option<String>) -> i32 {
         if std::io::stdout().is_terminal() {
-            // start on a clean page, as the Python Freehand: the shell commands before are gone, the welcome on top
-            print!("\x1b[2J\x1b[3J\x1b[H");
+            return Live::run(self, first);
         }
         self.banner();
         let history = crate::runtime::auth::home().join("history.txt");
@@ -266,24 +320,69 @@ impl Repl {
                     Flow::Go => {}
                 }
             } else {
-                self.send(text);
+                self.send(text, true);
             }
         }
         let _ = tui::write_history(&history, &input.history, 1000);
-        let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut r = self.renderer.lock().unwrap();
-        if std::io::stdout().is_terminal() {
-            // what the session used and how to come back to it, below the conversation, where the Python full
-            // screen leaves it when it closes
-            r.goodbye(&render::goodbye_text(&self.agent.meta, &name));
-        } else {
-            r.notice("Session saved · freehand -c resumes it here", "dim");
-        }
+        self.renderer.lock().unwrap().notice("Session saved · freehand -c resumes it here", "dim");
         0
     }
 
-    /// Run one turn.
-    pub fn send(&mut self, text: &str) {
+    fn name(&self) -> String {
+        self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// One turn on the full screen, in the worker thread (Python's `Session.start_turn`): the message, then what was
+    /// queued after the model's last step as the next message, until a turn fails or is stopped. The messages the
+    /// model did not get are said in the log and returned, for the input to take back.
+    fn work(&mut self, text: &str) -> Vec<String> {
+        let mut message = Some(text.to_string());
+        while let Some(m) = message.take() {
+            if !self.send(&m, false) {
+                break;
+            }
+            let mut queued = self.queued.lock().unwrap();
+            let leftovers: Vec<String> = self.agent.shared.take_pending().into_iter().map(|(t, _)| t).collect();
+            if !leftovers.is_empty() {
+                queued.messages.clear();
+                message = Some(leftovers.join("\n\n"));
+            }
+        }
+        // a failed or stopped turn leaves no message unseen for the next request (Python's return_pending)
+        let unsent = self.close_queue();
+        let mut r = self.renderer.lock().unwrap();
+        if !unsent.is_empty() {
+            let heads: Vec<String> = unsent
+                .iter()
+                .map(|t| crate::util::splitlines(t).next().unwrap_or("").chars().take(60).collect())
+                .collect();
+            r.info(&format!("Not sent: {} · back in the input", heads.join(" / ")), "dim");
+        }
+        r.close_line();
+        unsent
+    }
+
+    /// After a turn ended in a bug (a panic in the worker): the session goes on, the turn is closed in the log, and
+    /// what was queued goes back in the input.
+    fn recover(&mut self) -> Vec<String> {
+        self.renderer.clear_poison();
+        self.queued.clear_poison();
+        tui::drawn_over(); // the panic's message went to the terminal
+        self.renderer.lock().unwrap().close_turn(vec![crate::rich::seg("the turn stopped unexpectedly", "err")]);
+        self.close_queue()
+    }
+
+    /// The turn takes no more messages: those it did not deliver, out of the agent's inbox.
+    fn close_queue(&mut self) -> Vec<String> {
+        let mut queued = self.queued.lock().unwrap();
+        queued.messages.clear();
+        queued.open = false;
+        self.agent.shared.take_pending().into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Run one turn. True when the model replied or finished its task, false when the turn failed or was stopped.
+    /// *clear_cancel*: a stop asked for before it starts is forgotten.
+    pub fn send(&mut self, text: &str, clear_cancel: bool) -> bool {
         let at = self.agent.items.len();
         let mut body = text.to_string();
         if self.fresh {
@@ -294,22 +393,33 @@ impl Repl {
         self.renderer.lock().unwrap().user(text, &[]);
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
-        let result = self.agent.submit(&body, vec![], true);
+        let result = self.agent.submit(&body, vec![], clear_cancel);
         let elapsed = t0.elapsed().as_secs_f64();
         match result {
             Ok((status, summary)) => {
                 let mut r = self.renderer.lock().unwrap();
-                if status == "replied" || status == "done" {
+                let replied = status == "replied" || status == "done";
+                if replied {
                     r.finish_reply(&summary);
                 }
                 r.end_turn(&status, &summary, elapsed);
+                replied
             }
             Err(TurnError::Cancelled) => {
                 self.agent.interrupted();
                 self.renderer.lock().unwrap().interrupted();
+                false
             }
-            Err(e) => self.renderer.lock().unwrap().close_turn(vec![crate::rich::seg(e.to_string(), "err")]),
+            Err(e) => {
+                self.renderer.lock().unwrap().close_turn(vec![crate::rich::seg(e.to_string(), "err")]);
+                false
+            }
         }
+    }
+
+    /// The folder the model works in: commands typed with `!` run there too.
+    fn workdir(&self) -> PathBuf {
+        self.agent.cfg.get("workdir").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| self.cwd.clone())
     }
 
     /// `!command`: run it here and share what it printed with the model.
@@ -317,43 +427,15 @@ impl Repl {
         if command.is_empty() {
             return;
         }
-        let workdir = self
-            .agent
-            .cfg
-            .get("workdir")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.cwd.clone());
-        let out = Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .current_dir(&workdir)
-            .stdin(std::process::Stdio::null())
-            .output();
-        let (rc, output) = match out {
-            Ok(o) => (
-                o.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
-            ),
-            Err(e) => (-1, e.to_string()),
-        };
-        {
-            let mut r = self.renderer.lock().unwrap();
-            r.line("35", &format!(" ! {command}"));
-            for l in output.lines().take(40) {
-                r.dim(&format!("   {l}"));
-            }
-            if rc != 0 {
-                r.warn(&format!("   exit {rc}"));
-            }
-        }
-        let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+        let shared = run_shell(&self.renderer, command, &self.workdir(), self.log.is_some());
         self.agent.add_user_context(&shared);
     }
 
+    /// Go on in the session in *d*, on the same screen: what was printed stays, the new session's welcome follows.
     fn switch_to(&mut self, d: PathBuf) {
-        match Repl::open(&d, &self.cwd) {
-            Ok(new) => {
+        match Repl::open_with(&d, &self.cwd, self.renderer.clone(), self.queued.clone()) {
+            Ok(mut new) => {
+                new.log = self.log.take();
                 *self = new;
                 self.banner();
             }
@@ -361,19 +443,22 @@ impl Repl {
         }
     }
 
+    /// Ask in the terminal, leaving the full screen for the question when the session is on it.
+    fn ask<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.log.is_some() {
+            tui::suspended(f)
+        } else {
+            f()
+        }
+    }
+
     fn command(&mut self, text: &str) -> Flow {
         let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
         match name {
             "/quit" | "/exit" | "/q" => return Flow::Quit,
-            "/help" | "/?" => {
-                let mut r = self.renderer.lock().unwrap();
-                for (c, about) in HELP {
-                    r.dim(&format!("  {c:<10} {about}"));
-                }
-                r.dim("  !command   run a command here and share its output with the model");
-            }
+            "/help" | "/?" => help(&mut self.renderer.lock().unwrap()),
             "/new" | "/clear" => {
-                if session::trust(&self.cwd).is_none() && ask_trust(&self.cwd).is_none() {
+                if session::trust(&self.cwd).is_none() && self.ask(|| ask_trust(&self.cwd)).is_none() {
                     return Flow::Go;
                 }
                 match session::create(Some(&self.cwd), true, &Map::new(), true) {
@@ -382,7 +467,10 @@ impl Repl {
                 }
             }
             "/resume" => {
-                if let Some(d) = pick_session(&self.cwd, Some(arg).filter(|a| !a.is_empty()), false) {
+                let r = self.renderer.clone();
+                let mut say = |m: &str| r.lock().unwrap().dim(m);
+                let wanted = Some(arg).filter(|a| !a.is_empty());
+                if let Some(d) = pick_session(&self.cwd, wanted, false, self.log.is_some(), &mut say) {
                     self.switch_to(d);
                 }
             }
@@ -425,16 +513,7 @@ impl Repl {
                     self.say(&format!("Effort is {now}. {e}"));
                 }
             },
-            "/thinking" => {
-                let mut r = self.renderer.lock().unwrap();
-                if ["off", "titles", "full"].contains(&arg) {
-                    r.thinking = arg.to_string();
-                    r.dim(&format!("Reasoning summaries: {arg}."));
-                } else {
-                    let now = r.thinking.clone();
-                    r.dim(&format!("Reasoning summaries: {now}. Choose off, titles or full."));
-                }
-            }
+            "/thinking" => thinking(&mut self.renderer.lock().unwrap(), arg),
             "/context" => self.edit_context(),
             "/export" => {
                 let target = if arg.is_empty() {
@@ -447,16 +526,8 @@ impl Repl {
                     Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
                 }
             }
-            "/skills" => {
-                let found = session::skills(&self.cwd, self.trusted());
-                if found.is_empty() {
-                    self.say("No skills.");
-                }
-                for s in found {
-                    self.say(&format!("{}  {}", s.name, s.description));
-                }
-            }
-            _ => self.say(&format!("Unknown command {name}; /help lists them.")),
+            "/skills" => skills(&mut self.renderer.lock().unwrap(), &self.cwd, self.trusted()),
+            _ => unknown(&mut self.renderer.lock().unwrap(), name),
         }
         Flow::Go
     }
@@ -476,7 +547,11 @@ impl Repl {
         }
         let items = self.models.clone().unwrap_or_default();
         let mut picker = tui::Picker::new("Switch model", items, &self.agent.model());
-        match tui::pick(&mut picker) {
+        let chosen = match &self.log {
+            Some(log) => tui::pick_over(log, &mut picker),
+            None => tui::pick(&mut picker),
+        };
+        match chosen {
             Ok(Some(model)) if model != self.agent.model() => self.set_model(&model),
             Ok(_) => {}
             Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
@@ -500,12 +575,386 @@ impl Repl {
     fn edit_context(&mut self) {
         let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
         let path = self.dir.join("transcript.json");
-        let status = Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).status();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path);
+        let status = self.ask(|| command.status());
         if let Err(e) = status {
             self.renderer.lock().unwrap().error(&format!("cannot start {editor}: {e}"));
             return;
         }
         self.agent.load_transcript_if_edited("between turns");
+    }
+}
+
+/// /help: the commands, and what `!` does.
+fn help(r: &mut Renderer) {
+    for (c, about) in HELP {
+        r.dim(&format!("  {c:<10} {about}"));
+    }
+    r.dim("  !command   run a command here and share its output with the model");
+}
+
+/// /thinking: show the reasoning summaries off, by their titles, or in full.
+fn thinking(r: &mut Renderer, arg: &str) {
+    if ["off", "titles", "full"].contains(&arg) {
+        r.thinking = arg.to_string();
+        r.dim(&format!("Reasoning summaries: {arg}."));
+    } else {
+        let now = r.thinking.clone();
+        r.dim(&format!("Reasoning summaries: {now}. Choose off, titles or full."));
+    }
+}
+
+/// /skills: the skills a new session in *cwd* is told about.
+fn skills(r: &mut Renderer, cwd: &Path, trusted: bool) {
+    let found = session::skills(cwd, trusted);
+    if found.is_empty() {
+        r.dim("No skills.");
+    }
+    for s in found {
+        r.dim(&format!("{}  {}", s.name, s.description));
+    }
+}
+
+fn unknown(r: &mut Renderer, name: &str) {
+    r.dim(&format!("Unknown command {name}; /help lists them."));
+}
+
+/// A command by its name in HELP, for the names that are another's.
+fn canonical(name: &str) -> &str {
+    match name {
+        "/exit" | "/q" => "/quit",
+        "/clear" => "/new",
+        "/branch" => "/fork",
+        "/?" => "/help",
+        _ => name,
+    }
+}
+
+/// `!command` run in *workdir*: what it printed goes under it, and what the model is told of it is returned. On the
+/// full screen (*full*) the terminal is in its own mode meanwhile, so that Ctrl-C stops the command.
+fn run_shell(renderer: &Mutex<Renderer>, command: &str, workdir: &Path, full: bool) -> String {
+    let run = || {
+        Command::new("bash").arg("-lc").arg(command).current_dir(workdir).stdin(std::process::Stdio::null()).output()
+    };
+    let out = if full { tui::cooked(run) } else { run() };
+    let (rc, output) = match out {
+        Ok(o) => (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        ),
+        Err(e) => (-1, e.to_string()),
+    };
+    let mut r = renderer.lock().unwrap();
+    r.line("35", &format!(" ! {command}"));
+    for l in output.lines().take(40) {
+        r.dim(&format!("   {l}"));
+    }
+    if rc != 0 {
+        r.warn(&format!("   exit {rc}"));
+    }
+    format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end())
+}
+
+/// How often the screen looks for what the running turn printed, and how long it waits for a key between turns.
+const TICK: Duration = Duration::from_millis(50);
+const IDLE: Duration = Duration::from_millis(250);
+/// How long leaving waits for a stopped turn to end (Python's `worker.join(30)`).
+const STOPPING_FOR: Duration = Duration::from_secs(30);
+
+/// What a turn hands back when it ends: the session, and the messages the model did not get.
+struct Turned {
+    repl: Repl,
+    unsent: Vec<String>,
+}
+
+/// The session as it was when the running turn started, for what is shown and done meanwhile.
+struct Snapshot {
+    footer: tui::Footer,
+    meta: Map<String, Value>,
+    name: String,
+    cwd: PathBuf,
+    workdir: PathBuf,
+    trusted: bool,
+}
+
+/// A turn under way: where it ends, its agent's cancel flag and inbox, and the session as it started.
+struct Running {
+    done: Receiver<Turned>,
+    shared: Arc<Shared>,
+    was: Snapshot,
+}
+
+/// The interactive session on one fixed full screen, as the Python Freehand runs it in a terminal (`Session` with a
+/// `ScreenLog`): what it prints goes to a log drawn above the input, and the input stays live while the model works.
+/// A turn runs in a worker thread that takes the session along and hands it back when the turn ends, as `chat.rs`
+/// does for the window. Meanwhile Enter queues a message for the model's next step, ↑ takes the last one back,
+/// Ctrl-C or Esc stop the turn, and the commands that need nothing of the session run; the others wait in the
+/// input. On leaving, the log is written to the terminal, where it stays in the scrollback.
+struct Live {
+    /// None while a turn runs: the worker has it.
+    repl: Option<Repl>,
+    log: Arc<tui::ScreenLog>,
+    renderer: Arc<Mutex<Renderer>>,
+    queued: Arc<Mutex<Queue>>,
+    input: tui::Input,
+    turn: Option<Running>,
+}
+
+impl Live {
+    fn run(mut repl: Repl, first: Option<String>) -> i32 {
+        let log = Arc::new(tui::ScreenLog::default());
+        let mut r = Renderer::new(Box::new(tui::LogWriter::new(log.clone())), true);
+        r.live = true;
+        *repl.renderer.lock().unwrap() = r;
+        repl.log = Some(log.clone());
+        let mut screen = match tui::FullScreen::enter() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        // A Ctrl-C reaches the process as a signal only while a command has the terminal (`!`, the editor): it stops
+        // the turn then, not the program with its screen still up.
+        watch_interrupts(&repl.agent.shared);
+        repl.banner();
+        let history = crate::runtime::auth::home().join("history.txt");
+        let saved = tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default());
+        let mut live = Live {
+            renderer: repl.renderer.clone(),
+            queued: repl.queued.clone(),
+            log,
+            repl: Some(repl),
+            input: tui::Input::new(saved).with_commands(HELP),
+            turn: None,
+        };
+        if let Err(e) = live.keys(&mut screen, first) {
+            live.renderer.lock().unwrap().error(&e.to_string());
+        }
+        live.leave(screen, &history)
+    }
+
+    /// Draw, read a key, act on it, until the person leaves.
+    fn keys(&mut self, screen: &mut tui::FullScreen, first: Option<String>) -> std::io::Result<()> {
+        if let Some(text) = first {
+            if self.submit(&text) == Flow::Quit {
+                return Ok(());
+            }
+        }
+        loop {
+            if !self.collect() {
+                return Ok(()); // the worker is gone without the session
+            }
+            let now = Instant::now();
+            self.input.busy = self.turn.is_some();
+            self.input.queued = self.queued.lock().unwrap().messages.clone();
+            let (width, height) = screen.size();
+            let frame = tui::input_frame(&self.input, width, &self.footer(), now);
+            screen.draw(&tui::compose(&self.log, &frame, height))?;
+            // while the model works what it prints is drawn as it comes; between turns only keys and notes change
+            let wait = if self.input.busy { TICK } else { self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE)) };
+            let Some(key) = screen.key(Some(wait))? else { continue };
+            if key == tui::Key::Redraw {
+                screen.invalidate();
+            }
+            match self.input.handle(key, Instant::now()) {
+                tui::Outcome::Edit => {}
+                tui::Outcome::Submit(text) => {
+                    if self.submit(&text) == Flow::Quit {
+                        return Ok(());
+                    }
+                }
+                tui::Outcome::Quit => return Ok(()),
+                tui::Outcome::Model => {
+                    if let Some(repl) = self.repl.as_mut() {
+                        repl.choose_model();
+                    }
+                }
+                tui::Outcome::Stop => {
+                    if let Some(t) = &self.turn {
+                        t.shared.cancel();
+                    }
+                }
+                tui::Outcome::TakeBack => self.take_back(),
+            }
+        }
+    }
+
+    /// The footer: of the session between turns, as it was when the turn started during one.
+    fn footer(&self) -> tui::Footer {
+        match (&self.repl, &self.turn) {
+            (Some(repl), _) => render::footer(&repl.agent),
+            (None, Some(t)) => t.was.footer.clone(),
+            (None, None) => tui::Footer { model: String::new(), level: None, tail: String::new() },
+        }
+    }
+
+    /// What Enter sent: a `!` command, a slash command, or a message, sent as a turn between turns and queued for
+    /// the model's next step during one (Python's `Session.handle`).
+    fn submit(&mut self, line: &str) -> Flow {
+        let text = line.trim();
+        if text.is_empty() {
+            return Flow::Go;
+        }
+        if let Some(rest) = text.strip_prefix('!') {
+            let command = rest.trim();
+            match (self.repl.as_mut(), &self.turn) {
+                (Some(repl), _) => repl.shell(command),
+                (None, Some(t)) if !command.is_empty() => {
+                    // while the model works, the output goes to it at its next step
+                    let told = run_shell(&self.renderer, command, &t.was.workdir, true);
+                    t.shared.queue_message(&told, vec![]);
+                }
+                _ => {}
+            }
+            return Flow::Go;
+        }
+        if text.starts_with('/') {
+            self.renderer.lock().unwrap().command(text);
+            return match self.repl.as_mut() {
+                Some(repl) => repl.command(text),
+                None => self.command_meanwhile(text),
+            };
+        }
+        if self.repl.is_some() {
+            self.start(text);
+        } else {
+            self.queue(text);
+        }
+        Flow::Go
+    }
+
+    /// A command typed while the model works (Python's `BUSY_OK`): those that need nothing of the session run, the
+    /// others go back in the input, where Enter runs them once the model is done. /status and /usage wait too: the
+    /// worker has the session's numbers.
+    fn command_meanwhile(&mut self, text: &str) -> Flow {
+        let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
+        let name = canonical(name);
+        let Some(t) = &self.turn else { return Flow::Go };
+        let mut r = self.renderer.lock().unwrap();
+        match name {
+            "/quit" => return Flow::Quit,
+            "/help" => help(&mut r),
+            "/thinking" => thinking(&mut r, arg),
+            "/skills" => skills(&mut r, &t.was.cwd, t.was.trusted),
+            _ if HELP.iter().any(|(c, _)| *c == name) => {
+                r.info(
+                    &format!("{name} runs once the model is done; it is back in the input (esc stops the model)"),
+                    "dim",
+                );
+                drop(r);
+                self.input.put(text);
+            }
+            _ => unknown(&mut r, name),
+        }
+        Flow::Go
+    }
+
+    /// Send *text* as a turn: the session goes to a worker thread until the turn ends.
+    fn start(&mut self, text: &str) {
+        let Some(mut repl) = self.repl.take() else { return };
+        let shared = repl.agent.shared.clone();
+        // from here on a stop is kept, also one that comes before the worker calls the model (Python's start_turn)
+        repl.agent.reset_cancel();
+        let was = Snapshot {
+            footer: render::footer(&repl.agent),
+            meta: repl.agent.meta.clone(),
+            name: repl.name(),
+            cwd: repl.cwd.clone(),
+            workdir: repl.workdir(),
+            trusted: repl.trusted(),
+        };
+        self.queued.lock().unwrap().open = true;
+        let (tx, done) = mpsc::channel();
+        let text = text.to_string();
+        std::thread::Builder::new()
+            .name("freehand-turn".into())
+            .spawn(move || {
+                let unsent = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repl.work(&text))) {
+                    Ok(unsent) => unsent,
+                    Err(_) => repl.recover(),
+                };
+                let _ = tx.send(Turned { repl, unsent });
+            })
+            .expect("a thread for the turn");
+        self.turn = Some(Running { done, shared, was });
+    }
+
+    /// A message typed while the model works: it gets it at its next step. A turn that has just given back what it
+    /// did not deliver takes nothing more: the message starts the next turn.
+    fn queue(&mut self, text: &str) {
+        let Some(t) = &self.turn else { return };
+        let mut q = self.queued.lock().unwrap();
+        if q.open {
+            q.messages.push(text.to_string());
+            t.shared.queue_message(text, vec![]);
+            return;
+        }
+        drop(q);
+        if let Ok(ended) = t.done.recv() {
+            self.finished(ended);
+            self.start(text);
+        }
+    }
+
+    /// ↑ on an empty input while messages wait: the last one back into the input, unless the model has it already.
+    fn take_back(&mut self) {
+        let Some(t) = &self.turn else { return };
+        let mut q = self.queued.lock().unwrap();
+        let back = q.messages.last().filter(|m| q.open && t.shared.unqueue(m)).cloned();
+        if back.is_some() {
+            q.messages.pop();
+        }
+        drop(q);
+        match back {
+            Some(text) => self.input.put(&text),
+            None => self.input.flash("The model has read it already", tui::READ_ALREADY_FOR, Instant::now()),
+        }
+    }
+
+    /// Take the session back from a turn that has ended. False when the worker is gone without it.
+    fn collect(&mut self) -> bool {
+        let Some(t) = &self.turn else { return true };
+        match t.done.try_recv() {
+            Ok(ended) => {
+                self.finished(ended);
+                true
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+
+    fn finished(&mut self, ended: Turned) {
+        self.turn = None;
+        self.repl = Some(ended.repl);
+        if !ended.unsent.is_empty() {
+            self.input.give_back(&ended.unsent.join("\n\n"));
+        }
+    }
+
+    /// Stop a running turn and give it time to end, leave the full screen, and write the log to the terminal, then
+    /// what the session used and how to come back to it (Python's `Session.run`).
+    fn leave(mut self, screen: tui::FullScreen, history: &Path) -> i32 {
+        let mut goodbye = None;
+        if let Some(t) = self.turn.take() {
+            t.shared.cancel();
+            match t.done.recv_timeout(STOPPING_FOR) {
+                Ok(ended) => self.repl = Some(ended.repl),
+                Err(_) => goodbye = Some(render::goodbye_text(&t.was.meta, &t.was.name)),
+            }
+        }
+        let goodbye = goodbye
+            .or_else(|| self.repl.as_ref().map(|r| render::goodbye_text(&r.agent.meta, &r.name())))
+            .unwrap_or_default();
+        let _ = tui::write_history(history, &self.input.history, 1000);
+        drop(screen);
+        let mut out = std::io::stdout();
+        let _ = out.write_all(tui::scrollback(&self.log.lines(), tui::SCROLLBACK_LINES).as_bytes());
+        let _ = writeln!(out, "\x1b[2m{}\x1b[0m", render::clean(&goodbye));
+        let _ = out.flush();
+        0
     }
 }
 
@@ -523,6 +972,7 @@ fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
     Ok(list.into_iter().map(|(slug, n, _)| (slug, n)).collect())
 }
 
+#[derive(PartialEq)]
 enum Flow {
     Go,
     Quit,
