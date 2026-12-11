@@ -1654,18 +1654,20 @@ pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
 
 /// Run *f* with the terminal's own line discipline on the full screen, so that Ctrl-C stops a command it runs. The
 /// suspend keys are off meanwhile: Ctrl-Z would stop Freehand too and leave the shell on the full screen, and Python's
-/// screen stays raw while a command runs, so there the key does nothing.
+/// screen stays raw while a command runs, so there the key does nothing. Both come back when *f* is done, also when it
+/// panics: by then raw mode is off, so the full screen's own guard has nothing to put back.
 pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
-    let _ = terminal::disable_raw_mode();
-    let kept = without_suspend();
-    let result = f();
-    if let Some(t) = kept {
-        // SAFETY: the settings came from tcgetattr on the same terminal
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) };
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = terminal::enable_raw_mode();
+            drawn_over(); // what was typed meanwhile was echoed
+        }
     }
-    let _ = terminal::enable_raw_mode();
-    drawn_over(); // what was typed meanwhile was echoed
-    result
+    let _ = terminal::disable_raw_mode();
+    let _raw = Raw;
+    let _keys = NoSuspend::on(libc::STDIN_FILENO); // dropped first: the keys, then raw mode
+    f()
 }
 
 /// The terminal's suspend keys (Ctrl-Z, and Ctrl-Y where a suspend can wait for the next read), and the value that
@@ -1675,21 +1677,38 @@ const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP, libc::VDSUSP], 0xff);
 #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
 const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP], 0);
 
-/// Turn the terminal's suspend keys off; the settings to put back, or None when stdin is not a terminal.
-fn without_suspend() -> Option<libc::termios> {
-    // SAFETY: tcgetattr fills in the struct, which is plain data
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } != 0 {
-        return None;
+/// The suspend keys of the terminal on `fd`, off while this lives. Dropping it, also in a panic, puts back the settings
+/// it found; when `fd` is not a terminal there is nothing to do.
+struct NoSuspend {
+    fd: libc::c_int,
+    kept: Option<libc::termios>,
+}
+
+impl NoSuspend {
+    fn on(fd: libc::c_int) -> NoSuspend {
+        // SAFETY: tcgetattr fills in the struct, which is plain data
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+            return NoSuspend { fd, kept: None };
+        }
+        let kept = t;
+        let (keys, off) = SUSPEND;
+        for &key in keys {
+            t.c_cc[key] = off;
+        }
+        // SAFETY: as above
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
+        NoSuspend { fd, kept: Some(kept) }
     }
-    let kept = t;
-    let (keys, off) = SUSPEND;
-    for &key in keys {
-        t.c_cc[key] = off;
+}
+
+impl Drop for NoSuspend {
+    fn drop(&mut self) {
+        if let Some(t) = self.kept {
+            // SAFETY: the settings came from tcgetattr on the same terminal
+            unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &t) };
+        }
     }
-    // SAFETY: as above
-    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) };
-    Some(kept)
 }
 
 /// The picker on the full screen, the log above it, until the person chooses or backs out.
@@ -2530,5 +2549,36 @@ mod tests {
         let kept = take_panics();
         let here = |m: &String| m.starts_with("thread 'kept' panicked at src/tui.rs:") && m.ends_with("marker 51c0");
         assert!(kept.iter().any(here), "{kept:?}");
+    }
+
+    #[test]
+    fn the_suspend_keys_come_back_also_when_the_command_panics() {
+        // a `[command` on the full screen turns Ctrl-Z off; a bug while it runs must not leave the key off in the
+        // shell afterwards, which the full screen's guard cannot help: raw mode is already off by then
+        let (mut master, mut slave) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: openpty fills in two new descriptors, owned from here on
+        let rc = unsafe { libc::openpty(&mut master, &mut slave, none, std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(rc, 0, "openpty");
+        let suspend = || {
+            // SAFETY: tcgetattr fills in the struct, which is plain data
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(slave, &mut t) }, 0, "tcgetattr");
+            t.c_cc[libc::VSUSP]
+        };
+        let before = suspend();
+        assert_ne!(before, SUSPEND.1);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _keys = NoSuspend::on(slave);
+            assert_eq!(suspend(), SUSPEND.1, "the key is off while the command runs");
+            panic!("a bug while the command runs");
+        }));
+        assert!(ran.is_err());
+        assert_eq!(suspend(), before, "the key is back");
+        // SAFETY: both descriptors came from openpty above and are not used again
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
     }
 }

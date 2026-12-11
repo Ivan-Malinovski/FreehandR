@@ -265,8 +265,17 @@ impl Staging {
         // bug in printing them leaves it nothing to wait for
         self.closed.notify_all();
         let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        // a bug in printing one event still lets the rest through (a `tool_end` among them ends the running
+        // command's activity line); the first panic goes on after them, to be reported where it would have been
+        let mut failed = None;
         for (kind, data) in held {
-            r.observe(&kind, &data);
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.observe(&kind, &data))) {
+                failed.get_or_insert(e);
+            }
+        }
+        drop(r);
+        if let Some(e) = failed {
+            std::panic::resume_unwind(e);
         }
     }
 
@@ -1304,6 +1313,36 @@ mod tests {
         assert!(!renderer.is_poisoned());
         assert!(waiting.join().unwrap() < Duration::from_secs(2));
         assert!(text(&buf).contains("where it went wrong"), "{:?}", text(&buf));
+    }
+
+    #[test]
+    fn a_bug_in_printing_one_held_event_still_prints_the_rest() {
+        // the stage holds a turn's events while the slam plays; one that fails to print must not take the ones after
+        // it along: a reply's text, and the `tool_end` that ends the activity line's "Running"
+        let (armed, buf) = (Arc::new(std::sync::atomic::AtomicBool::new(true)), Buf::default());
+        let mut r = Renderer::new(Box::new(Boom(armed.clone(), buf.clone())), false);
+        (r.live, r.activity) = (true, true);
+        let args = json!({"command": "sleep 60"});
+        r.observe("model_call", &json!({"turn": 1}));
+        r.observe("tool_start", &json!({"name": "bash", "args": args, "output": "/nonexistent/t001_c1.txt"}));
+        armed.store(false, std::sync::atomic::Ordering::SeqCst); // the next write panics, once
+        let renderer = Arc::new(Mutex::new(r));
+        let stage = Staging::default();
+        let start = meter::mono() - meter::TOTAL / meter::FPS - 1.0;
+        stage.lock().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
+        stage.lock().held.extend([
+            ("compaction_start".to_string(), json!({})),
+            ("tool_end".into(), json!({"name": "bash", "args": args, "result": "a\n[exit 0, 0.0s]"})),
+            ("model_call".into(), json!({"turn": 2})),
+            ("stream".into(), json!({"event": "response.output_text.delta", "data": {"delta": "marker 4b1e\n"}})),
+        ]);
+        assert!(!tick_stage(&stage, &renderer, || vec!["where it went wrong".into()]));
+        assert!(stage.lock().held.is_empty());
+        let printed = text(&buf);
+        assert!(printed.contains("where it went wrong") && printed.contains("marker 4b1e"), "{printed:?}");
+        let now = crate::util::now();
+        let mut r = renderer.lock().unwrap();
+        assert!(r.running(now).is_none(), "{:?}", r.doing(now));
     }
 
     #[test]
