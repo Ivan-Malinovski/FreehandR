@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -45,12 +46,23 @@ HELLO = "hello " * 60
 
 # A step is ("type", text), ("key", tmux key name, ...), ("wait", regex the screen must show), ("shot", name: the
 # screen once it holds still) or ("exit", name: everything left once the program ended, scrollback included).
+# A scenario with hold=N keeps the fake server's answer to request N until a ("release",) step; ("held",) waits until
+# that request has come, so the model is surely working.
 SCENARIOS: dict[str, dict] = {
     # tests/test_fullscreen.py: test_quitting_gives_the_terminal_back_as_it_was
     "turn": dict(size=(100, 30), key=True, replies=[[say(HELLO)]], steps=[
         ("wait", r"Ask anything"), ("shot", "idle"),
         ("type", "hi"), ("shot", "typed"),
         ("key", "Enter"), ("wait", r"Worked for"), ("shot", "replied"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    # tests/test_tui_details.py: a message written while the model works waits for its next step (here the model has
+    # none left: the message is the next turn)
+    "queue": dict(size=(100, 30), key=True, hold=0, replies=[[say("first reply")], [say("second reply")]], steps=[
+        ("wait", r"Ask anything"),
+        ("type", "first"), ("key", "Enter"), ("held",), ("shot", "working"),
+        ("type", "second"), ("key", "Enter"), ("wait", r"↳ second"), ("shot", "queued"),
+        ("release",), ("wait", r"(?s)Worked for.*Worked for"), ("shot", "replied"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
     "menus": dict(size=(100, 30), key=True, replies=[], steps=[
@@ -189,7 +201,16 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
     home, freehand_home, work = base / "home", base / "freehand-home", base / "work"
     for d in (home, freehand_home, work):
         d.mkdir(parents=True)
-    srv = FakeResponses(scenario["replies"]) if "replies" in scenario else None
+    entered, release = threading.Event(), threading.Event()
+
+    def held(output):
+        def reply(body):
+            entered.set()
+            release.wait(WAIT_S * 3)
+            return output
+        return reply
+    replies = [held(r) if n == scenario.get("hold") else r for n, r in enumerate(scenario.get("replies", []))]
+    srv = FakeResponses(replies) if "replies" in scenario else None
     settings = {"theme": "dark", "session_titles": "off", **scenario.get("settings", {})}
     if srv:
         settings["api_base"] = srv.url
@@ -211,6 +232,12 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
                 result.notes.append(f"timed out waiting for {args[0]!r}")
                 result.shots["timeout"] = pane.shot(mask)
                 break
+            elif kind == "held" and not wait(entered.is_set):
+                result.notes.append("the held request did not come")
+                result.shots["timeout"] = pane.shot(mask)
+                break
+            elif kind == "release":
+                release.set()
             elif kind == "shot":
                 result.shots[args[0]] = pane.shot(mask, settle=True)
             elif kind == "exit":
@@ -222,6 +249,7 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
                 result.notes.append(f"exit {status}")
                 result.shots[args[0]] = pane.shot(mask, history=True)
     finally:
+        release.set()
         pane.close()
         if srv:
             result.notes.append(f"{len(srv.requests)} requests")
