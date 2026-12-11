@@ -683,8 +683,9 @@ fn run_shell(renderer: &Mutex<Renderer>, command: &str, workdir: &Path, full: bo
     format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end())
 }
 
-/// How often the screen looks for what the running turn printed, and how long it waits for a key between turns.
-const TICK: Duration = Duration::from_millis(50);
+/// How often the screen is drawn while the model works (Python's `_animate`: the activity line's light moves 30
+/// times a second), and how long it waits for a key between turns.
+const TICK: Duration = Duration::from_micros(1_000_000 / 30);
 const IDLE: Duration = Duration::from_millis(250);
 /// How long leaving waits for a stopped turn to end (Python's `worker.join(30)`).
 const STOPPING_FOR: Duration = Duration::from_secs(30);
@@ -710,6 +711,10 @@ struct Running {
     done: Receiver<Turned>,
     shared: Arc<Shared>,
     was: Snapshot,
+    /// When it started (Unix seconds), for the activity line's clock.
+    t0: f64,
+    /// The person stopped it: the activity line says so, and no longer offers the key.
+    stopping: bool,
 }
 
 /// The interactive session on one fixed full screen, as the Python Freehand runs it in a terminal (`Session` with a
@@ -777,6 +782,7 @@ impl Live {
             self.input.busy = self.turn.is_some();
             self.input.queued = self.queued.lock().unwrap().messages.clone();
             let (width, height) = screen.size();
+            self.input.activity = self.activity(width);
             let frame = tui::input_frame(&self.input, width, &self.footer(), now);
             screen.draw(&tui::compose(&self.log, &frame, height))?;
             // while the model works what it prints is drawn as it comes; between turns only keys and notes change
@@ -799,13 +805,30 @@ impl Live {
                     }
                 }
                 tui::Outcome::Stop => {
-                    if let Some(t) = &self.turn {
+                    if let Some(t) = self.turn.as_mut() {
+                        t.stopping = true;
                         t.shared.cancel();
                     }
                 }
                 tui::Outcome::TakeBack => self.take_back(),
             }
         }
+    }
+
+    /// The activity line and what is under it while the model works (Python's `Session.activity`), read off the
+    /// renderer; nothing between turns.
+    fn activity(&self, width: usize) -> Vec<String> {
+        let Some(t) = &self.turn else { return vec![] };
+        let now = crate::util::now();
+        let mut r = self.renderer.lock().unwrap();
+        let doing = tui::Doing {
+            doing: if t.stopping { "Stopping".into() } else { r.doing(now) },
+            elapsed: now - t.t0,
+            chars: r.stream_chars,
+            stopping: t.stopping,
+            command: r.running(now),
+        };
+        tui::activity_rows(&doing, now, width)
     }
 
     /// The footer: of the session between turns, as it was when the turn started during one.
@@ -905,6 +928,11 @@ impl Live {
             trusted: repl.trusted(),
         };
         self.queued.lock().unwrap().open = true;
+        {
+            let mut r = self.renderer.lock().unwrap();
+            r.stream_chars = 0;
+            r.server = render::netloc(repl.agent.cfg.get("api_base").and_then(Value::as_str).unwrap_or(""));
+        }
         let (tx, done) = mpsc::channel();
         let text = text.to_string();
         std::thread::Builder::new()
@@ -917,7 +945,7 @@ impl Live {
                 let _ = tx.send(Turned { repl, unsent });
             })
             .expect("a thread for the turn");
-        self.turn = Some(Running { done, shared, was });
+        self.turn = Some(Running { done, shared, was, t0: crate::util::now(), stopping: false });
     }
 
     /// A message typed while the model works: it gets it at its next step. A turn that has just given back what it

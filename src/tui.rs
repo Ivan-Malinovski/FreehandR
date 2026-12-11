@@ -2151,6 +2151,45 @@ mod tests {
         }
     }
 
+    // tests/test_terminal.py: test_the_activity_line_names_the_running_command_and_times_it
+    #[test]
+    fn the_activity_line_names_the_running_command_and_times_it() {
+        let rows = |d: &Doing, queued: &[&str]| {
+            let queued: Vec<String> = queued.iter().map(|q| q.to_string()).collect();
+            let rows = busy_rows(&activity_rows(d, 1.0, 60), &queued, 60);
+            rows[1..rows.len() - 1].iter().map(|r| plain(r)).collect::<Vec<_>>()
+        };
+        let command = Some(("pytest -q tests\necho done".to_string(), 8.0, vec![]));
+        let mut d = Doing { doing: "Running".into(), elapsed: 75.0, command, ..Doing::default() };
+        assert_eq!(
+            rows(&d, &["also look at the docs"]),
+            [
+                " ● Running…  1m 15s · esc to interrupt",
+                " │  $ pytest -q tests · 8s", // which command, for how long
+                " │  ↳ also look at the docs · at the next step",
+            ]
+        );
+        d.command = Some((format!("python3 {}", "x".repeat(200)), 8.0, vec!["a\tb\x1b[31mred".into(), "y".repeat(90)]));
+        let long = rows(&d, &[]);
+        assert!(long.iter().all(|line| width_of(line) <= 60), "{long:?}");
+        assert_eq!(long[2], " │    a   bred"); // the tail of what it has written so far, as text
+        d.command = None;
+        (d.doing, d.chars) = ("Clarifying the task".into(), 4800);
+        assert_eq!(rows(&d, &[]), [" ● Clarifying the task…  1m 15s · ↓ 1.2k tokens"]); // no room for the key
+        d.doing = "Working out which of the three failing tests share a cause and which do not".into();
+        let cut = &rows(&d, &[])[0];
+        assert!(cut.starts_with(" ● Working out which of the three failing tests") && cut.ends_with("…  1m 15s"));
+        assert!(!cut.contains("……") && width_of(cut) <= 60, "{cut}");
+        (d.doing, d.stopping) = ("Stopping".into(), true);
+        assert_eq!(rows(&d, &[])[0], " ● Stopping…  1m 15s · ↓ 1.2k tokens");
+        // the dot breathes in the accent: at the top of a breath, and at the bottom of one
+        let dot = |now: f64| activity_rows(&d, now, 60)[0].split(" ● ").next().unwrap().to_string();
+        let (top, bottom) = (meter::tint("#9C9CA1", "#A48BFF", 1.0, 0.0), meter::tint("#9C9CA1", "#A48BFF", 0.35, 0.0));
+        let sgr = |hex: &str| meter::Cell::fg('x', hex).sgr();
+        assert_eq!(dot(meter::BREATH / 4.0), format!("\x1b[{}m", sgr(&top)));
+        assert_eq!(dot(meter::BREATH * 3.0 / 4.0), format!("\x1b[{}m", sgr(&bottom)));
+    }
+
     #[test]
     fn the_ctrl_c_note_takes_the_hint_place_in_the_footer() {
         let mut input = Input::new(vec![]);
