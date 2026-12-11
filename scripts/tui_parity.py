@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PY_CHECKOUT = Path(os.environ.get("FREEHAND_PY") or ROOT.parent / "FreeHand").resolve()
 sys.path.insert(0, str(PY_CHECKOUT / "tests"))
 import freehand  # noqa: E402
-from fakes import FakeResponses, say  # noqa: E402
+from fakes import FakeResponses, call, say  # noqa: E402
 
 PROGRAMS = {
     "py": os.environ.get("FREEHAND_PY_BIN") or str(PY_CHECKOUT / ".venv/bin/freehand"),
@@ -46,6 +46,15 @@ HELLO = "hello " * 60
 
 # A step is ("type", text), ("key", tmux key name, ...), ("wait", regex the screen must show), ("shot", name: the
 # screen once it holds still) or ("exit", name: everything left once the program ended, scrollback included).
+# A bash call that runs until the script lets it end with a ("touch", "go") step, having written two lines.
+RUNNING = "echo line1; echo line2; while [ ! -e go ]; do sleep 0.05; done; echo finished"
+# A bash call that edits the session's context: transcript.json becomes one message of 60000 characters (about 15K
+# tokens), which plays the slam.
+_MESSAGE = ('{"items": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "',
+            '"}]}]}')
+EDIT = (f"{{ printf '%s' {shlex.quote(_MESSAGE[0])}; head -c 60000 /dev/zero | tr '\\0' x; "
+        f"printf '%s' {shlex.quote(_MESSAGE[1])}; }} > \"$FREEHAND_SESSION/transcript.json\"")
+
 # A scenario with hold=N keeps the fake server's answer to request N until a ("release",) step; ("held",) waits until
 # that request has come, so the model is surely working.
 SCENARIOS: dict[str, dict] = {
@@ -63,6 +72,22 @@ SCENARIOS: dict[str, dict] = {
         ("type", "first"), ("key", "Enter"), ("held",), ("shot", "working"),
         ("type", "second"), ("key", "Enter"), ("wait", r"↳ second"), ("shot", "queued"),
         ("release",), ("wait", r"(?s)Worked for.*Worked for"), ("shot", "replied"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    # tests/test_terminal.py: test_the_activity_line_names_the_running_command_and_times_it
+    "running": dict(size=(100, 30), key=True, replies=[[call("bash", 1, command=RUNNING)], [say("done")]], steps=[
+        ("wait", r"Ask anything"),
+        ("type", "run it"), ("key", "Enter"), ("wait", r"│    line2"), ("shot", "running"),
+        ("touch", "go"), ("wait", r"Worked for"), ("shot", "ran"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    # tests/test_context_window.py: test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate. The stage is
+    # captured once the result has landed and the sparks are gone (its words and bar stay still for about two
+    # seconds), and the log once the stage has closed.
+    "edit": dict(size=(100, 30), key=True, replies=[[call("bash", 1, command=EDIT)], [say("done")]], steps=[
+        ("wait", r"Ask anything"),
+        ("type", "edit it"), ("key", "Enter"), ("wait", r"The model edited its own context ·"), ("shot", "landed"),
+        ("wait", r"Worked for"), ("shot", "replied"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
     "menus": dict(size=(100, 30), key=True, replies=[], steps=[
@@ -238,6 +263,8 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
                 break
             elif kind == "release":
                 release.set()
+            elif kind == "touch":
+                (work / args[0]).touch()
             elif kind == "shot":
                 result.shots[args[0]] = pane.shot(mask, settle=True)
             elif kind == "exit":

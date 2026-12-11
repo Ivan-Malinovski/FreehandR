@@ -52,8 +52,8 @@ def main() -> None:
         "ramp": [[t, meter.ramp(meter.spectrum(P), t)] for t in (-1, 0, 1 / 35, 0.3, 0.5, 0.99, 1, 2)],
         "bar_width": [[c, k, meter.bar_width(c, k)] for c in (40, 71, 72, 89, 90, 99, 100, 139, 140, 300)
                       for k in meter.KINDS],
-        "footer": [[lvl, n, k, runs(meter.footer(lvl, n, P, k))] for lvl in (0.0, 0.004, 0.005, 0.01, 0.27, 0.5, 0.999, 1.0)
-                   for n in (12, 24) for k in meter.KINDS],
+        "footer": [[lvl, n, k, runs(meter.footer(lvl, n, P, k))]
+                   for lvl in (0.0, 0.004, 0.005, 0.01, 0.27, 0.5, 0.999, 1.0) for n in (12, 24) for k in meter.KINDS],
         "bar": [[pct, n, k, heat, head, trail, glint, afterglow, freed,
                  runs(meter.bar(pct, n, P, heat, head, trail, glint, afterglow, freed, k))]
                 for pct, n, heat, head, trail, glint, afterglow, freed in
