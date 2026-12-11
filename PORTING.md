@@ -132,7 +132,9 @@ types the same keys into both and compares the screens. Its docstring says how t
    `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before; Python shows its
    `/resume` list on the full screen.
    `!command` runs with the terminal in its normal mode and no "Running" line: Ctrl-C stops it (during a turn, the
-   turn too), where Python's Esc stops only the command.
+   turn too), where Python's Esc stops only the command. Ctrl-Z does nothing meanwhile, as in Python; in the input
+   box Python's Ctrl-Z sends Freehand to the shell (`fg` brings it back), which is not ported. A panic in the program
+   is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
 3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.5-r1 (Rust)`
@@ -142,3 +144,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 5. A message stopped before the session takes it (the first of a turn, or queued ones that were to start the next
    step) goes back into the input with a "Not sent" line, and a new session's first-message context goes with the
    next message the session takes. Python (`Session.send`, `return_pending`) loses both in that short window.
+   When the model gets a `!command`'s output, the queued messages on screen stay as they are; Python's
+   `Session.observe` drops the oldest one, so a message typed at that moment can vanish from sight while still
+   waiting to be sent.

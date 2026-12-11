@@ -6,7 +6,7 @@ use common::*;
 use regex::Regex;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -14,6 +14,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(30);
+
+/// The terminal's suspend keys (Ctrl-Z, and Ctrl-Y where a suspend can wait for the next read), and the value that
+/// turns a key off (`_POSIX_VDISABLE`).
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP, libc::VDSUSP], 0xff);
+#[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP], 0);
 
 /// The program in a pseudo-terminal of 100 x 30 cells. Its home and Freehand home are fresh folders whose settings
 /// send the model calls to *api_base* and trust the folder it works in; the key is the fake one.
@@ -23,11 +30,19 @@ struct Pty {
     child: Child,
     freehand_home: PathBuf,
     work: PathBuf,
+    /// The terminal's settings before the program started.
+    initial: libc::termios,
     _dirs: tempfile::TempDir,
 }
 
 impl Pty {
     fn start(api_base: &str) -> Pty {
+        Pty::start_with(api_base, false)
+    }
+
+    /// With *piped*, the program's stdout is a pipe (read it with `stdout`) and only its input and stderr are the
+    /// terminal.
+    fn start_with(api_base: &str, piped: bool) -> Pty {
         let dirs = tempfile::tempdir().unwrap();
         let (home, freehand_home, work) =
             (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
@@ -44,6 +59,7 @@ impl Pty {
             unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
         assert_eq!(rc, 0, "openpty");
         let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let initial = termios(&slave);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
         // nothing of the person's environment: no keys, no Freehand home
         cmd.env_clear()
@@ -55,7 +71,7 @@ impl Pty {
             .env("LANG", "en_US.UTF-8")
             .env("OPENAI_API_KEY", KEY)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(if piped { Stdio::piped() } else { Stdio::from(slave.try_clone().unwrap()) })
             .stderr(Stdio::from(slave));
         // SAFETY: only async-signal-safe calls between fork and exec; the terminal becomes the program's own.
         unsafe {
@@ -78,7 +94,7 @@ impl Pty {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        Pty { master, out, child, freehand_home, work, _dirs: dirs }
+        Pty { master, out, child, freehand_home, work, initial, _dirs: dirs }
     }
 
     /// The folder of the session the program opened (it has one from the start).
@@ -97,6 +113,18 @@ impl Pty {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
+    /// The terminal's settings now (the program's end and this one share them).
+    fn termios(&self) -> libc::termios {
+        termios(&self.master)
+    }
+
+    /// What the program wrote to its stdout when that is a pipe, read once it has ended.
+    fn stdout(&mut self) -> String {
+        let mut text = String::new();
+        self.child.stdout.take().expect("a piped stdout").read_to_string(&mut text).unwrap();
+        text
+    }
+
     fn send(&mut self, keys: &str) {
         self.master.write_all(keys.as_bytes()).unwrap();
         self.master.flush().unwrap();
@@ -105,6 +133,17 @@ impl Pty {
     /// Wait until the screen has shown *what* (with the terminal codes taken out) *times* times.
     fn wait_for(&self, what: &str, times: usize) {
         wait_until(|| plain(&self.raw()).matches(what).count() >= times, &format!("{what:?} x{times}"), self);
+    }
+
+    /// Wait until the input shows *text* after the screen last showed *mark*: a turn prints its last lines before
+    /// the screen gives the input back, so a key sent on *mark* alone can find the input still empty.
+    fn wait_input(&self, mark: &str, text: &str) {
+        let want = format!("› {text}");
+        let shown = || {
+            let p = plain(&self.raw());
+            p.rfind(mark).is_some_and(|i| p[i..].contains(&want))
+        };
+        wait_until(shown, &format!("{want:?} after {mark:?}"), self);
     }
 
     fn wait_exit(&mut self) -> i32 {
@@ -133,6 +172,18 @@ fn wait_until(check: impl Fn() -> bool, what: &str, pty: &Pty) {
         assert!(Instant::now() < end, "timed out waiting for {what}; the screen showed:\n{}", plain(&pty.raw()));
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn termios(fd: &impl AsRawFd) -> libc::termios {
+    // SAFETY: tcgetattr fills in the struct, which is plain data
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0, "tcgetattr");
+    t
+}
+
+/// What a terminal program changes in the settings: the input, output and local modes and the control keys.
+fn settings(t: &libc::termios) -> (libc::tcflag_t, libc::tcflag_t, libc::tcflag_t, Vec<libc::cc_t>) {
+    (t.c_iflag, t.c_oflag, t.c_lflag, t.c_cc.to_vec())
 }
 
 /// The text of terminal output without its control sequences.
@@ -193,6 +244,8 @@ fn quitting_gives_the_terminal_back_as_it_was_and_leaves_the_conversation_in_its
     pty.wait_for("Worked for", 1);
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
+    // the terminal's own settings too: line editing, echo, and Ctrl-C and Ctrl-Z for the shell
+    assert_eq!(settings(&pty.termios()), settings(&pty.initial), "the terminal's settings are given back");
     let raw = pty.raw();
     // left as the full screen sets them, the shell afterwards would cut every long line at the edge (no wrapping) or
     // print mouse movements as text
@@ -207,10 +260,51 @@ fn quitting_gives_the_terminal_back_as_it_was_and_leaves_the_conversation_in_its
     // what was said stays in the scrollback, written out once the alternate screen is gone
     let after = plain(raw.rsplit("\x1b[?1049l").next().unwrap());
     assert!(after.contains("Freehand") && after.contains("› hi"), "{after}");
+    // all of it and once: the reply is 60 words
+    assert_eq!((after.matches("› hi").count(), after.matches("hello").count()), (1, 60), "{after}");
     let (hello, saved) = (after.find("hello hello").unwrap(), after.find("Session saved").unwrap());
     assert!(hello < saved && after.contains("--resume "), "{after}");
     let before = after[..saved].replace("\r\n", "\n"); // the terminal starts each new line at its left edge
     assert!(Regex::new(r"Worked for \d+s\n\n$").unwrap().is_match(&before), "a blank line before the goodbye: {after}");
+}
+
+#[test]
+fn ctrl_z_cannot_stop_the_program_while_a_command_runs_on_the_full_screen() {
+    // a `!command` runs with the terminal's line editing so that Ctrl-C stops it; Ctrl-Z would stop Freehand too and
+    // leave the shell on the full screen (Python's screen stays raw while a command runs, so the key does nothing)
+    let fake = serve(vec![]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("!touch started; while [ ! -e go ]; do sleep 0.05; done\r");
+    wait_until(|| pty.work.join("started").exists(), "the command", &pty);
+    let during = pty.termios();
+    std::fs::write(pty.work.join("go"), "").unwrap();
+    assert_ne!(during.c_lflag & libc::ICANON, 0, "the terminal's line editing while the command runs");
+    assert_ne!(during.c_lflag & libc::ISIG, 0, "Ctrl-C stops the command");
+    let (keys, off) = SUSPEND;
+    for &key in keys {
+        assert_eq!(during.c_cc[key], off, "suspend key {key} is off");
+    }
+    wait_until(|| pty.termios().c_lflag & libc::ICANON == 0, "the full screen's raw mode again", &pty);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    assert_eq!(settings(&pty.termios()), settings(&pty.initial), "the terminal's settings are given back");
+}
+
+#[test]
+fn resume_says_on_stderr_that_nothing_matches_when_the_output_is_not_a_terminal() {
+    // without a terminal for its output there is no full screen: stdout is the session's text, notes go to stderr
+    let fake = serve(vec![]);
+    let mut pty = Pty::start_with(&fake.base, true);
+    // its input box is drawn on stdout: the program reads keys once the terminal is raw (typed before, Enter is a
+    // line feed, which the input keeps)
+    wait_until(|| pty.termios().c_lflag & libc::ICANON == 0, "the input box", &pty);
+    pty.send("/resume no-such-session\r");
+    pty.wait_for("No single session matches", 1);
+    pty.send("/quit\r");
+    assert_eq!(pty.wait_exit(), 0);
+    let out = pty.stdout();
+    assert!(out.contains("Freehand") && !out.contains("No single session"), "{out}");
 }
 
 #[test]
@@ -253,6 +347,7 @@ fn esc_stops_the_model_and_what_it_did_not_get_goes_back_before_what_is_typed() 
     pty.send("\x1b");
     pty.wait_for("Not sent: and then this · back in the input", 1);
     pty.wait_for("Interrupted", 1);
+    pty.wait_input("back in the input", "and then this");
     drop(release); // the server goes on to the next request
     pty.send("\r"); // what is in the input now
     pty.wait_for("Worked for", 1);
@@ -303,7 +398,7 @@ fn a_queued_message_the_next_turn_does_not_take_goes_back_to_the_input() {
     std::fs::remove_file(&lock).unwrap();
     let other = freehand::util::FileLock::try_exclusive(&lock).unwrap().expect("the new lock");
     release.send(()).unwrap();
-    pty.wait_for("Not sent: second · back in the input", 1);
+    pty.wait_input("Not sent: second · back in the input", "second");
     drop(other);
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     pty.send("\r"); // the message back in the input, sent now
@@ -324,7 +419,7 @@ fn the_context_goes_with_the_first_message_the_session_takes() {
     let lock = pty.session_dir().join(".state/session.lock");
     let other = freehand::util::FileLock::try_exclusive(&lock).unwrap().expect("the lock");
     pty.send("first\r");
-    pty.wait_for("Not sent: first · back in the input", 1);
+    pty.wait_input("Not sent: first · back in the input", "first");
     drop(other);
     pty.send("\r");
     pty.wait_for("Worked for", 1);

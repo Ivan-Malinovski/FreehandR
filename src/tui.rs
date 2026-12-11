@@ -509,7 +509,7 @@ fn cell(c: char) -> (char, usize) {
 }
 
 /// *s* cut to at most *width* cells, with "…" when something was cut.
-fn fit(s: &str, width: usize) -> String {
+pub fn fit(s: &str, width: usize) -> String {
     if width_of(s) <= width {
         return s.to_string();
     }
@@ -1406,6 +1406,8 @@ impl FullScreen {
         terminal::enable_raw_mode()?;
         let mut screen = FullScreen::over();
         screen.own = true;
+        keep_panics();
+        ON_SCREEN.store(true, Ordering::SeqCst);
         write!(screen.out, "{ENTER}\x1b[H\x1b[2J")?;
         screen.out.flush()?;
         Ok(screen)
@@ -1472,8 +1474,38 @@ impl Drop for FullScreen {
             let _ = write!(self.out, "\x1b[0m{LEAVE}");
             let _ = self.out.flush();
             let _ = terminal::disable_raw_mode();
+            ON_SCREEN.store(false, Ordering::SeqCst);
+            for message in take_panics() {
+                eprintln!("{message}");
+            }
         }
     }
+}
+
+/// Whether the full screen is up. A panic's message written to it would be drawn over, and go with the alternate
+/// screen when that is left; meanwhile they are kept: a turn's goes in the log, and leaving the screen prints the rest.
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn keep_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if ON_SCREEN.load(Ordering::SeqCst) {
+                let thread = std::thread::current();
+                let message = format!("thread '{}' {info}", thread.name().unwrap_or("<unnamed>"));
+                PANICS.lock().unwrap_or_else(|e| e.into_inner()).push(message);
+            } else {
+                default(info);
+            }
+        }));
+    });
+}
+
+/// The panics' messages kept since the last call, with where each happened.
+pub fn take_panics() -> Vec<String> {
+    std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Leave the full screen for a program that takes the terminal itself (an editor, a question asked in it), and come
@@ -1491,13 +1523,44 @@ pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Run *f* with the terminal's own line discipline on the full screen, so that Ctrl-C stops a command it runs.
+/// Run *f* with the terminal's own line discipline on the full screen, so that Ctrl-C stops a command it runs. The
+/// suspend keys are off meanwhile: Ctrl-Z would stop Freehand too and leave the shell on the full screen, and Python's
+/// screen stays raw while a command runs, so there the key does nothing.
 pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
     let _ = terminal::disable_raw_mode();
+    let kept = without_suspend();
     let result = f();
+    if let Some(t) = kept {
+        // SAFETY: the settings came from tcgetattr on the same terminal
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) };
+    }
     let _ = terminal::enable_raw_mode();
     drawn_over(); // what was typed meanwhile was echoed
     result
+}
+
+/// The terminal's suspend keys (Ctrl-Z, and Ctrl-Y where a suspend can wait for the next read), and the value that
+/// turns a key off (`_POSIX_VDISABLE`).
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP, libc::VDSUSP], 0xff);
+#[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP], 0);
+
+/// Turn the terminal's suspend keys off; the settings to put back, or None when stdin is not a terminal.
+fn without_suspend() -> Option<libc::termios> {
+    // SAFETY: tcgetattr fills in the struct, which is plain data
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } != 0 {
+        return None;
+    }
+    let kept = t;
+    let (keys, off) = SUSPEND;
+    for &key in keys {
+        t.c_cc[key] = off;
+    }
+    // SAFETY: as above
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) };
+    Some(kept)
 }
 
 /// The picker on the full screen, the log above it, until the person chooses or backs out.
@@ -2262,5 +2325,17 @@ mod tests {
         let lines: Vec<String> = ["\x1b[1m › hi\x1b[0m", "x\rreply \u{2064}text", ""].map(String::from).to_vec();
         assert_eq!(scrollback(&lines, 5000), "\x1b[1m › hi\x1b[0m\x1b[0m\nreply text\x1b[0m\n\x1b[0m\n");
         assert_eq!(scrollback(&lines, 1), "\x1b[0m\n");
+    }
+
+    #[test]
+    fn a_panic_on_the_full_screen_is_kept_with_where_it_happened_not_written_over_the_screen() {
+        keep_panics();
+        ON_SCREEN.store(true, Ordering::SeqCst);
+        let panicked = std::thread::Builder::new().name("kept".into()).spawn(|| panic!("marker 51c0")).unwrap().join();
+        ON_SCREEN.store(false, Ordering::SeqCst);
+        assert!(panicked.is_err());
+        let kept = take_panics();
+        let here = |m: &String| m.starts_with("thread 'kept' panicked at src/tui.rs:") && m.ends_with("marker 51c0");
+        assert!(kept.iter().any(here), "{kept:?}");
     }
 }

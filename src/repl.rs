@@ -200,6 +200,16 @@ struct Queue {
     open: bool,
 }
 
+impl Queue {
+    /// The model has *text* now, so it leaves the queue. A `!command`'s output reaches the model the same way and
+    /// takes nothing from it (Python's `Session.observe` drops the oldest message, whatever was delivered).
+    fn delivered(&mut self, text: &str) {
+        if let Some(i) = self.messages.iter().position(|m| m == text) {
+            self.messages.remove(i);
+        }
+    }
+}
+
 impl Repl {
     pub fn open(dir: &Path, cwd: &Path) -> Result<Repl, String> {
         let mut log = Renderer::stdout();
@@ -222,11 +232,7 @@ impl Repl {
         let (r2, q2) = (renderer.clone(), queued.clone());
         agent.observer = Some(Box::new(move |k, v| {
             if k == "delivered" {
-                // the model has the oldest queued message now (Python's Session.observe)
-                let mut q = q2.lock().unwrap();
-                if !q.messages.is_empty() {
-                    q.messages.remove(0);
-                }
+                q2.lock().unwrap().delivered(v.get("text").and_then(Value::as_str).unwrap_or(""));
             }
             r2.lock().unwrap().observe(k, v)
         }));
@@ -374,8 +380,13 @@ impl Repl {
     fn recover(&mut self) -> Vec<String> {
         self.renderer.clear_poison();
         self.queued.clear_poison();
-        tui::drawn_over(); // the panic's message went to the terminal
-        self.renderer.lock().unwrap().close_turn(vec![crate::rich::seg("the turn stopped unexpectedly", "err")]);
+        let mut r = self.renderer.lock().unwrap();
+        // what went wrong and where, kept off the full screen (there it would be drawn over)
+        for message in tui::take_panics() {
+            r.error(&message);
+        }
+        r.close_turn(vec![crate::rich::seg("the turn stopped unexpectedly", "err")]);
+        drop(r);
         self.close_queue()
     }
 
@@ -477,10 +488,11 @@ impl Repl {
                 }
             }
             "/resume" => {
-                let r = self.renderer.clone();
-                let mut say = |m: &str| r.lock().unwrap().dim(m);
+                let (r, full) = (self.renderer.clone(), self.log.is_some());
+                // on the full screen in the log; else on stderr, as before it, leaving stdout to the session's text
+                let mut say = |m: &str| if full { r.lock().unwrap().dim(m) } else { eprintln!("{m}") };
                 let wanted = Some(arg).filter(|a| !a.is_empty());
-                if let Some(d) = pick_session(&self.cwd, wanted, false, self.log.is_some(), &mut say) {
+                if let Some(d) = pick_session(&self.cwd, wanted, false, full, &mut say) {
                     self.switch_to(d);
                 }
             }
@@ -656,9 +668,14 @@ fn run_shell(renderer: &Mutex<Renderer>, command: &str, workdir: &Path, full: bo
         Err(e) => (-1, e.to_string()),
     };
     let mut r = renderer.lock().unwrap();
-    r.line("35", &format!(" ! {command}"));
+    // the full screen cuts a row at its edge: the command wraps, and an output line ends in … where it is cut, as
+    // Python's `Renderer.shell` lays them out
+    let cols = r.cols();
+    for row in crate::rich::wrap(&[crate::rich::seg(format!(" ! {}", render::clean(command)), "")], cols) {
+        r.line("35", &row.iter().map(|s| s.text.as_str()).collect::<String>());
+    }
     for l in output.lines().take(40) {
-        r.dim(&format!("   {l}"));
+        r.dim(&format!("   {}", tui::fit(&render::clean(l), cols.saturating_sub(4).max(20))));
     }
     if rc != 0 {
         r.warn(&format!("   exit {rc}"));
@@ -998,4 +1015,49 @@ fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
 enum Flow {
     Go,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_delivered_command_output_takes_no_typed_message_from_the_queue() {
+        // a `!command`'s output is delivered while a message typed after it waits: the message stays in sight, so
+        // it can still be taken back
+        let mut q = Queue { messages: vec!["DO_NOT_RUN".into()], open: true };
+        q.delivered("I ran this command myself:\n$ true\n\n[exit 0]");
+        assert_eq!(q.messages, ["DO_NOT_RUN"]);
+        q.delivered("DO_NOT_RUN");
+        assert!(q.messages.is_empty());
+    }
+
+    #[test]
+    fn a_long_command_and_its_output_fit_the_screen() {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.width = Some(40);
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!("printf '%0120d' 0; echo ENDS # {}", "x".repeat(30));
+        let told = run_shell(&Mutex::new(r), &command, dir.path(), false);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let rows: Vec<&str> = text.lines().collect();
+        assert!(rows.iter().all(|l| l.width() <= 40), "{rows:#?}");
+        assert!(rows.iter().any(|l| l.contains(&"x".repeat(30))), "the command wraps, not cut: {rows:#?}");
+        assert!(rows.iter().any(|l| l.starts_with("   000") && l.ends_with('…')), "{rows:#?}");
+        assert!(told.contains("ENDS"), "the model still gets all of it: {told}");
+    }
 }
