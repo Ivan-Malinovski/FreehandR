@@ -11,7 +11,8 @@ use crate::runtime::agent::Agent;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The schema of the events `-p --json` prints; raised when an event changes its meaning or loses a field.
 pub const JSON_SCHEMA: i64 = 1;
@@ -311,6 +312,85 @@ pub fn gutter(width: usize, mark: &[Seg], rest: Option<&[Seg]>, body: impl FnOnc
         .collect()
 }
 
+/// The pen going round in the headless activity line (Python's `tui.SPIN`), for something being waited for.
+const FRAMES: [char; 6] = ['◜', '◠', '◝', '◞', '◡', '◟'];
+
+/// How a frame and the words beside it are painted.
+type Paint = Arc<dyn Fn(char, &str) -> String + Send + Sync>;
+
+/// The activity line for headless runs on a terminal (Python's `ui.Spinner`): a pen going round, what the model is
+/// doing and for how long, redrawn in place every 0.12s on a thread of its own until the next line is printed.
+/// Interactively the input area shows what the model does instead.
+pub struct Spinner {
+    stream: Arc<Mutex<Box<dyn Write + Send>>>,
+    paint: Paint,
+    /// It draws: the stream is a terminal.
+    pub enabled: bool,
+    /// What it says while it turns ("thinking", "running", …); None once stopped.
+    pub label: Option<String>,
+    turning: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl Spinner {
+    /// A spinner that draws on *stream* when *enabled*.
+    pub fn new(stream: Box<dyn Write + Send>, enabled: bool, paint: Paint) -> Spinner {
+        Spinner { stream: Arc::new(Mutex::new(stream)), paint, enabled, label: None, turning: None }
+    }
+
+    /// One that never draws.
+    pub fn off() -> Spinner {
+        Spinner::new(Box::new(std::io::sink()), false, Arc::new(|c, w| format!("{c} {w}")))
+    }
+
+    /// Turn, saying *label*, from now on.
+    pub fn start(&mut self, label: &str) {
+        self.stop();
+        self.label = Some(label.to_string());
+        if !self.enabled {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        let (stream, paint, label, t0) = (self.stream.clone(), self.paint.clone(), label.to_string(), Instant::now());
+        let thread = std::thread::spawn(move || {
+            let mut i = 0;
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(120)) {
+                let words = format!("{label}… {}", duration(t0.elapsed().as_secs_f64()));
+                let mut out = stream.lock().unwrap();
+                let _ = write!(out, "\r{}\x1b[K", paint(FRAMES[i % FRAMES.len()], &words));
+                let _ = out.flush();
+                i += 1;
+            }
+        });
+        self.turning = Some((tx, thread));
+    }
+
+    /// Stop turning, and clear the line it was drawn on.
+    pub fn stop(&mut self) {
+        self.label = None;
+        if let Some((tx, thread)) = self.turning.take() {
+            drop(tx);
+            let _ = thread.join();
+            let mut out = self.stream.lock().unwrap();
+            let _ = out.write_all(b"\r\x1b[K");
+            let _ = out.flush();
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The headless activity line's paint in the theme's colours, as far as the terminal shows them (Python's
+/// `Renderer.paint_spinner`): the pen in the accent, the words dim.
+pub fn paint_spinner(p: &'static crate::meter::Palette, system: Option<rich::ColorSystem>) -> Paint {
+    Arc::new(move |frame, words| {
+        rich::render_fg(&frame.to_string(), p.accent, system) + " " + &rich::render_fg(words, p.dim, system)
+    })
+}
+
 /// The lines a running command has written to *path* (*size* bytes when it was looked at), without the "$ command"
 /// line the file starts with and without blank ones; of a line rewritten in place (\r), what it says last.
 fn tail_lines(path: &str, size: u64, args: Option<&Value>) -> std::io::Result<Vec<String>> {
@@ -383,6 +463,8 @@ pub struct Renderer {
     pub server: String,
     /// Characters streamed this turn, for the activity line's count of tokens.
     pub stream_chars: usize,
+    /// The headless activity line.
+    pub spinner: Spinner,
 }
 
 impl Renderer {
@@ -413,6 +495,7 @@ impl Renderer {
             heard: false,
             server: "the server".into(),
             stream_chars: 0,
+            spinner: Spinner::off(),
         }
     }
 
@@ -532,8 +615,15 @@ impl Renderer {
         self.retrying = Some(why);
     }
 
-    pub fn stderr() -> Self {
-        Renderer::new(Box::new(std::io::stderr()), is_tty(2))
+    /// The headless renderer, on stderr: on a terminal it also draws the activity line, in the colours of the theme
+    /// *theme* (a setting: "dark", "light" or "auto").
+    pub fn stderr(theme: Option<&str>) -> Self {
+        let mut r = Renderer::new(Box::new(std::io::stderr()), is_tty(2));
+        let env = |k: &str| std::env::var(k).ok();
+        let palette = crate::meter::palette(theme, env("COLORFGBG").as_deref());
+        let paint = paint_spinner(palette, rich::color_system(env));
+        r.spinner = Spinner::new(Box::new(std::io::stderr()), is_tty(2), paint);
+        r
     }
 
     pub fn stdout() -> Self {
@@ -570,6 +660,7 @@ impl Renderer {
     }
 
     fn print(&mut self, lines: &[Line]) {
+        self.spinner.stop();
         for l in lines {
             let t = self.draw(l);
             let _ = writeln!(self.out, "{t}");
@@ -583,6 +674,7 @@ impl Renderer {
     }
 
     pub fn close_line(&mut self) {
+        self.spinner.stop();
         if std::mem::take(&mut self.open) {
             let partial = std::mem::take(&mut self.partial);
             if !partial.is_empty() {
@@ -619,6 +711,7 @@ impl Renderer {
 
     /// Streamed reply text is taken a line at a time, as each line completes.
     fn write(&mut self, text: &str) {
+        self.spinner.stop();
         self.open = true;
         self.partial.push_str(text);
         while let Some(i) = self.partial.find('\n') {
@@ -767,8 +860,8 @@ impl Renderer {
     }
 
     pub fn line(&mut self, code: &str, text: &str) {
-        self.close_line();
-        // an item of its own: a reply after it starts a new branch, set apart
+        self.close_line(); // which stops the spinner
+                           // an item of its own: a reply after it starts a new branch, set apart
         self.in_reply = false;
         self.printed = true;
         let t = self.paint(code, &clean(text));
@@ -778,6 +871,7 @@ impl Renderer {
 
     /// Lines laid out elsewhere (the welcome), written as they are.
     pub fn raw(&mut self, text: &str) {
+        self.spinner.stop();
         let _ = writeln!(self.out, "{text}");
         let _ = self.out.flush();
     }
@@ -827,6 +921,7 @@ impl Renderer {
                 self.line("2;3", &t);
             }
         }
+        self.spinner.start("thinking");
     }
 
     /// The turn ended with this reply: printed here when the service sent it whole instead of as text deltas.
@@ -845,6 +940,7 @@ impl Renderer {
                 self.streamed = false;
                 (self.retrying, self.heard) = (None, false);
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
+                self.spinner.start("thinking");
             }
             "stream" => {
                 (self.retrying, self.heard) = (None, true);
@@ -869,10 +965,13 @@ impl Renderer {
                             self.reasoning_done();
                         }
                     }
-                    "response.output_item.done" | "response.completed" => {
+                    event @ ("response.output_item.done" | "response.completed") => {
                         self.settle();
                         if self.open {
                             self.close_line();
+                            if event != "response.completed" {
+                                self.spinner.start("thinking");
+                            }
                         }
                     }
                     _ => {}
@@ -895,8 +994,12 @@ impl Renderer {
                 let more = if cmd.lines().count() > 1 { " …" } else { "" };
                 let t = format!("   $ {first}{more}");
                 self.line("36", &t);
+                if data.get("name").and_then(Value::as_str) == Some("bash") {
+                    self.spinner.start("running");
+                }
             }
             "tool_end" => {
+                self.spinner.stop();
                 (self.tool, self.tool_file, self.heard) = (None, None, true);
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
@@ -931,6 +1034,7 @@ impl Renderer {
                 if streamed {
                     self.notice("The reply was cut off; it starts again below.", "dim");
                 }
+                self.spinner.start("thinking");
             }
             "retry" => {
                 self.retried(data, false);
@@ -938,10 +1042,12 @@ impl Renderer {
                 let wait = data.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0);
                 let t = format!(" ↻ {reason}; retrying in {wait:.0}s");
                 self.warn(&t);
+                self.spinner.start("thinking");
             }
             "transport_fallback" => {
                 let detail = data.get("detail").cloned().unwrap_or_else(|| json!(""));
                 self.retried(&json!({"reason": data.get("message"), "detail": detail, "wait_s": 0}), true);
+                self.spinner.start("thinking");
             }
             "transcript_edit" => {
                 if let Some(v) = data.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
@@ -959,14 +1065,19 @@ impl Renderer {
                     self.dim(&t);
                 }
             }
-            "compaction_start" => self.dim(" … compacting the context"),
+            "compaction_start" => {
+                self.dim(" … compacting the context");
+                self.spinner.start("compacting context");
+            }
             "compaction" => {
                 let t = format!(" ↺ {}", compaction_note(data));
                 self.dim(&t);
+                self.spinner.start("thinking");
             }
             "compaction_failed" => {
                 let t = format!(" ! The context was not compacted: {}", data.get("error").map(py).unwrap_or_default());
                 self.warn(&t);
+                self.spinner.start("thinking");
             }
             "delivered" => self.user(data.get("text").and_then(Value::as_str).unwrap_or(""), &[]),
             _ => {}
@@ -1077,6 +1188,105 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_spinner_turns_in_place_and_clears_its_line_when_it_stops() {
+        let buf = Buf::default();
+        let paint: Paint = Arc::new(|c, w| format!("<{c}>{w}"));
+        let mut sp = Spinner::new(Box::new(buf.clone()), true, paint);
+        sp.start("thinking");
+        std::thread::sleep(Duration::from_millis(400));
+        sp.start("running"); // a new label: the line is cleared, the pen starts again from its first frame
+        std::thread::sleep(Duration::from_millis(200));
+        sp.stop();
+        assert_eq!(sp.label, None);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let draws: Vec<&str> = text.split('\r').filter(|d| !d.is_empty()).collect();
+        assert!(draws.len() >= 4, "{text:?}");
+        let thinking = draws.iter().take_while(|d| d.contains("thinking")).count();
+        assert!(thinking >= 2, "{text:?}");
+        for (i, d) in draws[..thinking].iter().enumerate() {
+            assert_eq!(*d, format!("<{}>thinking… 0s\x1b[K", FRAMES[i]));
+        }
+        assert_eq!(draws[thinking], "\x1b[K"); // the line cleared between the two
+        assert_eq!(draws[thinking + 1], "<◜>running… 0s\x1b[K");
+        assert_eq!(*draws.last().unwrap(), "\x1b[K");
+        assert!(text.ends_with("\r\x1b[K"));
+    }
+
+    #[test]
+    fn a_spinner_off_a_terminal_draws_nothing() {
+        let buf = Buf::default();
+        let mut sp = Spinner::new(Box::new(buf.clone()), false, Arc::new(|c, w| format!("{c} {w}")));
+        sp.start("thinking");
+        assert_eq!(sp.label.as_deref(), Some("thinking"));
+        std::thread::sleep(Duration::from_millis(300));
+        sp.stop();
+        drop(sp);
+        assert!(buf.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_spinner_is_painted_in_the_themes_colours_as_far_as_the_terminal_shows_them() {
+        // Python's Renderer.paint_spinner: the pen in the accent, the words dim, through rich for the colour system
+        let py: Value = serde_json::from_str(include_str!("../tests/data/spinner.json")).unwrap();
+        let code = |hex: &str, system: &str| -> String {
+            let case = py["codes"].as_array().unwrap().iter().find(|c| c[0] == hex).unwrap();
+            let x = case[1][system].as_str().unwrap();
+            x[..x.find('x').unwrap()].to_string()
+        };
+        for (p, name) in [(&crate::meter::DARK, "dark"), (&crate::meter::LIGHT, "light")] {
+            for (system, key) in [
+                (rich::ColorSystem::Standard, "standard"),
+                (rich::ColorSystem::EightBit, "256"),
+                (rich::ColorSystem::TrueColor, "truecolor"),
+            ] {
+                let got = paint_spinner(p, Some(system))('◝', "running… 1m 05s");
+                let want = format!("{}◝\x1b[0m {}running… 1m 05s\x1b[0m", code(p.accent, key), code(p.dim, key));
+                assert_eq!(got, want, "{name} in {key}");
+            }
+            assert_eq!(paint_spinner(p, None)('◝', "running… 3s"), "◝ running… 3s");
+        }
+    }
+
+    #[test]
+    fn the_spinner_says_what_the_model_does_where_python_starts_and_stops_it() {
+        // Python's Renderer.__call__: thinking from each call, running under a bash call, stopped by anything
+        // printed, thinking again once a reasoning title is printed or a streamed item ends with more to come
+        let mut r = Renderer::new(Box::new(Buf::default()), false);
+        let label = |r: &Renderer| r.spinner.label.clone();
+        let stream = |r: &mut Renderer, event: &str, delta: &str| {
+            r.observe("stream", &json!({"event": event, "data": {"delta": delta}}));
+        };
+        r.observe("model_call", &json!({"turn": 1}));
+        assert_eq!(label(&r).as_deref(), Some("thinking"));
+        stream(&mut r, "response.reasoning_summary_part.added", "");
+        stream(&mut r, "response.reasoning_summary_text.delta", "**Planning**\n\nfirst steps");
+        stream(&mut r, "response.reasoning_summary_part.done", "");
+        assert_eq!(label(&r).as_deref(), Some("thinking")); // stopped for the title, started again
+        stream(&mut r, "response.output_text.delta", "Looking");
+        assert_eq!(label(&r), None);
+        stream(&mut r, "response.output_item.done", "");
+        assert_eq!(label(&r).as_deref(), Some("thinking"));
+        let args = json!({"command": "ls", "description": "List files"});
+        r.observe("tool_start", &json!({"name": "bash", "args": args}));
+        assert_eq!(label(&r).as_deref(), Some("running"));
+        r.observe("tool_end", &json!({"name": "bash", "args": args, "result": "a\n[exit 0, 0.0s]"}));
+        assert_eq!(label(&r), None);
+        r.observe("compaction_start", &json!({}));
+        assert_eq!(label(&r).as_deref(), Some("compacting context"));
+        r.observe("compaction", &json!({"tokens_before": 9000, "estimated_tokens_after": 1000}));
+        assert_eq!(label(&r).as_deref(), Some("thinking"));
+        r.observe("retry", &json!({"reason": "HTTP 429", "status": 429, "wait_s": 2, "attempt": 1}));
+        assert_eq!(label(&r).as_deref(), Some("thinking"));
+        r.observe("model_call", &json!({"turn": 2}));
+        stream(&mut r, "response.output_text.delta", "Done.\n");
+        stream(&mut r, "response.completed", "");
+        assert_eq!(label(&r), None); // the reply has ended: nothing more to wait for
+        r.observe("model_call", &json!({"turn": 3}));
+        r.close_line();
+        assert_eq!(label(&r), None);
     }
 
     #[test]

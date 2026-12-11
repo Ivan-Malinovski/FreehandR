@@ -57,7 +57,7 @@ pub struct Palette {
     pub spectrum: [&'static str; 8],
 }
 
-/// The dark theme's palette; the light one is not ported (the full screen does not ask the terminal for its colours).
+/// The dark theme's palette, which the full screen always uses (it does not ask the terminal for its colours).
 pub const DARK: Palette = Palette {
     accent: "#A48BFF",
     text: "#F5F5F2",
@@ -66,6 +66,31 @@ pub const DARK: Palette = Palette {
     shell: "#FF4D8D",
     spectrum: ["#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3"],
 };
+
+/// The light theme's palette: on paper the stops are a little deeper, so a thin stroke in the lightest of them does
+/// not vanish.
+pub const LIGHT: Palette = Palette {
+    accent: "#6B3FF2",
+    text: "#0B0B0C",
+    dim: "#66666B",
+    rule: "#B4B4AE",
+    shell: "#D92A5E",
+    spectrum: ["#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6"],
+};
+
+/// The palette for the theme *setting* (Python's `style.detect`): dark or light as named, else (`auto`, or none) by
+/// the terminal's background as COLORFGBG gives it, dark when it does not. Python first asks the terminal itself
+/// (OSC 11); this port does not.
+pub fn palette(setting: Option<&str>, colorfgbg: Option<&str>) -> &'static Palette {
+    match setting {
+        Some("dark") => &DARK,
+        Some("light") => &LIGHT,
+        _ => match colorfgbg.and_then(|v| v.rsplit(';').next()).and_then(|b| b.trim().parse::<i64>().ok()) {
+            Some(7 | 15) => &LIGHT,
+            _ => &DARK,
+        },
+    }
+}
 
 /// Seconds on a clock that only goes forward (Python's `time.monotonic`), from the first time it is read.
 pub fn mono() -> f64 {
@@ -79,7 +104,7 @@ pub fn mono_of(at: Instant) -> f64 {
 }
 
 /// Python's `round()` of a float: halves go to the even neighbour.
-fn pyround(x: f64) -> i64 {
+pub fn pyround(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
@@ -688,11 +713,26 @@ impl Random {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     /// What Python's meter.py computes for the same inputs (scripts/meter_cases.py).
     fn python() -> Value {
         serde_json::from_str(include_str!("../tests/data/meter.json")).unwrap()
+    }
+
+    #[test]
+    fn the_palette_is_the_one_pythons_style_detect_picks() {
+        let py: Value = serde_json::from_str(include_str!("../tests/data/spinner.json")).unwrap();
+        for case in py["detect"].as_array().unwrap() {
+            let got = palette(case[0].as_str(), case[1].as_str());
+            let want = if case[2] == "light" { &LIGHT } else { &DARK };
+            assert_eq!((got.accent, got.dim), (want.accent, want.dim), "{case}");
+        }
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            let mine = json!({"accent": p.accent, "text": p.text, "dim": p.dim, "rule": p.rule, "shell": p.shell,
+                              "spectrum": p.spectrum});
+            assert_eq!(py["palettes"][name], mine, "{name}");
+        }
     }
 
     fn f(v: &Value) -> f64 {

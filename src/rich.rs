@@ -298,9 +298,141 @@ pub fn wrap(text: &[Seg], width: usize) -> Vec<Line> {
     wrap_tabs(text, width, 8)
 }
 
+/// How many colours a terminal shows, as rich tells it from the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSystem {
+    Standard,
+    EightBit,
+    TrueColor,
+}
+
+/// The colour system of a stream that is a terminal, from its environment (*env*), as rich's
+/// `Console._detect_color_system` finds it: none on a dumb terminal, 24-bit when COLORTERM says so, else by the end
+/// of TERM's name (256 colours for "-256color" and "-kitty", 16 otherwise).
+pub fn color_system(env: impl Fn(&str) -> Option<String>) -> Option<ColorSystem> {
+    let var = |k: &str| env(k).unwrap_or_default();
+    if ["dumb", "unknown"].contains(&var("TERM").to_lowercase().as_str()) {
+        return None;
+    }
+    if ["truecolor", "24bit"].contains(&var("COLORTERM").trim().to_lowercase().as_str()) {
+        return Some(ColorSystem::TrueColor);
+    }
+    let term = var("TERM").trim().to_lowercase();
+    let colors = term.rsplit_once('-').map_or(term.as_str(), |(_, c)| c);
+    Some(if ["kitty", "256color"].contains(&colors) { ColorSystem::EightBit } else { ColorSystem::Standard })
+}
+
+/// The 16 colours rich takes a standard terminal to have (`rich._palettes.STANDARD_PALETTE`).
+const STANDARD: [(i64, i64, i64); 16] = [
+    (0, 0, 0),
+    (170, 0, 0),
+    (0, 170, 0),
+    (170, 85, 0),
+    (0, 0, 170),
+    (170, 0, 170),
+    (0, 170, 170),
+    (170, 170, 170),
+    (85, 85, 85),
+    (255, 85, 85),
+    (85, 255, 85),
+    (255, 255, 85),
+    (85, 85, 255),
+    (255, 85, 255),
+    (85, 255, 255),
+    (255, 255, 255),
+];
+
+/// The SGR parameters for text in *hex* ("#rrggbb") in *system*, as rich's `Color.downgrade` and `get_ansi_codes`
+/// give them: the colour itself, the nearest of the 256 (a greyish one on the grey ramp), or the nearest of the 16.
+pub fn fg_codes(hex: &str, system: ColorSystem) -> String {
+    let channel = |i: usize| i64::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0);
+    let (r, g, b) = (channel(1), channel(3), channel(5));
+    match system {
+        ColorSystem::TrueColor => format!("38;2;{r};{g};{b}"),
+        ColorSystem::EightBit => {
+            // colorsys.rgb_to_hls's lightness and saturation
+            let (hi, lo) = (r.max(g).max(b) as f64 / 255.0, r.min(g).min(b) as f64 / 255.0);
+            let l = (hi + lo) / 2.0;
+            let s = if hi == lo {
+                0.0
+            } else if l <= 0.5 {
+                (hi - lo) / (hi + lo)
+            } else {
+                (hi - lo) / (2.0 - hi - lo)
+            };
+            let n = if s < 0.15 {
+                match crate::meter::pyround(l * 25.0) {
+                    0 => 16,
+                    25 => 231,
+                    grey => 231 + grey,
+                }
+            } else {
+                let six =
+                    |c: i64| crate::meter::pyround(if c < 95 { c as f64 / 95.0 } else { 1.0 + (c - 95) as f64 / 40.0 });
+                16 + 36 * six(r) + 6 * six(g) + six(b)
+            };
+            format!("38;5;{n}")
+        }
+        ColorSystem::Standard => {
+            // rich's Palette.match: a weighted distance, the first of the nearest
+            let distance = |&(r2, g2, b2): &(i64, i64, i64)| {
+                let mean = (r + r2).div_euclid(2);
+                let (dr, dg, db) = (r - r2, g - g2, b - b2);
+                (((512 + mean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - mean) * db * db) >> 8)
+            };
+            let n = (0..STANDARD.len()).min_by_key(|&i| distance(&STANDARD[i])).unwrap_or(0) as i64;
+            (if n < 8 { 30 + n } else { 82 + n }).to_string()
+        }
+    }
+}
+
+/// *text* in the colour *hex*, as rich's `Style.render` writes it for *system*: no codes without one.
+pub fn render_fg(text: &str, hex: &str, system: Option<ColorSystem>) -> String {
+    match system {
+        Some(system) if !text.is_empty() => format!("\x1b[{}m{text}\x1b[0m", fg_codes(hex, system)),
+        _ => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What rich did for the headless activity line's colours (scripts/spinner_cases.py).
+    fn spinner_cases() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/data/spinner.json")).unwrap()
+    }
+
+    fn system(name: &str) -> ColorSystem {
+        match name {
+            "standard" => ColorSystem::Standard,
+            "256" => ColorSystem::EightBit,
+            _ => ColorSystem::TrueColor,
+        }
+    }
+
+    #[test]
+    fn colours_are_written_as_rich_writes_them_for_each_colour_system() {
+        let py = spinner_cases();
+        for case in py["codes"].as_array().unwrap() {
+            let hex = case[0].as_str().unwrap();
+            for (name, want) in case[1].as_object().unwrap() {
+                assert_eq!(render_fg("x", hex, Some(system(name))), want.as_str().unwrap(), "{hex} in {name}");
+            }
+        }
+        assert_eq!(render_fg("x", "#A48BFF", None), "x"); // no colours: the text alone
+        assert_eq!(render_fg("", "#A48BFF", Some(ColorSystem::TrueColor)), "");
+    }
+
+    #[test]
+    fn the_colour_system_is_the_one_rich_finds_in_the_environment() {
+        let py = spinner_cases();
+        for case in py["color_system"].as_array().unwrap() {
+            let env = case[0].as_object().unwrap().clone();
+            let got = color_system(|k| env.get(k).and_then(|v| v.as_str()).map(String::from));
+            assert_eq!(got, case[1].as_str().map(system), "{env:?}");
+        }
+    }
 
     fn lines(text: &str, width: usize) -> Vec<String> {
         wrap(&[seg(text, "")], width).iter().map(|l| plain(l)).collect()

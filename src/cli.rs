@@ -407,7 +407,8 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
     agent.log_to_stderr = false;
     let events: Option<Arc<Mutex<JsonEvents<std::io::Stdout>>>> =
         as_json.then(|| Arc::new(Mutex::new(JsonEvents { out: std::io::stdout() })));
-    let renderer = Arc::new(Mutex::new(Renderer::stderr()));
+    let settings = crate::session::load_settings();
+    let renderer = Arc::new(Mutex::new(Renderer::stderr(settings.get("theme").and_then(Value::as_str))));
     match &events {
         Some(ev) => {
             let ev2 = ev.clone();

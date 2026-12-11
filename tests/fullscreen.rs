@@ -43,6 +43,11 @@ impl Pty {
     /// With *piped*, the program's stdout is a pipe (read it with `stdout`) and only its input and stderr are the
     /// terminal.
     fn start_with(api_base: &str, piped: bool) -> Pty {
+        Pty::start_args(api_base, piped, &[])
+    }
+
+    /// The program run with *args*.
+    fn start_args(api_base: &str, piped: bool, args: &[&str]) -> Pty {
         let dirs = tempfile::tempdir().unwrap();
         let (home, freehand_home, work) =
             (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
@@ -61,6 +66,7 @@ impl Pty {
         let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
         let initial = termios(&slave);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
+        cmd.args(args);
         // nothing of the person's environment: no keys, no Freehand home
         cmd.env_clear()
             .current_dir(&work)
@@ -453,4 +459,25 @@ fn a_command_that_outlasts_the_turn_gives_its_output_to_the_session() {
     wait_until(|| has("out41"), "the command's output in the saved conversation", &pty);
     pty.send("\x04\x04"); // twice: once is enough between turns, a turn needs a second
     assert_eq!(pty.wait_exit(), 0);
+}
+
+#[test]
+fn a_headless_run_on_a_terminal_shows_what_the_model_does_on_stderr_until_it_replies() {
+    // Python's ui.Spinner: while the reply is held, stderr (the terminal) shows the pen going round and what the
+    // model does, redrawn in place in the theme's colours for a 256-colour terminal; the reply clears it
+    let (reply, release) = held("Done.");
+    let fake = serve(vec![reply]);
+    let mut pty = Pty::start_args(&fake.base, true, &["-p", "hi"]);
+    pty.wait_for("thinking… 0s", 2);
+    release.send(()).unwrap();
+    assert_eq!(pty.wait_exit(), 0);
+    let raw = pty.raw();
+    let first = "\r\x1b[38;5;141m◜\x1b[0m \x1b[38;5;247mthinking… 0s\x1b[0m\x1b[K";
+    let second = "\r\x1b[38;5;141m◠\x1b[0m \x1b[38;5;247mthinking… 0s\x1b[0m\x1b[K";
+    assert!(raw.contains(&format!("{first}{second}")), "{raw:?}");
+    // cleared before the reply; then once more before the status line, as the item's end starts it again
+    let cleared = raw.find("\r\x1b[K").unwrap();
+    assert!(raw.find("Done.").unwrap() > cleared, "the line is cleared before the reply: {raw:?}");
+    assert!(raw.contains("\r\x1b[K\x1b[2mgpt-6.1-sol · high"), "{raw:?}");
+    assert_eq!(pty.stdout(), "Done.\n");
 }
