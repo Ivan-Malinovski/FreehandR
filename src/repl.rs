@@ -5,6 +5,7 @@
 //! ported; the commands below act on the same session files.
 
 use crate::cli::{record_message, watch_interrupts, Cli};
+use crate::meter;
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::session;
@@ -14,7 +15,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const HELP: &[(&str, &str)] = &[
@@ -188,6 +189,8 @@ pub struct Repl {
     log: Option<Arc<tui::ScreenLog>>,
     /// Messages typed while the model works (Python's `Session.queued`).
     queued: Arc<Mutex<Queue>>,
+    /// The context-edit stage, which the screen plays.
+    stage: Arc<Staging>,
 }
 
 /// Messages typed while the model works, under one lock with whether a turn takes them (Python's `Session.queued`
@@ -198,6 +201,100 @@ struct Queue {
     messages: Vec<String>,
     /// A turn runs and takes messages; false once it has given back what it did not deliver.
     open: bool,
+}
+
+/// The context-edit stage (Python's `Session.held`, `context_edited`, `release` and `wait_stage`), shared by the
+/// thread that sees an edit and the screen that plays it: while the slam plays, what the renderer would print waits,
+/// so that the edit's line comes first in the log once the stage closes.
+#[derive(Default)]
+struct Stage {
+    /// The slam playing; None when the stage is down.
+    slam: Option<Arc<meter::Slam>>,
+    /// What waits for the stage to close, the edit first.
+    held: Vec<(String, Value)>,
+    /// The context window of the session's model while the full screen is up; no stage plays without it.
+    window: Option<f64>,
+    /// The share of the window after the last edit, for the footer while the turn runs.
+    estimate: Option<f64>,
+}
+
+/// The stage, and the signal that it closed.
+#[derive(Default)]
+struct Staging {
+    stage: Mutex<Stage>,
+    closed: Condvar,
+}
+
+impl Staging {
+    /// An event on its way to the renderer: false when it goes on, true when the stage takes it. An edit big enough
+    /// to see starts a slam when none plays (Python's `Session.observe` and `context_edited`): from the share of the
+    /// window before it to the estimate after, which the footer shows until the turn ends. A second edit while one
+    /// plays only moves the bar, and everything waits behind the stage.
+    fn hold(&self, kind: &str, data: &Value) -> bool {
+        let mut st = self.stage.lock().unwrap();
+        if kind == "transcript_edit" {
+            let num = |k: &str| data.get(k).and_then(Value::as_f64);
+            let (before, after) = match (st.window, num("tokens_before").filter(|t| *t != 0.0), num("tokens_after_est"))
+            {
+                (Some(w), Some(t0), Some(t1)) => ((t0 / w).min(1.0), (t1 / w).min(1.0)),
+                _ => return st.slam.is_some() && st.held(kind, data),
+            };
+            st.estimate = Some(after);
+            let viewed = data.get("viewed").is_some_and(|v| crate::util::truthy(Some(v)));
+            if st.slam.is_none() && !viewed && (after - before).abs() > 0.005 {
+                let by_model = data.get("when").and_then(Value::as_str) != Some("between turns");
+                let note = render::edit_note(data);
+                st.slam = Some(Arc::new(meter::Slam::new(before, after, &note, None, by_model)));
+                return st.held(kind, data);
+            }
+        }
+        st.slam.is_some() && st.held(kind, data)
+    }
+
+    /// The stage has closed, or is cut short: the renderer gets what was held, in order, before anything new.
+    fn release(&self, st: &mut Stage, renderer: &Mutex<Renderer>) {
+        st.slam = None;
+        let held = std::mem::take(&mut st.held);
+        let mut r = renderer.lock().unwrap();
+        for (kind, data) in held {
+            r.observe(&kind, &data);
+        }
+        drop(r);
+        self.closed.notify_all();
+    }
+
+    /// Release what was held once the slam has played (the screen's tick); true while it still plays.
+    fn tick(&self, renderer: &Mutex<Renderer>) -> bool {
+        let mut st = self.stage.lock().unwrap();
+        match &st.slam {
+            Some(slam) if slam.done(None) => self.release(&mut st, renderer),
+            Some(_) => return true,
+            None => {}
+        }
+        false
+    }
+
+    /// Before a turn's last lines: let the stage close, or cut it short (*cut*), so its line comes first (Python's
+    /// `Session.wait_stage`).
+    fn wait(&self, renderer: &Mutex<Renderer>, cut: bool) {
+        let st = self.stage.lock().unwrap();
+        let most = Duration::from_secs_f64(meter::TOTAL / meter::FPS + 1.0);
+        let (mut st, _) = self
+            .closed
+            .wait_timeout_while(st, if cut { Duration::ZERO } else { most }, |st| st.slam.is_some())
+            .unwrap();
+        if st.slam.is_some() {
+            self.release(&mut st, renderer);
+        }
+    }
+}
+
+impl Stage {
+    /// The stage takes an event: it is printed once the stage closes.
+    fn held(&mut self, kind: &str, data: &Value) -> bool {
+        self.held.push((kind.to_string(), data.clone()));
+        true
+    }
 }
 
 impl Queue {
@@ -215,7 +312,7 @@ impl Repl {
         let mut log = Renderer::stdout();
         // the interactive session: reasoning stays out of the log unless /thinking full is set
         log.live = true;
-        Repl::open_with(dir, cwd, Arc::new(Mutex::new(log)), Arc::default())
+        Repl::open_with(dir, cwd, Arc::new(Mutex::new(log)), Arc::default(), Arc::default())
     }
 
     /// Open the session in *dir*, printing with *renderer* (the one already on screen when switching sessions).
@@ -224,21 +321,24 @@ impl Repl {
         cwd: &Path,
         renderer: Arc<Mutex<Renderer>>,
         queued: Arc<Mutex<Queue>>,
+        stage: Arc<Staging>,
     ) -> Result<Repl, String> {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
-        let (r2, q2) = (renderer.clone(), queued.clone());
+        let (r2, q2, s2) = (renderer.clone(), queued.clone(), stage.clone());
         agent.observer = Some(Box::new(move |k, v| {
             if k == "delivered" {
                 q2.lock().unwrap().delivered(v.get("text").and_then(Value::as_str).unwrap_or(""));
             }
-            r2.lock().unwrap().observe(k, v)
+            if !s2.hold(k, v) {
+                r2.lock().unwrap().observe(k, v)
+            }
         }));
         let fresh = agent.items.is_empty();
         let (dir, cwd) = (dir.to_path_buf(), cwd.to_path_buf());
-        Ok(Repl { dir, cwd, agent, renderer, fresh, models: None, log: None, queued })
+        Ok(Repl { dir, cwd, agent, renderer, fresh, models: None, log: None, queued, stage })
     }
 
     fn say(&self, text: &str) {
@@ -416,6 +516,8 @@ impl Repl {
             self.fresh = false;
         }
         let elapsed = t0.elapsed().as_secs_f64();
+        // a context edit just before the end plays out first; a stopped or failed turn cuts it short
+        self.stage.wait(&self.renderer, result.is_err());
         match result {
             Ok((status, summary)) => {
                 let mut r = self.renderer.lock().unwrap();
@@ -454,7 +556,7 @@ impl Repl {
 
     /// Go on in the session in *d*, on the same screen: what was printed stays, the new session's welcome follows.
     fn switch_to(&mut self, d: PathBuf) {
-        match Repl::open_with(&d, &self.cwd, self.renderer.clone(), self.queued.clone()) {
+        match Repl::open_with(&d, &self.cwd, self.renderer.clone(), self.queued.clone(), self.stage.clone()) {
             Ok(mut new) => {
                 new.log = self.log.take();
                 *self = new;
@@ -729,6 +831,7 @@ struct Live {
     log: Arc<tui::ScreenLog>,
     renderer: Arc<Mutex<Renderer>>,
     queued: Arc<Mutex<Queue>>,
+    stage: Arc<Staging>,
     input: tui::Input,
     turn: Option<Running>,
 }
@@ -756,6 +859,7 @@ impl Live {
         let mut live = Live {
             renderer: repl.renderer.clone(),
             queued: repl.queued.clone(),
+            stage: repl.stage.clone(),
             log,
             repl: Some(repl),
             input: tui::Input::new(saved).with_commands(HELP),
@@ -778,6 +882,12 @@ impl Live {
             if !self.collect() {
                 return Ok(()); // the worker is gone without the session
             }
+            if let Some(repl) = &self.repl {
+                let window = repl.agent.cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w > 0.0);
+                self.stage.stage.lock().unwrap().window = window;
+            }
+            let playing = self.stage.tick(&self.renderer);
+            self.input.slam = self.stage.stage.lock().unwrap().slam.clone();
             let now = Instant::now();
             self.input.busy = self.turn.is_some();
             self.input.queued = self.queued.lock().unwrap().messages.clone();
@@ -786,7 +896,13 @@ impl Live {
             let frame = tui::input_frame(&self.input, width, &self.footer(), now);
             screen.draw(&tui::compose(&self.log, &frame, height))?;
             // while the model works what it prints is drawn as it comes; between turns only keys and notes change
-            let wait = if self.input.busy { TICK } else { self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE)) };
+            let wait = if playing {
+                Duration::from_secs_f64(1.0 / meter::REFRESH)
+            } else if self.input.busy {
+                TICK
+            } else {
+                self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE))
+            };
             let Some(key) = screen.key(Some(wait))? else { continue };
             if key == tui::Key::Redraw {
                 screen.invalidate();
@@ -835,7 +951,11 @@ impl Live {
     fn footer(&self) -> tui::Footer {
         match (&self.repl, &self.turn) {
             (Some(repl), _) => render::footer(&repl.agent),
-            (None, Some(t)) => t.was.footer.clone(),
+            // after a context edit, the estimate the stage landed on
+            (None, Some(t)) => {
+                let estimate = self.stage.stage.lock().unwrap().estimate;
+                tui::Footer { level: estimate.or(t.was.footer.level), ..t.was.footer.clone() }
+            }
             (None, None) => tui::Footer { model: String::new(), level: None, tail: String::new() },
         }
     }
@@ -928,6 +1048,7 @@ impl Live {
             trusted: repl.trusted(),
         };
         self.queued.lock().unwrap().open = true;
+        self.stage.stage.lock().unwrap().estimate = None;
         {
             let mut r = self.renderer.lock().unwrap();
             r.stream_chars = 0;
@@ -1012,6 +1133,7 @@ impl Live {
                 Err(_) => goodbye = Some(render::goodbye_text(&t.was.meta, &t.was.name)),
             }
         }
+        self.stage.wait(&self.renderer, true);
         let goodbye = goodbye
             .or_else(|| self.repl.as_ref().map(|r| render::goodbye_text(&r.agent.meta, &r.name())))
             .unwrap_or_default();
@@ -1071,6 +1193,81 @@ mod tests {
         assert_eq!(q.messages, ["DO_NOT_RUN"]);
         q.delivered("DO_NOT_RUN");
         assert!(q.messages.is_empty());
+    }
+
+    fn staged(window: f64) -> (Staging, Arc<Mutex<Renderer>>, Buf) {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.live = true;
+        let stage = Staging::default();
+        stage.stage.lock().unwrap().window = Some(window);
+        (stage, Arc::new(Mutex::new(r)), buf)
+    }
+
+    fn text(buf: &Buf) -> String {
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    // tests/test_context_window.py: test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate
+    #[test]
+    fn a_context_edit_plays_the_slam_and_holds_what_comes_after_it() {
+        let (stage, renderer, buf) = staged(10_000.0);
+        let edit = json!({"when": "mid-turn", "before": 60, "after": 20, "bytes_before": 200_000, "bytes_after": 40_000,
+            "tokens_before": 7_800, "tokens_after_est": 1_560});
+        assert!(stage.hold("transcript_edit", &edit));
+        let slam = stage.stage.lock().unwrap().slam.clone().unwrap();
+        assert_eq!(slam.edge(0.0), 78.0);
+        let line: String = slam.line(&meter::DARK).iter().map(|c| c.ch).collect();
+        assert_eq!(line, " ◆ The model edited its own context · 7.8K → ≈1.6K tokens (-80%)");
+        assert!((stage.stage.lock().unwrap().estimate.unwrap() - 0.156).abs() < 1e-9);
+        // held behind the stage
+        assert!(stage.hold("compaction_start", &json!({})));
+        // still playing; a second edit meanwhile only moves the bar, and waits its turn
+        assert!(stage.tick(&renderer) && text(&buf).is_empty());
+        let second = json!({"when": "mid-turn", "tokens_before": 1_560, "tokens_after_est": 3_000});
+        assert!(stage.hold("transcript_edit", &second));
+        assert!((stage.stage.lock().unwrap().estimate.unwrap() - 0.3).abs() < 1e-9);
+        stage.wait(&renderer, true); // the turn was stopped: cut short
+        assert!(stage.stage.lock().unwrap().slam.is_none());
+        let printed = text(&buf);
+        let first = printed.find("The model edited its own context · 7.8K").unwrap();
+        let (compacting, last) =
+            (printed.find("compacting the context").unwrap(), printed.rfind("1.6K → ≈3.0K").unwrap());
+        assert!(first < compacting && compacting < last, "{printed}");
+        assert!(!stage.hold("compaction_start", &json!({}))); // the stage is down: on to the renderer
+    }
+
+    #[test]
+    fn the_stage_closes_once_the_slam_has_played() {
+        let (stage, renderer, buf) = staged(10_000.0);
+        let start = meter::mono() - meter::TOTAL / meter::FPS;
+        stage.stage.lock().unwrap().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
+        assert!(stage.hold("compaction_start", &json!({})));
+        assert!(!stage.tick(&renderer));
+        assert!(text(&buf).contains("compacting the context"));
+        stage.wait(&renderer, false); // nothing to wait for
+    }
+
+    // test_a_context_edit_that_adds_images_moves_the_bar_by_tokens_not_bytes, and
+    // test_a_model_viewing_images_shows_a_view_line_not_the_context_edit_stage
+    #[test]
+    fn a_small_move_or_a_viewed_image_plays_no_stage_but_moves_the_bar() {
+        let (stage, _, _) = staged(1_000_000.0);
+        let images = json!({"when": "mid-turn", "before": 11, "after": 11, "bytes_before": 13_317,
+            "bytes_after": 1_248_446, "tokens_before": 5_232, "tokens_after_est": 8_280, "images_before": 0,
+            "images_after": 2});
+        assert!(!stage.hold("transcript_edit", &images)); // too small a move to play the stage
+        assert!((stage.stage.lock().unwrap().estimate.unwrap() - 0.00828).abs() < 1e-12);
+        let (stage, _, _) = staged(100_000.0);
+        let viewed = json!({"when": "mid-turn", "before": 11, "after": 11, "tokens_before": 5_232,
+            "tokens_after_est": 22_000, "images_before": 0, "images_after": 2,
+            "viewed": [{"kb": 420, "w": 1400, "h": 954}, {"kb": 400, "w": 1400, "h": 954}]});
+        assert!(!stage.hold("transcript_edit", &viewed));
+        assert!((stage.stage.lock().unwrap().estimate.unwrap() - 0.22).abs() < 1e-12);
+        // off the full screen (no window), or before a request reported usage: no stage
+        let edit = json!({"when": "between turns", "tokens_before": 7_800, "tokens_after_est": 1_560});
+        assert!(!Staging::default().hold("transcript_edit", &edit));
+        assert!(!stage.hold("transcript_edit", &json!({"tokens_before": null, "tokens_after_est": 1_560})));
     }
 
     #[test]

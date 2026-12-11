@@ -156,9 +156,15 @@ pub fn status_text(agent: &Agent) -> String {
 
 /// The footer under the input, as Python's `ui.footer_parts` and `ui.context_share` give it: the model and its
 /// effort ("claude-opus-5-5 · high"), the share of the context window the last request used (None before the
-/// first one), and the cost once it reaches a cent.
+/// first one), and the cost once it reaches a cent. After a context edit the share is the runtime's estimate of the
+/// edited context until the next request reports usage (Python's `Session.context_level`).
 pub fn footer(agent: &Agent) -> crate::tui::Footer {
-    footer_of(&agent.cfg, &agent.meta)
+    let mut footer = footer_of(&agent.cfg, &agent.meta);
+    let window = agent.cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w != 0.0);
+    if let (Some(_), Some(w), Some(t1)) = (footer.level, window, agent.context_est) {
+        footer.level = Some((t1 as f64 / w).min(1.0));
+    }
+    footer
 }
 
 fn footer_of(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> crate::tui::Footer {
@@ -471,6 +477,18 @@ impl Renderer {
             let first = crate::util::splitlines(self.summary.trim()).next().unwrap_or("");
             self.title = Some(first.chars().take(100).collect());
         }
+    }
+
+    /// The line the context-edit stage ends on, printed the same way (Python's `Renderer.context_edit` and
+    /// `meter.Slam.line`), set apart in the log.
+    fn context_edit(&mut self, data: &Value) {
+        self.close_line();
+        self.gap("edit");
+        let between = data.get("when").and_then(Value::as_str) == Some("between turns");
+        let label = if between { "You edited the context" } else { "The model edited its own context" };
+        let text = vec![seg(" ◆ ", ""), seg(label, "bold"), seg(" · ", "dim"), seg(clean(&edit_note(data)), "")];
+        let lines = gutter(self.cols(), &[], None, |w| rich::wrap(&text, w));
+        self.print(&lines);
     }
 
     /// A model call is tried again (Python's `Renderer.retry`): why, in a few words, and when it will be, for the
@@ -929,6 +947,8 @@ impl Renderer {
                 if let Some(v) = data.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
                     let t = format!(" ◉ The model viewed {}", viewed_note(v));
                     self.dim(&t);
+                } else if self.live {
+                    self.context_edit(data);
                 } else {
                     let who = if data.get("when").and_then(Value::as_str) == Some("between turns") {
                         "You edited"

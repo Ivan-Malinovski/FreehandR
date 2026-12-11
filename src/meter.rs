@@ -334,7 +334,7 @@ impl Slam {
     }
 
     /// Where the bar ends at slam frame f (travel excluded), in percent.
-    fn edge(&self, f: f64) -> f64 {
+    pub fn edge(&self, f: f64) -> f64 {
         if f < ARM {
             return self.a;
         }
