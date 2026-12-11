@@ -336,20 +336,27 @@ impl Repl {
     /// queued after the model's last step as the next message, until a turn fails or is stopped. The messages the
     /// model did not get are said in the log and returned, for the input to take back.
     fn work(&mut self, text: &str) -> Vec<String> {
-        let mut message = Some(text.to_string());
-        while let Some(m) = message.take() {
-            if !self.send(&m, false) {
+        let mut messages = vec![text.to_string()];
+        let mut unsent = vec![];
+        while !messages.is_empty() {
+            if !self.send(&messages.join("\n\n"), false) {
+                // stopped or refused before the session took them (a stop between two turns, the session busy in
+                // another process): they were never sent
+                if !self.agent.submitted {
+                    unsent = messages;
+                }
                 break;
             }
             let mut queued = self.queued.lock().unwrap();
-            let leftovers: Vec<String> = self.agent.shared.take_pending().into_iter().map(|(t, _)| t).collect();
-            if !leftovers.is_empty() {
+            messages = self.agent.shared.take_pending().into_iter().map(|(t, _)| t).collect();
+            if messages.is_empty() {
+                queued.open = false; // under the same lock: what comes now starts the next turn
+            } else {
                 queued.messages.clear();
-                message = Some(leftovers.join("\n\n"));
             }
         }
         // a failed or stopped turn leaves no message unseen for the next request (Python's return_pending)
-        let unsent = self.close_queue();
+        unsent.extend(self.close_queue());
         let mut r = self.renderer.lock().unwrap();
         if !unsent.is_empty() {
             let heads: Vec<String> = unsent
@@ -387,13 +394,16 @@ impl Repl {
         let mut body = text.to_string();
         if self.fresh {
             body = session::context_block(&self.cwd, 40000, self.trusted()) + &body;
-            self.fresh = false;
         }
         record_message(&self.dir, at, text);
         self.renderer.lock().unwrap().user(text, &[]);
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
         let result = self.agent.submit(&body, vec![], clear_cancel);
+        // the context goes with the first message the session takes, not with one stopped before it
+        if self.agent.submitted {
+            self.fresh = false;
+        }
         let elapsed = t0.elapsed().as_secs_f64();
         match result {
             Ok((status, summary)) => {
@@ -802,9 +812,21 @@ impl Live {
             match (self.repl.as_mut(), &self.turn) {
                 (Some(repl), _) => repl.shell(command),
                 (None, Some(t)) if !command.is_empty() => {
-                    // while the model works, the output goes to it at its next step
                     let told = run_shell(&self.renderer, command, &t.was.workdir, true);
-                    t.shared.queue_message(&told, vec![]);
+                    let q = self.queued.lock().unwrap();
+                    if q.open {
+                        // the model still works: the output goes to it at its next step
+                        t.shared.queue_message(&told, vec![]);
+                        return Flow::Go;
+                    }
+                    // the turn ended while the command ran: the output goes to the session, as between turns
+                    drop(q);
+                    if let Ok(ended) = t.done.recv() {
+                        self.finished(ended);
+                    }
+                    if let Some(repl) = self.repl.as_mut() {
+                        repl.agent.add_user_context(&told);
+                    }
                 }
                 _ => {}
             }

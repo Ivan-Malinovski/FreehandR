@@ -542,6 +542,9 @@ pub struct Agent {
     pub login_hint: String,
     pub user: String,
     pub provider: Arc<dyn Provider>,
+    /// Whether the last `submit` put its message in the transcript. It returns before that when the session runs
+    /// in another process or a stop came first, and the message is then still the caller's.
+    pub submitted: bool,
     req: Option<i64>,
     summary: String,
     pending_summaries: Vec<String>,
@@ -685,6 +688,7 @@ impl Agent {
             login_hint: "`freehand login`".into(),
             user,
             provider: providers::get(None).expect("the default provider"),
+            submitted: false,
             req: None,
             summary: String::new(),
             pending_summaries: vec![],
@@ -2032,6 +2036,7 @@ because waiting does not start a server"),
         images: Vec<Value>,
         clear_cancel: bool,
     ) -> Result<(String, String), TurnError> {
+        self.submitted = false;
         let _lock = self.session_lock()?;
         if clear_cancel {
             self.reset_cancel();
@@ -2044,6 +2049,7 @@ because waiting does not start a server"),
         let mut parts = vec![json!({"type": "input_text", "text": text})];
         parts.extend(images);
         self.items.push(self.provider.user(&parts));
+        self.submitted = true;
         self.journal("user", json!({"text": text, "images": n_images}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;

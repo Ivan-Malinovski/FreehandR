@@ -139,3 +139,6 @@ types the same keys into both and compares the screens. Its docstring says how t
    (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.5"`, as in Python.
 4. The renderer removes the 8-bit terminal controls (U+0080 to U+009F) too; the Python `ui.clean` removes only the
    7-bit ones.
+5. A message stopped before the session takes it (the first of a turn, or queued ones that were to start the next
+   step) goes back into the input with a "Not sent" line, and a new session's first-message context goes with the
+   next message the session takes. Python (`Session.send`, `return_pending`) loses both in that short window.

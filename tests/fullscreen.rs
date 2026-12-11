@@ -8,6 +8,7 @@ use serde_json::json;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ struct Pty {
     master: std::fs::File,
     out: Arc<Mutex<Vec<u8>>>,
     child: Child,
+    freehand_home: PathBuf,
+    work: PathBuf,
     _dirs: tempfile::TempDir,
 }
 
@@ -75,7 +78,18 @@ impl Pty {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        Pty { master, out, child, _dirs: dirs }
+        Pty { master, out, child, freehand_home, work, _dirs: dirs }
+    }
+
+    /// The folder of the session the program opened (it has one from the start).
+    fn session_dir(&self) -> PathBuf {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.freehand_home.join("sessions"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.join(".state").is_dir())
+            .collect();
+        assert_eq!(dirs.len(), 1, "one session: {dirs:?}");
+        dirs.pop().unwrap()
     }
 
     /// Everything the program wrote to the terminal.
@@ -271,4 +285,77 @@ fn up_on_an_empty_input_takes_back_a_queued_message_before_the_model_reads_it() 
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
     assert_eq!(last_user_text(&requests[1]), "oops, not this");
+}
+
+#[test]
+fn a_queued_message_the_next_turn_does_not_take_goes_back_to_the_input() {
+    let (first, release) = held("first reply");
+    let fake = serve(vec![first, responses_text("second reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("first\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
+    pty.send("second\r");
+    pty.wait_for("↳ second", 1);
+    // the turn the queued message starts finds the session taken (another Freehand holds a new lock file), so it
+    // stops before the message is sent, as a stop pressed between the two turns does
+    let lock = pty.session_dir().join(".state/session.lock");
+    std::fs::remove_file(&lock).unwrap();
+    let other = freehand::util::FileLock::try_exclusive(&lock).unwrap().expect("the new lock");
+    release.send(()).unwrap();
+    pty.wait_for("Not sent: second · back in the input", 1);
+    drop(other);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    pty.send("\r"); // the message back in the input, sent now
+    pty.wait_for("Worked for", 2);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(last_user_text(&requests[1]), "second");
+}
+
+#[test]
+fn the_context_goes_with_the_first_message_the_session_takes() {
+    let fake = serve(vec![responses_text("ok")]);
+    let mut pty = Pty::start(&fake.base);
+    std::fs::write(pty.work.join("AGENTS.md"), "Indent with tabs (marker 7f3a).\n").unwrap();
+    pty.wait_for("Ask anything", 1);
+    // the first message stops before the session takes it: the session runs in another Freehand
+    let lock = pty.session_dir().join(".state/session.lock");
+    let other = freehand::util::FileLock::try_exclusive(&lock).unwrap().expect("the lock");
+    pty.send("first\r");
+    pty.wait_for("Not sent: first · back in the input", 1);
+    drop(other);
+    pty.send("\r");
+    pty.wait_for("Worked for", 1);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    let text = last_user_text(&requests[0]);
+    assert!(text.contains("marker 7f3a") && text.ends_with("first"), "{text}");
+}
+
+#[test]
+fn a_command_that_outlasts_the_turn_gives_its_output_to_the_session() {
+    let (first, release) = held("the turn's reply");
+    // a second reply in case the turn ends after the command after all: its output is then the next message
+    let fake = serve(vec![first, responses_text("ok")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("run the job\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
+    // the command starts while the model works and runs on until the test lets it end, after the turn
+    pty.send("!touch started; while [ ! -e go ]; do sleep 0.05; done; echo out$((40+1))\r");
+    let work = pty.work.clone();
+    wait_until(|| work.join("started").exists(), "the command", &pty);
+    release.send(()).unwrap();
+    let transcript = pty.session_dir().join("transcript.json");
+    let has = |what: &str| std::fs::read_to_string(&transcript).is_ok_and(|t| t.contains(what));
+    wait_until(|| has("the turn's reply"), "the turn's reply", &pty);
+    // the turn has given its reply; what remains of it (closing its queue) takes microseconds
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(work.join("go"), "").unwrap();
+    wait_until(|| has("out41"), "the command's output in the saved conversation", &pty);
+    pty.send("\x04\x04"); // twice: once is enough between turns, a turn needs a second
+    assert_eq!(pty.wait_exit(), 0);
 }
