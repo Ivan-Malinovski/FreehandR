@@ -232,6 +232,11 @@ pub const PIPE: &str = " \u{2502}";
 pub const BRANCH: &str = " \u{251c}\u{2500} ";
 pub const CLOSE: &str = " \u{2570}\u{2500} ";
 
+/// How many lines of a running command's output show under the activity line (Python's `ui.TAIL_LINES`).
+pub const TAIL_LINES: usize = 4;
+/// Seconds without a byte back before the activity line says the call waits for the server.
+const WAIT_NOTE_S: f64 = 5.0;
+
 /// A time as the Python `tui.duration` gives it: "5s", "1m 05s", "2h 03m".
 pub fn duration(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -300,6 +305,29 @@ pub fn gutter(width: usize, mark: &[Seg], rest: Option<&[Seg]>, body: impl FnOnc
         .collect()
 }
 
+/// The lines a running command has written to *path* (*size* bytes when it was looked at), without the "$ command"
+/// line the file starts with and without blank ones; of a line rewritten in place (\r), what it says last.
+fn tail_lines(path: &str, size: u64, args: Option<&Value>) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(size.saturating_sub(16384)))?;
+    let mut bytes = vec![];
+    f.read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(args) = args.filter(|_| size <= 16384) {
+        let prefix = format!("$ {}\n", args.get("command").map(py).unwrap_or_default());
+        if let Some(rest) = text.strip_prefix(&prefix) {
+            text = rest.to_string();
+        }
+    }
+    if text.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let text = text.replace("\r\n", "\n");
+    let lines = text.trim_end_matches('\n').split('\n').map(|line| line.rsplit('\r').next().unwrap_or(""));
+    Ok(lines.filter(|line| !line.trim().is_empty()).map(String::from).collect())
+}
+
 /// What a person sees of a running agent, as the Python Freehand's `ui.Renderer` shows it: each turn hangs off a
 /// thread down the left side, and the reply is laid out as Markdown a block at a time.
 pub struct Renderer {
@@ -328,6 +356,27 @@ pub struct Renderer {
     /// The last model call streamed reply text.
     streamed: bool,
     summary: String,
+    // What the model is doing, for the activity line (Python's `Renderer.phase` and the fields after it):
+    /// "thinking", "writing" or "tool" ("" before the first call), and since when (Unix seconds).
+    phase: &'static str,
+    phase_t0: f64,
+    /// The reasoning step under way, by its title.
+    title: Option<String>,
+    /// The tool call under way: its name and arguments.
+    tool: Option<(String, Value)>,
+    /// Where the running command's output is being written.
+    tool_file: Option<String>,
+    /// The last lines read from it, and what they were read for: (path, size, fifth of a second).
+    tail: (Option<(String, u64, i64)>, Vec<String>),
+    /// Why the model call is being tried again, and when (Unix seconds) it will be.
+    retrying: Option<String>,
+    retry_until: f64,
+    /// A byte of this model call has come back.
+    heard: bool,
+    /// Who is waited for, by its host name.
+    pub server: String,
+    /// Characters streamed this turn, for the activity line's count of tokens.
+    pub stream_chars: usize,
 }
 
 impl Renderer {
@@ -347,7 +396,122 @@ impl Renderer {
             in_turn: false,
             streamed: false,
             summary: String::new(),
+            phase: "",
+            phase_t0: 0.0,
+            title: None,
+            tool: None,
+            tool_file: None,
+            tail: (None, vec![]),
+            retrying: None,
+            retry_until: 0.0,
+            heard: false,
+            server: "the server".into(),
+            stream_chars: 0,
         }
+    }
+
+    /// What the model is doing right now, for the activity line (Python's `Renderer.doing`): the reasoning step
+    /// under way by its title, else writing, running a command, or thinking. A call tried again counts down to its
+    /// next attempt and says why; a call nothing has come back for yet says it waits for the server (no model
+    /// thinks without a byte).
+    pub fn doing(&self, now: f64) -> String {
+        if self.tool.as_ref().is_some_and(|(name, _)| name == "bash") {
+            return "Running".into();
+        }
+        if let Some(why) = &self.retrying {
+            let left = (self.retry_until - now).ceil() as i64;
+            return if left > 0 { format!("Retrying in {left}s · {why}") } else { format!("Retrying now · {why}") };
+        }
+        if self.phase == "thinking" && !self.heard && now - self.phase_t0 > WAIT_NOTE_S {
+            return format!("Waiting for {} to answer", self.server);
+        }
+        match self.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => title.to_string(),
+            None if self.phase == "writing" => "Writing".into(),
+            None => "Thinking".into(),
+        }
+    }
+
+    /// The command running now, how many seconds it has run, and the last lines it has written so far.
+    pub fn running(&mut self, now: f64) -> Option<(String, f64, Vec<String>)> {
+        let (name, args) = self.tool.as_ref()?;
+        if name != "bash" {
+            return None;
+        }
+        let command = args.get("command").map(py).unwrap_or_default();
+        let secs = now - self.phase_t0;
+        Some((command, secs, self.live_tail(TAIL_LINES, now)))
+    }
+
+    /// The last lines the running command has written so far (Python's `Renderer.live_tail`): read from its output
+    /// file, at most every 0.2s.
+    pub fn live_tail(&mut self, limit: usize, now: f64) -> Vec<String> {
+        let Some(path) = self.tool_file.clone().filter(|_| limit > 0) else { return vec![] };
+        let Ok(size) = std::fs::metadata(&path).map(|m| m.len()) else { return vec![] };
+        let key = (path, size, (now * 5.0) as i64);
+        if self.tail.0.as_ref() != Some(&key) {
+            let lines = tail_lines(&key.0, size, self.tool.as_ref().map(|(_, args)| args)).unwrap_or_default();
+            self.tail = (Some(key), lines);
+        }
+        let lines = &self.tail.1;
+        lines[lines.len().saturating_sub(limit)..].to_vec()
+    }
+
+    /// A reasoning summary arrives as "**Title**" and a paragraph: while the step is under way its title is the
+    /// activity line; a summary without a bold title gets its first line once it is complete (*done*).
+    fn find_title(&mut self, done: bool) {
+        static TITLE: OnceLock<Regex> = OnceLock::new();
+        if self.title.is_some() {
+            return;
+        }
+        let re = TITLE.get_or_init(|| Regex::new(r"(?s)^\s*\*\*(.+?)\*\*\s*").unwrap());
+        if let Some(m) = re.captures(&self.summary) {
+            self.title = Some(m[1].trim().to_string());
+        } else if done && !self.summary.trim().is_empty() {
+            let first = crate::util::splitlines(self.summary.trim()).next().unwrap_or("");
+            self.title = Some(first.chars().take(100).collect());
+        }
+    }
+
+    /// A model call is tried again (Python's `Renderer.retry`): why, in a few words, and when it will be, for the
+    /// activity line. A fallback to another transport has no countdown.
+    fn retried(&mut self, data: &Value, fallback: bool) {
+        let said = |k: &str| data.get(k).filter(|v| crate::util::truthy(Some(v))).map(py).unwrap_or_default();
+        let reason = said("reason");
+        let code = data.get("status").filter(|v| crate::util::truthy(Some(v)));
+        let mut why = match code {
+            Some(code) => format!("HTTP {}", py(code)),
+            None if reason.contains("cut") => "connection cut".into(),
+            None if reason.contains("refused") => "connection refused".into(),
+            None if reason.contains("answer") || reason.contains("reach") => "no answer".into(),
+            None if !reason.is_empty() => reason.clone(),
+            None => "failed".into(),
+        };
+        let mut detail = said("detail");
+        if reason.contains("refused") && code.is_none() {
+            detail = format!("is the server running at {}?", self.server);
+        }
+        if !detail.is_empty() {
+            why = format!("{why}: {detail}");
+        }
+        if crate::util::truthy(data.get("waiting_for_network")) {
+            why = format!("Waiting for network · {why}");
+        }
+        if !fallback {
+            let attempt = data.get("attempt").and_then(Value::as_i64).unwrap_or(1);
+            why += &match data.get("max_retries").filter(|m| !m.is_null()) {
+                Some(most) => {
+                    let layer = data.get("layer").map(py).unwrap_or_else(|| "stream".into());
+                    format!(" · {layer} retry {attempt}/{}", py(most))
+                }
+                None => format!(" · attempt {}", attempt + 1),
+            };
+            let wait = data.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0);
+            let at = data.get("retry_at").and_then(Value::as_f64).filter(|t| *t != 0.0);
+            self.retry_until = at.unwrap_or_else(|| crate::util::now() + wait);
+        }
+        self.title = None;
+        self.retrying = Some(why);
     }
 
     pub fn stderr() -> Self {
@@ -576,6 +740,7 @@ impl Renderer {
 
     /// A reasoning step has ended; the interactive session leaves it out unless /thinking full is set.
     fn settle(&mut self) {
+        self.title = None;
         if self.live && self.thinking != "full" {
             self.summary.clear();
         } else {
@@ -660,18 +825,28 @@ impl Renderer {
                 self.settle();
                 self.in_reply = false;
                 self.streamed = false;
+                (self.retrying, self.heard) = (None, false);
+                (self.phase, self.phase_t0) = ("thinking", crate::util::now());
             }
             "stream" => {
+                (self.retrying, self.heard) = (None, true);
                 let delta = data.get("data").and_then(|d| d.get("delta")).and_then(Value::as_str).unwrap_or("");
                 match data.get("event").and_then(Value::as_str).unwrap_or("") {
                     "response.output_text.delta" => {
                         self.settle();
+                        self.stream_chars += delta.chars().count();
+                        self.phase = "writing";
                         self.streamed = self.streamed || !delta.is_empty();
                         self.write(delta);
                     }
                     "response.reasoning_summary_part.added" => self.settle(),
-                    "response.reasoning_summary_text.delta" => self.summary.push_str(delta),
+                    "response.reasoning_summary_text.delta" => {
+                        self.stream_chars += delta.chars().count();
+                        self.summary.push_str(delta);
+                        self.find_title(false);
+                    }
                     "response.reasoning_summary_part.done" => {
+                        self.find_title(true);
                         if !self.live {
                             self.reasoning_done();
                         }
@@ -687,6 +862,10 @@ impl Renderer {
             }
             "tool_start" => {
                 self.settle();
+                self.tool_file = data.get("output").and_then(Value::as_str).map(String::from);
+                self.tail = (None, vec![]);
+                self.tool = Some((data.get("name").map(py).unwrap_or_default(), data["args"].clone()));
+                (self.phase, self.phase_t0) = ("tool", crate::util::now());
                 let args = &data["args"];
                 let desc = args.get("description").and_then(Value::as_str).unwrap_or("");
                 let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
@@ -700,6 +879,8 @@ impl Renderer {
                 self.line("36", &t);
             }
             "tool_end" => {
+                (self.tool, self.tool_file, self.heard) = (None, None, true);
+                (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
                 let lines: Vec<&str> = result.lines().collect();
                 let (body, tail) = match lines.split_last() {
@@ -720,11 +901,29 @@ impl Renderer {
                     self.dim(&t);
                 }
             }
+            "retry" if self.live => {
+                // the activity line says why and counts down; the call streams the whole reply again, and what was
+                // cut off stays in the log, which cannot take it back
+                self.retried(data, false);
+                let streamed = self.open || !self.partial.is_empty() || !self.md.is_empty();
+                (self.open, self.fence) = (false, false);
+                self.partial.clear();
+                self.md.clear();
+                self.summary.clear();
+                if streamed {
+                    self.notice("The reply was cut off; it starts again below.", "dim");
+                }
+            }
             "retry" => {
+                self.retried(data, false);
                 let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
                 let wait = data.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0);
                 let t = format!(" ↻ {reason}; retrying in {wait:.0}s");
                 self.warn(&t);
+            }
+            "transport_fallback" => {
+                let detail = data.get("detail").cloned().unwrap_or_else(|| json!(""));
+                self.retried(&json!({"reason": data.get("message"), "detail": detail, "wait_s": 0}), true);
             }
             "transcript_edit" => {
                 if let Some(v) = data.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
@@ -1203,5 +1402,95 @@ mod tests {
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(text.starts_with(" ├─ Looking.\n ● List files\n   $ ls\n   │ f1\n"));
         assert!(text.contains("   │ … 2 more lines\n   └ [exit 0, 0.0s]\n"));
+    }
+
+    // tests/test_tui_fixes.py: test_a_retry_counts_down_and_says_what_the_service_said
+    #[test]
+    fn a_retry_counts_down_and_says_what_the_service_said() {
+        let mut r = Renderer::new(Box::new(Buf::default()), false);
+        r.live = true;
+        let now = crate::util::now();
+        r.observe("model_call", &json!({"turn": 1}));
+        r.observe(
+            "retry",
+            &json!({"reason": "HTTP 429", "status": 429, "wait_s": 8, "attempt": 1,
+                "detail": "Rate limit reached for requests"}),
+        );
+        let doing = r.doing(crate::util::now());
+        assert!(doing.starts_with("Retrying in 8s · HTTP 429: Rate limit reached"), "{doing}");
+        r.retry_until = now - 1.0;
+        assert!(r.doing(now).starts_with("Retrying now"));
+        r.observe("model_call", &json!({"turn": 1}));
+        assert_eq!(r.doing(now), "Thinking");
+        r.phase_t0 = now - 30.0; // half a minute and not a byte back
+        r.server = "127.0.0.1:4000".into();
+        assert_eq!(r.doing(now), "Waiting for 127.0.0.1:4000 to answer");
+        r.observe("stream", &json!({"event": "response.created", "data": {}}));
+        assert_eq!(r.doing(now), "Thinking"); // it answered: the model thinks
+    }
+
+    #[test]
+    fn a_retry_says_what_went_wrong_in_a_few_words_as_python_does() {
+        let mut r = Renderer::new(Box::new(Buf::default()), false);
+        r.server = "127.0.0.1:4000".into();
+        let why = |r: &mut Renderer, data: Value| {
+            r.retried(&data, false);
+            r.retrying.clone().unwrap()
+        };
+        let data = json!({"reason": "connection refused", "attempt": 2, "max_retries": 5, "layer": "connection",
+            "waiting_for_network": true});
+        assert_eq!(
+            why(&mut r, data),
+            "Waiting for network · connection refused: is the server running at 127.0.0.1:4000? · connection retry 2/5"
+        );
+        assert_eq!(why(&mut r, json!({"reason": "the stream was cut", "attempt": 1})), "connection cut · attempt 2");
+        assert_eq!(
+            why(
+                &mut r,
+                json!({"reason": "the model sent an empty reply", "status": null, "attempt": 1,
+            "max_retries": 2, "layer": "empty"})
+            ),
+            "the model sent an empty reply · empty retry 1/2"
+        );
+        r.observe("transport_fallback", &json!({"message": "Falling back to HTTPS", "detail": "closed"}));
+        assert_eq!(r.retrying.as_deref(), Some("Falling back to HTTPS: closed"));
+    }
+
+    #[test]
+    fn the_activity_follows_the_reasoning_title_the_reply_and_the_command() {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.live = true;
+        let now = crate::util::now();
+        r.observe("model_call", &json!({"turn": 1}));
+        let reasoning = |r: &mut Renderer, event: &str, delta: &str| {
+            r.observe("stream", &json!({"event": event, "data": {"delta": delta}}))
+        };
+        reasoning(&mut r, "response.reasoning_summary_text.delta", "**Clarifying");
+        assert_eq!(r.doing(now), "Thinking"); // not a whole title yet
+        reasoning(&mut r, "response.reasoning_summary_text.delta", " the task**\n\nIt asks for");
+        assert_eq!(r.doing(now), "Clarifying the task");
+        reasoning(&mut r, "response.reasoning_summary_part.added", "");
+        assert_eq!(r.doing(now), "Thinking");
+        reasoning(&mut r, "response.reasoning_summary_text.delta", "No title here\nand more");
+        reasoning(&mut r, "response.reasoning_summary_part.done", "");
+        assert_eq!(r.doing(now), "No title here"); // a summary without one gets its first line once complete
+        reasoning(&mut r, "response.output_text.delta", "Hello there");
+        let streamed = ["**Clarifying", " the task**\n\nIt asks for", "No title here\nand more", "Hello there"];
+        assert_eq!((r.doing(now).as_str(), r.stream_chars), ("Writing", streamed.concat().chars().count()));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t001_c1.txt");
+        std::fs::write(&file, "$ make test\nbuilding\n\n  \n50%\r100%\r\n").unwrap();
+        let args = json!({"command": "make test"});
+        r.observe("tool_start", &json!({"name": "bash", "args": args, "output": file.to_string_lossy()}));
+        assert_eq!(r.doing(now), "Running");
+        let (command, _, tail) = r.running(now).unwrap();
+        // without the "$ command" line and blank ones; of a line rewritten in place, what it says last
+        assert_eq!((command.as_str(), tail), ("make test", vec!["building".to_string(), "100%".to_string()]));
+        std::fs::write(&file, "$ make test\n1\n2\n3\n4\n5\n6\n").unwrap();
+        assert_eq!(r.live_tail(TAIL_LINES, now + 0.2), ["3", "4", "5", "6"]); // read again a fifth of a second on
+        r.observe("tool_end", &json!({"name": "bash", "args": args, "result": "[exit 0, 0.1s]"}));
+        assert!(r.running(now).is_none());
+        assert_eq!(r.doing(now), "Thinking");
     }
 }
