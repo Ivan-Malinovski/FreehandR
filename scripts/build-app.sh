@@ -33,7 +33,7 @@ bundle_version="$short_version.0"
 [[ "$version" == *-r* ]] && bundle_version="$short_version.${version##*-r}"
 
 fh_say "Building freehand $version"
-(cd "$ROOT" && cargo build --release --quiet)
+(cd "$ROOT" && cargo build --locked --release --quiet)
 
 fh_say "Assembling $APP"
 rm -rf "$APP"
@@ -59,6 +59,8 @@ if [[ ! -f "$icon_cache" || "$ROOT/assets/icon-mac.png" -nt "$icon_cache" ]]; th
     rm -rf "$tmp"
 fi
 cp "$icon_cache" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.freehand"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$ROOT/assets/licenses/latex-rust.txt" "$APP/Contents/Resources/latex-rust.txt"
 
 fh_say "Signing ($([[ "$identity" == "-" ]] && echo ad-hoc || echo "Developer ID"))"
@@ -67,6 +69,5 @@ if [[ "$identity" == "-" ]]; then
 else
     codesign --force --options runtime --timestamp --sign "$identity" "$APP"
 fi
-codesign --verify --deep --strict "$APP"
-"$APP/Contents/MacOS/freehand" --version >/dev/null || fh_die "the bundled program does not run"
+"$ROOT/scripts/check-app.sh" "$APP"
 fh_say "Built $APP ($version)"

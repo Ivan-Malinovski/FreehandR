@@ -10,8 +10,9 @@ commit and the remaining differences.
 
 ## Run this checkout
 
-Use Rust 1.95 or newer. The default build includes the native window. The command-line and web interfaces also
-work in the smaller build. Both work without a Python installation of Freehand.
+Use Rust 1.96 or newer for the default build with the native window. The smaller build without the window
+requires Rust 1.95 or newer and includes the command-line and web interfaces. Both work without a Python
+installation of Freehand.
 
 ```sh
 cargo build --release --locked

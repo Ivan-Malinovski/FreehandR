@@ -19,6 +19,10 @@ cd ..
 target/release/freehand app --workbench
 ```
 
+On macOS, verify the bundle signature, packaged licenses and CLI version with
+`scripts/check-app.sh "build/workbench/mac-arm64/Freehand Workbench.app"` from the repository root.
+`scripts/build-app.sh` performs the same checks for the native app.
+
 The first build downloads Electron and packages a locked Cargo release. It writes a local app under
 `build/workbench/`. It never publishes a release. On macOS the app is ad hoc signed for local use.
 You can keep **Freehand Workbench.app** beside **Freehand Rust.app**. On Linux keep the unpacked directory
