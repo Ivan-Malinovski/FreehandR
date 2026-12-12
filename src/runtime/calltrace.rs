@@ -285,6 +285,17 @@ mod tests {
     }
 
     #[test]
+    fn request_hashes_survive_float_round_trips_through_the_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = Trace::new(dir.path());
+        let body = json!({"temperature":0.24744098492908506,"input":[{"value":35035227098060.812}]});
+        let n = trace.request(body.as_object().unwrap(), "input", 1, &[]);
+        let reader = Reader::new(dir.path());
+        assert_eq!(reader.body(n).unwrap(), body);
+        assert!(reader.check(n));
+    }
+
+    #[test]
     fn requests_rebuild_exactly() {
         let dir = tempfile::tempdir().unwrap();
         let mut t = Trace::new(dir.path());

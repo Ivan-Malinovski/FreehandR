@@ -37,7 +37,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 rand = "0.8"
 regex = "1.11"
 rustyline = { version = "15", default-features = false, features = ["with-file-history"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 shlex = "2"
 unicode-width = "0.2"

@@ -769,14 +769,14 @@ mod tests {
         v.as_str().unwrap()
     }
 
-    /// Equal to the recorded float: serde_json reads a float to within one unit in the last place.
+    /// The recorded value allows rounding in the final operation.
     fn same(x: f64, recorded: &Value) -> bool {
         let y = f(recorded);
         x == y || (x - y).abs() <= f64::EPSILON * x.abs().max(y.abs())
     }
 
     // The recorded sin, cos and exp can differ by a last bit across libm implementations, before
-    // multiplication and rounding in the fixture. Every rendered cell is still checked exactly.
+    // multiplication and addition. Every rendered cell is still checked exactly.
     fn same_motion(x: f64, recorded: &Value) -> bool {
         same(x, recorded) || x.to_bits().abs_diff(f(recorded).to_bits()) <= 4
     }

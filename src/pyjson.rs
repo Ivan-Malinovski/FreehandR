@@ -133,32 +133,21 @@ pub fn float_repr(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }
-    if f == 0.0 {
-        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    // At decimal ties Python and serde_json pick the even final digit. Rust's LowerExp can
+    // pick the larger digit instead. Keep serde_json's digits and normalize the exponent.
+    let text = serde_json::Number::from_f64(f).unwrap().to_string();
+    if let Some((mantissa, exponent)) = text.split_once('e') {
+        let exp = exponent.parse::<i32>().unwrap();
+        return format!("{mantissa}e{exp:+03}");
     }
-    // Rust's LowerExp gives the shortest round-trip digits, the same digits CPython's repr uses.
-    let sci = format!("{:e}", f);
-    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let neg = mant.starts_with('-');
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
-    let sign = if neg { "-" } else { "" };
-    if !(-4..16).contains(&exp) {
-        let (head, tail) = digits.split_at(1);
-        let m = if tail.is_empty() { head.to_string() } else { format!("{head}.{tail}") };
-        let es = if exp < 0 { '-' } else { '+' };
-        return format!("{sign}{m}e{es}{:02}", exp.abs());
+    // serde_json uses fixed notation for 1e-5 through 9.99…e-5. Python switches one place earlier.
+    if let Some(digits) = text.trim_start_matches('-').strip_prefix("0.0000") {
+        let (first, rest) = digits.split_at(1);
+        let sign = if f < 0.0 { "-" } else { "" };
+        let dot = if rest.is_empty() { "" } else { "." };
+        return format!("{sign}{first}{dot}{rest}e-05");
     }
-    let point = exp + 1; // digits before the decimal point
-    let body = if point <= 0 {
-        format!("0.{}{}", "0".repeat((-point) as usize), digits)
-    } else if (point as usize) >= digits.len() {
-        format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
-    } else {
-        let (a, b) = digits.split_at(point as usize);
-        format!("{a}.{b}")
-    };
-    format!("{sign}{body}")
+    text
 }
 
 #[cfg(test)]
@@ -174,6 +163,9 @@ mod tests {
             (100.0, "100.0"),
             (0.0001, "0.0001"),
             (0.00001, "1e-05"),
+            (-9.640814826405997e-05, "-9.640814826405997e-05"),
+            (35035227098060.812, "35035227098060.812"),
+            (-1913770514599946.2, "-1913770514599946.2"),
             (1.5e-7, "1.5e-07"),
             (1e16, "1e+16"),
             (1.5e16, "1.5e+16"),
