@@ -44,6 +44,7 @@ const PATHS: &[(&str, &str)] = &[
     ("file", "M7 3h7l4 4v14H7zM14 3v4h4"),
     ("folder", "M3 7V5h6l2 2h10v13H3z"),
     ("folderOpen", "M3 20V5h6l2 2h8v3M3 20l3-10h15l-3 10z"),
+    ("rewind", "M4.5 9.5A8 8 0 1 1 6 16.5M4 4.5v5h5"),
     ("refresh", "M20 5v5h-5M20 10a8 8 0 1 0-1 7"),
     (
         "gear",

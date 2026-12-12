@@ -32,6 +32,7 @@ pub enum Action {
     RefreshModels,
     OpenSettings,
     Fork(PathBuf, usize),
+    Rewind(PathBuf, usize),
     /// A new conversation in this folder; None: in no folder.
     WorkIn(Option<PathBuf>),
     AddFolder,
@@ -130,7 +131,10 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                                 }
                             });
                         }
-                        ui.add_space(18.0);
+                        let turn = (!busy && !queued && !shared).then_some(turns).and_then(|t| t.checked_sub(1));
+                        let target = chat.dir.as_ref().zip(turn);
+                        message_actions(ui, text, target, &p, actions);
+                        ui.add_space(6.0);
                     }
                     Entry::Work(w) => {
                         ended = w.ended;
@@ -241,6 +245,20 @@ pub fn icon_button(ui: &mut Ui, name: &str, size: f32, box_size: f32, color: Col
     } else {
         r.on_hover_text(tip)
     }
+}
+
+fn message_actions(ui: &mut Ui, text: &str, turn: Option<(&PathBuf, usize)>, p: &Palette, out: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.;
+        if icon_button(ui, "copy", 14., 24., p.faint, "Copy the message").clicked() {
+            ui.ctx().copy_text(text.to_owned());
+        }
+        if let Some((dir, n)) = turn {
+            if icon_button(ui, "rewind", 15., 24., p.faint, "Go back to before this message").clicked() {
+                out.push(Action::Rewind(dir.clone(), n));
+            }
+        }
+    });
 }
 
 /// Under a turn's answer (`.say .foot`): copy, fork, and when it was written.

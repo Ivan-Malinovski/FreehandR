@@ -8,7 +8,7 @@
 mod draft;
 mod recovery;
 pub use draft::{quote_path, Attachment, Draft, IMAGE_LIMIT};
-pub use recovery::UndoReview;
+pub use recovery::{Rewind, RewindRequest, RewindReview, UndoReview};
 
 use crate::conversation::Conversation;
 use crate::render;

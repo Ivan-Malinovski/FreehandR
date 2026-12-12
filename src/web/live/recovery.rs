@@ -1,7 +1,7 @@
 //! Message and checkpoint indices can differ for old sessions. Align them at the most recent turn.
 use super::*;
 use crate::{
-    control::timeline::{first, Timeline},
+    control::timeline::Timeline,
     control::{self, listing},
     snapshots::{self, Changes},
 };
@@ -137,7 +137,7 @@ impl Conversation {
 
     pub fn rewind(&self, n: usize, what: &str, force: bool) -> Result<Value> {
         self.idle(true, |session| {
-            let mut t = Timeline::read(&self.dir);
+            let t = Timeline::read(&self.dir);
             let user = t.shown.get(n).ok_or_else(|| Error::refused(NO_MESSAGE))?;
             let code = matches!(what, "both" | "code");
             let talk = matches!(what, "both" | "conversation");
@@ -166,31 +166,8 @@ impl Conversation {
                 }
             }
             let agent = &mut session.agent;
-            let names = listing(&changes);
-            if talk {
-                let removed = agent.items.split_off(cut);
-                if let Err(e) = agent.save_transcript(true) {
-                    agent.items.extend(removed);
-                    return Err(e.into());
-                }
-                agent.journal("rewind", json!({"users":n}));
-                agent.save_meta();
-                agent.context_est = None;
-                session.fresh |= cut == 0;
-                t.records.truncate(t.at(n).unwrap_or(0));
-                util::write_json(&self.dir.join("messages.json"), &Value::Array(t.records))?;
-                if !code && !changes.is_empty() {
-                    agent.notes.push(format!(
-                        "[harness] the user rewound the conversation to before one of their messages; \
-                        the files kept the changes made after it: {names}."
-                    ));
-                }
-            } else if !changes.is_empty() {
-                let label = util::clip(first(user), 80);
-                agent.notes.push(format!(
-                    "[harness] the user put the files back as they were before their message “{label}”: {names}."
-                ));
-            }
+            t.rewind(agent, n, talk.then_some(cut), code, &changes)?;
+            session.fresh |= talk && cut == 0;
             Ok(json!({"text":if talk {s(user,"text")}else{""},"conversation":talk,
                 "files":if code{changes.len()}else{0},"overwritten":overwritten,
                 "pictures":if talk{user["pictures"].clone()}else{json!([])},"history":control::history(&self.dir)}))

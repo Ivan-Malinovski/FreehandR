@@ -103,7 +103,7 @@ impl Drawer {
         self.reload = true;
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.commit = None;
         self.file = None;
         self.reload = true;
@@ -114,13 +114,7 @@ impl Drawer {
             self.open = false;
             return;
         };
-        let work = chat
-            .cfg
-            .get("workdir")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| chat.cwd.clone());
+        let work = chat.workdir().to_owned();
         if self.last.as_ref().is_some_and(|q| q.dir != *dir || q.work != work) {
             self.reset();
         }

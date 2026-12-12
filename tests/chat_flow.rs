@@ -501,3 +501,99 @@ fn desktop_branches_after_the_selected_reply_including_repeated_questions() {
     assert!(forked.contains("One.") && !forked.contains("Two."));
     assert_eq!(Chat::open(&original).unwrap().conv.entries.last(), Some(&Entry::Reply("Two.".into())));
 }
+
+#[test]
+fn a_desktop_rewind_restores_the_original_draft_and_all_selected_turns() {
+    use freehand::chat::{Attachment, Draft, Rewind};
+    use freehand::util;
+    let fake = serve(vec![
+        responses_call("write", "echo one > a"),
+        responses_text("First reply."),
+        responses_call("edit", "echo two >> a; echo new > b"),
+        responses_text("Second reply."),
+        responses_text("Again."),
+    ]);
+    let (work, mut chat) = new_chat(&fake);
+    let data = b"GIF89aan image";
+    let picture = Attachment::image("photo.gif", data.to_vec()).unwrap();
+    chat.send_draft(&Draft { text: "draft one".into(), files: vec![picture] }, nothing()).unwrap();
+    wait(&mut chat);
+    chat.send("draft two", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.clone().unwrap();
+    let a = work.path().join("a");
+    assert!(chat.rewind_request(2).unwrap().prepare().is_err());
+    let plan = chat.rewind_request(0).unwrap().prepare().unwrap();
+    assert_eq!(plan.files.len(), 2);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\ntwo\n");
+    assert_eq!(chat.accept_rewind(plan, Rewind::Both).unwrap(), 2);
+    assert!(!a.exists() && !work.path().join("b").exists());
+    assert!(chat.conv.entries.is_empty() && Chat::open(&dir).unwrap().conv.entries.is_empty());
+    assert_eq!(util::read_json(&dir.join("messages.json")).unwrap(), json!([]));
+    assert_eq!(util::read_json(&dir.join("snapshots.json")).unwrap(), json!([]));
+    assert_eq!(util::read_json(&dir.join("transcript.json")).unwrap()["items"], json!([]));
+    assert!(util::read_json(&dir.join(".state/workbench.json")).unwrap().get("turn_id").is_none());
+
+    let mut draft = Draft::plain("unsent");
+    chat.restore(&mut draft);
+    assert_eq!(draft.text, "draft one\n\nunsent");
+    assert_eq!(draft.images().collect::<Vec<_>>(), vec![data.as_slice()]);
+    chat.send_draft(&draft, nothing()).unwrap();
+    wait(&mut chat);
+    let requests = fake.requests.lock().unwrap();
+    let text = requests[4].body["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<context>") && text.ends_with(&draft.text));
+    assert!(!requests[4].body["input"].to_string().contains("Second reply."));
+}
+
+#[test]
+fn a_desktop_rewind_honors_the_scope_and_rechecks_edits_and_other_windows() {
+    use freehand::chat::{Draft, Rewind};
+    use std::fs;
+    let fake = serve(vec![
+        responses_call("create", "echo one > a"),
+        responses_text("Done one."),
+        responses_call("add", "echo two > b"),
+        responses_text("Done two."),
+        responses_text("Checked."),
+    ]);
+    let (work, mut chat) = new_chat(&fake);
+    let a = work.path().join("a");
+    let b = work.path().join("b");
+    chat.send("first", nothing()).unwrap();
+    wait(&mut chat);
+    let stale = chat.rewind_request(0).unwrap().prepare().unwrap();
+    let dir = chat.dir.clone().unwrap();
+    let mut other = Chat::open(&dir).unwrap();
+    other.send("second", nothing()).unwrap();
+    wait(&mut other);
+    assert!(chat.accept_rewind(stale, Rewind::Both).is_err());
+    assert!(a.exists() && b.exists());
+    let next = chat.rewind_request(1).unwrap().prepare().unwrap();
+    fs::write(&b, "my edit\n").unwrap();
+    assert!(chat.accept_rewind(next, Rewind::Both).is_err());
+    let conflict = chat.rewind_request(1).unwrap().prepare().unwrap();
+    assert!(conflict.file_error.is_some());
+    assert!(chat.accept_rewind(conflict, Rewind::Files).is_err());
+    assert_eq!(fs::read_to_string(&b).unwrap(), "my edit\n");
+    fs::write(&b, "two\n").unwrap();
+    let files = chat.rewind_request(1).unwrap().prepare().unwrap();
+    assert_eq!(chat.accept_rewind(files, Rewind::Files).unwrap(), 1);
+    assert!(a.exists() && !b.exists());
+    let mut draft = Draft::default();
+    chat.restore(&mut draft);
+    assert!(draft.is_empty());
+    assert_eq!(chat.conv.entries.last(), Some(&Entry::Reply("Done two.".into())));
+    let talk = chat.rewind_request(0).unwrap().prepare().unwrap();
+    assert_eq!(chat.accept_rewind(talk, Rewind::Conversation).unwrap(), 0);
+    chat.restore(&mut draft);
+    assert!(a.exists() && !b.exists());
+    assert_eq!(draft.text, "first");
+    assert!(chat.conv.entries.is_empty());
+    chat.send("check", nothing()).unwrap();
+    wait(&mut chat);
+    let requests = fake.requests.lock().unwrap();
+    let text = requests.last().unwrap().body["input"].to_string();
+    assert!(text.contains("the user put the files back") && text.contains("the user rewound the conversation"));
+    assert!(!text.contains("Done two."));
+}

@@ -12,6 +12,7 @@ mod jobs;
 mod math;
 mod md;
 mod media;
+mod rewind;
 use crate::modelicons as models;
 use crate::projects as store;
 mod theme;
@@ -81,6 +82,7 @@ impl Open {
 enum Dialog {
     Activity,
     Search(find::Search),
+    Rewind(Box<rewind::Review>),
     Settings,
     Rename { dir: PathBuf, text: String },
     Trust { cwd: PathBuf },
@@ -375,6 +377,14 @@ impl App {
                     self.models_for(&p, true);
                 }
                 Action::OpenSettings => self.open_settings(),
+                Action::Rewind(dir, turn) => {
+                    if self.open[i].chat.dir.as_ref() == Some(&dir) {
+                        match self.open[i].chat.rewind_request(turn) {
+                            Ok(req) => self.dialog = Some(Dialog::Rewind(Box::new(rewind::Review::new(req, ctx)))),
+                            Err(e) => self.say(e, true),
+                        }
+                    }
+                }
                 Action::Fork(dir, turn) => {
                     if self.open[i].chat.dir.as_ref() == Some(&dir) {
                         let branch = self.open[i].chat.branch(turn);
@@ -945,6 +955,17 @@ impl App {
                 }
                 Dialog::Trust { cwd }
             }
+            Dialog::Rewind(mut review) => {
+                let r = modal.show(&ctx, |ui| review.show(ui, p));
+                keep = !r.should_close() && !r.inner;
+                if !r.should_close() {
+                    if let Some((plan, scope)) = review.take() {
+                        self.apply_rewind(plan, scope, &ctx);
+                        keep = false;
+                    }
+                }
+                Dialog::Rewind(review)
+            }
             Dialog::Activity => {
                 let r = modal.show(&ctx, |ui| self.activity(ui, p));
                 keep = !r.should_close() && !r.inner;
@@ -1490,13 +1511,12 @@ fn button_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 /// A choice of a dialog (`dialog .choices button`): a card as wide as the dialog, its label and a line under it.
 fn choice(ui: &mut Ui, label: &str, detail: &str, p: &Palette) -> bool {
-    let width = ui.available_width();
     let r = Frame::new()
         .stroke(Stroke::new(1.0, p.hair))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.set_width(width - 24.0);
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(label).font(theme::font_medium(13.5)).color(p.ink));
             ui.label(RichText::new(detail).font(theme::font(12.5)).color(p.muted));

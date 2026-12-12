@@ -1,26 +1,32 @@
 //! A displayed turn can predate file checkpoints, and editing model context can remove a user message.
 //! Align the journal, the remaining transcript and the recorded turn boundaries before cutting either.
-use crate::{control, export, session, snapshots, util::s};
-use serde_json::Value;
+use crate::{
+    control, export,
+    runtime::agent::Agent,
+    session, snapshots,
+    util::{self, s},
+};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub(crate) fn first(user: &Value) -> &str {
+fn first(user: &Value) -> &str {
     s(user, "text").trim().lines().next().unwrap_or_default()
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) struct Timeline {
     pub shown: Vec<Value>,
-    pub records: Vec<Value>,
+    records: Vec<Value>,
 }
 impl Timeline {
     pub fn read(dir: &Path) -> Self {
         let shown = control::history(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
         Self { shown, records: snapshots::entries(&dir.join("messages.json")) }
     }
-    pub fn at(&self, n: usize) -> Option<usize> {
+    fn at(&self, n: usize) -> Option<usize> {
         (n + self.records.len()).checked_sub(self.shown.len())
     }
-    pub fn record(&self, n: usize) -> Option<&Value> {
+    fn record(&self, n: usize) -> Option<&Value> {
         self.at(n).and_then(|i| self.records.get(i))
     }
     pub fn commit(&self, n: usize) -> Option<&str> {
@@ -46,5 +52,41 @@ impl Timeline {
         };
         let kept = &self.records[..self.at(n + 1).unwrap_or(0)];
         session::fork_at(dir, items[..cut].to_vec(), Some(kept), next)
+    }
+
+    /// None leaves the conversation intact. Its file changes are reported to the model on the next turn.
+    pub fn rewind(
+        &self,
+        agent: &mut Agent,
+        n: usize,
+        cut: Option<usize>,
+        code: bool,
+        changes: &snapshots::Changes,
+    ) -> std::io::Result<()> {
+        let names = control::listing(changes);
+        if let Some(cut) = cut {
+            let removed = agent.items.split_off(cut);
+            if let Err(e) = agent.save_transcript(true) {
+                agent.items.extend(removed);
+                return Err(e);
+            }
+            agent.journal("rewind", json!({"users":n}));
+            agent.save_meta();
+            agent.context_est = None;
+            let kept = &self.records[..self.at(n).unwrap_or(0)];
+            util::write_json(&agent.h.join("messages.json"), &json!(kept))?;
+            if !code && !changes.is_empty() {
+                agent.notes.push(format!(
+                    "[harness] the user rewound the conversation to before one of their messages; \
+                        the files kept the changes made after it: {names}."
+                ));
+            }
+        } else if !changes.is_empty() {
+            let label = util::clip(first(&self.shown[n]), 80);
+            agent.notes.push(format!(
+                "[harness] the user put the files back as they were before their message “{label}”: {names}."
+            ));
+        }
+        Ok(())
     }
 }
