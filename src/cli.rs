@@ -64,11 +64,11 @@ pub struct Cli {
     /// continue the most recent session in this directory (with -p: TASK is its next message)
     #[arg(short = 'c', long = "continue")]
     pub cont: bool,
-    /// resume a session by ID (prefix), or the latest one in this directory
+    /// resume a session by ID (prefix), or pick one from this directory
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SESSION")]
     pub resume: Option<String>,
     /// with --resume or -c: go on in a copy of the session, leaving it as it was
-    #[arg(long, alias = "fork-session")]
+    #[arg(long, visible_alias = "fork-session")]
     pub fork: bool,
     /// model for this session
     #[arg(long)]
@@ -413,7 +413,9 @@ pub fn main(argv: Vec<String>) -> i32 {
         };
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if args.provider.as_deref() == Some(CHAT) && !(args.api_base.is_some() && args.model.is_some()) {
+    if args.provider.as_deref() == Some(CHAT)
+        && !(overrides.contains_key("api_base") && overrides.contains_key("model"))
+    {
         eprintln!(
             "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 \
 --model <model id> --api-key-env OPENROUTER_API_KEY)."

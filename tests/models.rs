@@ -17,6 +17,32 @@ fn cli(home: &Path) -> Command {
 }
 
 #[test]
+fn help_describes_the_picker_and_both_fork_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let out = cli(home.path()).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("--fork-session"));
+    assert!(help.contains("pick one from this directory"));
+}
+
+#[test]
+fn reject_empty_chat_routing_options_before_creating_a_session() {
+    for (base, model) in [("", "example"), ("http://127.0.0.1:1", ""), ("", "")] {
+        let home = tempfile::tempdir().unwrap();
+        let settings = json!({"api_base":"http://127.0.0.1:1","model":"saved-model"});
+        util::write_json(&home.path().join("config.json"), &settings).unwrap();
+        let out = cli(home.path())
+            .args(["--provider", "openai-chat", "--api-base", base, "--model", model, "-p", "example"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs --api-base and --model"));
+        assert!(!home.path().join("sessions").exists());
+    }
+}
+
+#[test]
 fn sync_merges_capabilities_and_pricing_without_auth_or_losing_other_models() {
     let root = tempfile::tempdir().unwrap();
     let d = root.path();
