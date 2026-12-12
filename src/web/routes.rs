@@ -125,6 +125,7 @@ impl Hub {
                 ));
             }
             ["api", "workbench", "state"] => storage::read()?,
+            ["api", "workbench", action] => self.workbench(action, q)?,
             ["api", "ping"] => {
                 json!({"build":self.build,"version":VERSION,"busy":self.busy(),"pid":std::process::id()})
             }
@@ -183,6 +184,7 @@ impl Hub {
         }
         match parts {
             ["api", "workbench", "state"] => storage::patch(d),
+            ["api", "workbench", action] => self.workbench_post(action, d),
             ["api", "model-icons"] => {
                 let mut icons = Obj::new();
                 for m in d["models"].as_array().into_iter().flatten().take(1000).filter_map(Value::as_str) {
@@ -276,6 +278,10 @@ impl Hub {
                     }
                     "flag" => Ok(json!({"state":c.set_flag(s(d,"name"),d["on"]==true)?})),
                     "delete" => {
+                        let _lock = self.workbench_lock.lock().unwrap();
+                        if self.terminals.owns(sid) {
+                            return Err(Error::refused("Close this session's terminals before deleting it."));
+                        }
                         if c.busy_or_elsewhere() {
                             return Err(Error::refused("This waits until the model is done."));
                         }

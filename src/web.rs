@@ -9,6 +9,8 @@ mod preview;
 mod routes;
 mod sidebar;
 mod storage;
+mod terminals;
+mod workbench;
 
 use crate::{
     pyjson,
@@ -66,6 +68,9 @@ struct Hub {
     tickets: Mutex<access::Tickets>,
     previews: preview::Previews,
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
+    started: f64,
+    workbench_lock: Mutex<()>,
+    terminals: terminals::Terminals,
     build: String,
     closing: AtomicBool,
     connections: AtomicUsize,
@@ -81,6 +86,9 @@ impl Hub {
             tickets: Mutex::default(),
             previews: preview::Previews::default(),
             sessions: Mutex::default(),
+            started: crate::util::now(),
+            workbench_lock: Mutex::default(),
+            terminals: terminals::Terminals::default(),
             build: if background { daemon::build()? } else { String::new() },
             closing: false.into(),
             connections: 0.into(),
@@ -91,7 +99,7 @@ impl Hub {
         format!("http://127.0.0.1:{}/?token={}", self.port, self.token)
     }
     fn busy(&self) -> bool {
-        self.sessions.lock().unwrap().values().any(|c| c.busy())
+        self.terminals.active() || self.sessions.lock().unwrap().values().any(|c| c.busy())
     }
     fn request(&self, sock: &TcpStream) -> Result<Option<Reply>> {
         // BSD accepts inherit O_NONBLOCK from the listener. Partial headers, bodies and SSE writes
@@ -182,6 +190,7 @@ impl Hub {
         }
         self.closing.store(true, Ordering::Release);
         drop(listener);
+        self.terminals.close();
         let sessions = self.sessions.lock().unwrap().values().cloned().collect::<Vec<_>>();
         for c in &sessions {
             c.close();

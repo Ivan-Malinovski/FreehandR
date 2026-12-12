@@ -167,22 +167,7 @@ fn preview(path: &Path, mut data: Value, previews: &Previews) -> Result<Value> {
         return Err(binary());
     }
     if matches!(ext, "csv" | "tsv") {
-        let mut reader = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(if ext == "tsv" { b'\t' } else { b',' })
-            .from_reader(text.as_bytes());
-        let mut rows = vec![];
-        for record in reader.records().take(1001) {
-            let row = record.map_err(|_| Error::new(415, "The CSV could not be parsed."))?;
-            if row.iter().any(|cell| cell.chars().count() > 131072) {
-                return Err(Error::new(415, "The CSV could not be parsed."));
-            }
-            rows.push(row.iter().take(100).map(String::from).collect::<Vec<_>>());
-        }
-        data["cut"] = json!(rows.len() > 1000);
-        rows.truncate(1000);
-        data["rows"] = json!(rows);
+        csv_rows(&mut data, text, ext == "tsv")?;
         data["kind"] = json!("csv");
     } else {
         data["text"] = json!(text);
@@ -298,4 +283,24 @@ impl Hub {
         }
         Ok(json!({"ok":true}))
     }
+}
+
+pub(in crate::web) fn csv_rows(data: &mut Value, text: &str, tsv: bool) -> Result<()> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(if tsv { b'\t' } else { b',' })
+        .from_reader(text.as_bytes());
+    let mut rows = vec![];
+    for record in reader.records().take(1001) {
+        let row = record.map_err(|_| Error::new(415, "The CSV could not be parsed."))?;
+        if row.iter().any(|cell| cell.chars().count() > 131072) {
+            return Err(Error::new(415, "The CSV could not be parsed."));
+        }
+        rows.push(row.iter().take(100).map(String::from).collect::<Vec<_>>());
+    }
+    data["cut"] = json!(rows.len() > 1000);
+    rows.truncate(1000);
+    data["rows"] = json!(rows);
+    Ok(())
 }

@@ -56,7 +56,7 @@ pub(super) fn flag(info: &Info, key: &str) -> bool {
     truthy(info.data.get(key))
 }
 
-fn row(info: &Info, busy: bool) -> Value {
+pub(super) fn row(info: &Info, busy: bool) -> Value {
     let folder = info
         .project()
         .map(|p| Path::new(&p).file_name().unwrap_or_default().to_string_lossy().into_owned())

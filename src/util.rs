@@ -147,6 +147,25 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Count regular files without following links. The workbench caps the walk for very large workspaces.
+pub(crate) fn inventory(path: &Path, limit: usize) -> (u64, usize) {
+    let mut stack = vec![path.to_owned()];
+    let (mut bytes, mut count) = (0u64, 0);
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if meta.is_dir() {
+            stack.extend(std::fs::read_dir(path).into_iter().flatten().flatten().map(|d| d.path()));
+        } else if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            count += 1;
+            if count >= limit {
+                break;
+            }
+        }
+    }
+    (bytes, count)
+}
+
 /// Look up a program on PATH, like `shutil.which`.
 pub fn which(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;

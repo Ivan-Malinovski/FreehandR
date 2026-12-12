@@ -440,3 +440,103 @@ fn html_runs_only_on_a_separate_origin_with_limited_asset_grants() {
     assert_eq!(answer(a.client.get(&format!("{origin}/api/state")).call()).status(), 404);
     assert_eq!(answer(a.req("/api/state").set("Origin", &origin).call()).status(), 403);
 }
+
+#[test]
+fn workspace_files_copies_trash_and_cleanup_preserve_ownership() {
+    let a = App::start(None);
+    let sid = a.ok("/api/sessions", json!({"project":null}))["id"].as_str().unwrap().to_owned();
+    let root = a.home.join("workspaces").join(&sid);
+    let workspace = "/api/workbench/workspaces";
+    std::fs::write(root.join("report.txt"), "local").unwrap();
+    std::os::unix::fs::symlink(&a.cwd, root.join("outside")).unwrap();
+    let files = format!("/api/workbench/files?session={sid}");
+    assert_eq!(a.get(&files)["items"].as_array().unwrap().len(), 1);
+    assert_eq!(answer(a.req(&format!("{files}&path=outside")).call()).status(), 403);
+    assert_eq!(a.get(workspace)["items"][0]["bytes"], 5);
+    let target = a.cwd.join("copy");
+    let copy = json!({"session":sid,"destination":target});
+    assert_eq!(a.ok("/api/workbench/promote", copy.clone())["original_kept"], true);
+    assert_eq!(std::fs::read_to_string(target.join("report.txt")).unwrap(), "local");
+    assert!(target.join("outside").is_symlink());
+    assert_eq!(a.post("/api/workbench/promote", copy).0, 409);
+    assert_eq!(a.post("/api/workbench/save-as", json!({"session":sid,"destination":root.join("self")})).0, 400);
+    let chosen = json!({"id":sid,"confirm":sid});
+    let delete = format!("/api/sessions/{sid}/delete");
+    let cleanup = "/api/workbench/cleanup";
+    assert_eq!(a.post(cleanup, chosen.clone()).0, 409);
+    a.ok(&delete, json!({}));
+    assert_eq!(a.get(workspace)["items"][0]["owners"][0]["trash"], true);
+    assert_eq!(a.post(cleanup, chosen.clone()).0, 409);
+    a.ok("/api/workbench/restore", chosen.clone());
+    assert_eq!(a.get(workspace)["items"][0]["owners"][0]["trash"], false);
+    a.ok(&delete, json!({}));
+    assert_eq!(a.post("/api/workbench/purge", json!({"id":sid})).0, 400);
+    a.ok("/api/workbench/purge", chosen.clone());
+    a.ok(cleanup, chosen);
+    assert!(!root.exists());
+    assert_eq!(std::fs::read_to_string(target.join("report.txt")).unwrap(), "local");
+}
+
+#[test]
+fn an_invalid_config_can_be_repaired_only_with_confirmation_and_its_contents_are_saved() {
+    let a = App::start(None);
+    let path = a.home.join("config.json");
+    std::fs::write(&path, b"{bad").unwrap();
+    let health = "/api/workbench/health";
+    assert_eq!(a.get(health)["config_ok"], false);
+    assert_eq!(a.post("/api/sessions", json!({"project":null})).0, 409);
+    let repair = "/api/workbench/repair-config";
+    assert_eq!(a.post(repair, json!({})).0, 400);
+    let reply = a.ok(repair, json!({"confirm":true}));
+    assert_eq!(std::fs::read(reply["backup"].as_str().unwrap()).unwrap(), b"{bad");
+    assert_eq!(a.get(health)["config_ok"], true);
+    assert_eq!(util::read_json(&path).unwrap(), json!({}));
+    assert_eq!(a.post(repair, json!({"confirm":true})).0, 400);
+}
+
+#[test]
+fn terminal_has_a_controlling_pty_is_private_and_blocks_workspace_removal() {
+    let a = App::start(None);
+    let other = a.create();
+    let sid = a.ok("/api/sessions", json!({"project":null}))["id"].as_str().unwrap().to_owned();
+    let api = "/api/workbench/terminal";
+    let t = a.ok(api, json!({"session":sid,"action":"start","name":"test"}));
+    assert_eq!(t["owner"], sid);
+    let id = &t["id"];
+    assert_eq!(a.post(api, json!({"session":other,"id":id,"action":"close"})).0, 404);
+    assert_eq!(a.get("/api/ping")["busy"], true);
+    let delete = format!("/api/sessions/{sid}/delete");
+    assert_eq!(a.post(&delete, json!({})).0, 409);
+    let destination = a.cwd.join("should-not-move");
+    let args = json!({"session":sid,"destination":destination,"move":true,"confirm":true});
+    assert_eq!(a.post("/api/workbench/promote", args).0, 409);
+    a.ok(api, json!({"session":sid,"id":id,"action":"resize","rows":43,"cols":101}));
+    let input = |text: &str| a.ok(api, json!({"session":sid,"id":id,"action":"input","text":text}));
+    let until = |after: u64, expected: &str| {
+        let start = Instant::now();
+        loop {
+            let result = a.get(&format!("/api/workbench/terminals?session={sid}&after={after}"));
+            let item = &result["items"][0];
+            assert_eq!(item["reset"], false);
+            if item["output"].as_str().unwrap().contains(expected) {
+                break item["cursor"].as_u64().unwrap();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "missing output from terminal {expected:?}, exit {:?}, cursor {:?}",
+                item["exit"],
+                item["cursor"]
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    input("stty size; sleep 30\n");
+    let cursor = until(0, "43 101");
+    input("\u{3}");
+    input("printf 'after-%s 🦀\\n' interrupt\n");
+    until(cursor, "after-interrupt 🦀");
+    assert_eq!(a.get(&format!("/api/sessions/{sid}"))["history"], json!([]));
+    a.ok(api, json!({"session":sid,"id":id,"action":"close"}));
+    assert_eq!(a.get("/api/ping")["busy"], false);
+    a.ok(&delete, json!({}));
+}

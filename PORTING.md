@@ -119,6 +119,8 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. See below for the remaining routes. |
 | Linked documents, CSV and text preview, PDF, file actions, isolated HTML and static assets | Model-written pages use a separate loopback origin with sandboxed, folder-scoped grants. Downloads stay attachments. |
+| Workbench files, session Trash, workspaces, file export and promotion, service health and local usage | [routes](src/web/workbench.rs), [folders](src/web/workbench/folders.rs). A session keeps its workspace until removed from Trash. Invalid settings can be backed up and reset. |
+| Integrated terminals | [POSIX PTYs](src/web/terminals.rs) support input, resizing, interruption and bounded scrollback. Each belongs to one session. Commands and output stay out of the transcript. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
@@ -126,7 +128,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
-| Browser settings and authentication, external turn following, workbench tools, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| Browser settings and authentication, external turn following, Git tools, saved scripts, connection management, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |

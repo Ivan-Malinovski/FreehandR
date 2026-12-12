@@ -192,6 +192,14 @@ impl Conversation {
     pub fn watched(&self) -> bool {
         self.watchers.load(Ordering::Acquire) > 0
     }
+    pub fn activity(&self, row: &mut Value) {
+        let v = self.inner.lock().unwrap();
+        if v.session.is_none() {
+            row["since"] = json!(v.since);
+            row["doing"] = v.doing.clone();
+        }
+    }
+
     pub fn starting(&self) -> Option<(f64, String)> {
         let v = self.inner.lock().unwrap();
         v.session.is_none().then(|| (v.since, v.first.clone()))

@@ -292,9 +292,11 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
-    if let Err(e) = session::read_settings() {
-        eprintln!("{e}"); // going on would mean the defaults, and writing over the file
-        return 2;
+    if !matches!(args.command, Some(Cmd::Web { .. })) {
+        if let Err(e) = session::read_settings() {
+            eprintln!("{e}"); // The browser can back up and repair invalid settings from Service health.
+            return 2;
+        }
     }
     let mut overrides = Map::new();
     for (k, v) in [

@@ -1,6 +1,6 @@
 //! Files named in a reply have to stay under the actual session's roots. Always check the resolved path
 //! and content type. No document or model-written HTML is served as active content on the app origin.
-mod documents;
+pub(super) mod documents;
 use super::{live::Conversation, sidebar, Error, Reply, Result};
 use crate::{
     control::{Images, IMAGES_MAX},
