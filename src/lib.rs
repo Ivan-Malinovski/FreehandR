@@ -16,5 +16,6 @@ pub mod repl;
 pub mod rich;
 pub mod runtime;
 pub mod session;
+pub mod snapshots;
 pub mod tui;
 pub mod util;

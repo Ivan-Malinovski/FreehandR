@@ -545,6 +545,8 @@ pub struct Agent {
     /// Whether the last `submit` put its message in the transcript. It returns before that when the session runs
     /// in another process or a stop came first, and the message is then still the caller's.
     pub submitted: bool,
+    /// Work that overlaps the first request but must finish before a command can change files.
+    pub tools_gate: Option<std::sync::mpsc::Receiver<()>>,
     req: Option<i64>,
     summary: String,
     pending_summaries: Vec<String>,
@@ -689,6 +691,7 @@ impl Agent {
             user,
             provider: providers::get(None).expect("the default provider"),
             submitted: false,
+            tools_gate: None,
             req: None,
             summary: String::new(),
             pending_summaries: vec![],
@@ -1933,7 +1936,7 @@ because waiting does not start a server"),
     }
 
     /// Advisory lock per session directory so two processes (CLI and another interface) cannot corrupt one session.
-    fn session_lock(&self) -> Result<FileLock, TurnError> {
+    pub(crate) fn session_lock(&self) -> Result<FileLock, TurnError> {
         match FileLock::try_exclusive(&self.state_dir.join("session.lock"))? {
             Some(l) => Ok(l),
             None => Err(TurnError::SessionBusy(format!(
@@ -2057,28 +2060,43 @@ because waiting does not start a server"),
         clear_cancel: bool,
         on_cancel: impl FnOnce(&mut Agent),
     ) -> Result<(String, String), TurnError> {
-        self.submitted = false;
-        let _lock = self.session_lock()?;
-        self.sync(); // first, so that a stop before the turn began tidies the session as it is
-        let result = self.submitted_turn(text, images, clear_cancel);
-        if matches!(result, Err(TurnError::Cancelled)) {
-            // Saved while the lock is still held: once it is free another process may start a turn, and a save from
-            // here after that would put this process's older transcript over that turn's.
-            on_cancel(self);
-        }
-        result
+        self.submit_guarded(text, images, clear_cancel, on_cancel, |_| Ok(()), |_, _| {})
     }
 
-    fn submitted_turn(
+    /// Pair a caller's preparation and cleanup with one accepted turn. The lock protects side files as well
+    /// as the transcript, so a busy session cannot record an extra message, image or file checkpoint.
+    pub fn submit_guarded<T>(
         &mut self,
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
+        on_cancel: impl FnOnce(&mut Agent),
+        begin: impl FnOnce(&mut Agent) -> Result<T, TurnError>,
+        end: impl FnOnce(T, &mut Agent),
     ) -> Result<(String, String), TurnError> {
+        self.submitted = false;
+        let _lock = self.session_lock()?;
+        self.sync();
         if clear_cancel {
             self.reset_cancel();
         }
-        self.check_cancel()?;
+        let mut guard = None;
+        let result = if self.shared.is_cancelled() {
+            Err(TurnError::Cancelled)
+        } else {
+            guard = Some(begin(self)?);
+            self.submitted_turn(text, images)
+        };
+        if matches!(result, Err(TurnError::Cancelled)) {
+            on_cancel(self);
+        }
+        if let Some(guard) = guard {
+            end(guard, self);
+        }
+        result
+    }
+
+    fn submitted_turn(&mut self, text: &str, images: Vec<Value>) -> Result<(String, String), TurnError> {
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
         let n_images = images.len();
@@ -2391,6 +2409,10 @@ because waiting does not start a server"),
                 } else {
                     Value::Null
                 };
+                if let Some(gate) = self.tools_gate.take() {
+                    let _ = gate.recv();
+                    self.check_cancel()?;
+                }
                 self.observe("tool_start", json!({"name": name, "args": args, "output": output}));
                 if result.is_none() {
                     result = Some(if name == "bash" {

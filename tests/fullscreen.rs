@@ -748,3 +748,30 @@ fn setup_masks_the_key_and_keeps_it_out_of_the_message_history_and_scrollback() 
     let history = std::fs::read_to_string(pty.freehand_home.join("history")).unwrap_or_default();
     assert!(!history.contains(&value));
 }
+
+#[test]
+fn checkpoints_cover_an_agents_commands_and_link_the_user_message_to_the_right_commit() {
+    let fake = serve(vec![responses_call("c", "printf hello > result.txt"), responses_text("finished")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    let dir = pty.session_dir();
+    let snapshots = freehand::snapshots::Snapshots::at(&pty.freehand_home, &dir, &pty.work);
+    std::fs::create_dir_all(&snapshots.git_dir).unwrap();
+    let lock = freehand::util::FileLock::exclusive(&snapshots.git_dir.join("freehand.lock")).unwrap();
+    pty.send("make a greeting\r");
+    wait_until(|| !fake.requests.lock().unwrap().is_empty(), "model request during snapshot", &pty);
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!pty.work.join("result.txt").exists());
+    drop(lock);
+    pty.wait_input("Worked for", "Ask anything");
+    let entry = snapshots.last().unwrap();
+    let first = entry["commit"].as_str().unwrap();
+    let last = entry["end"].as_str().unwrap();
+    let messages = freehand::util::read_json(&dir.join("messages.json")).unwrap();
+    assert_eq!(messages[0]["commit"], first);
+    assert_eq!(messages[0]["text"], "make a greeting");
+    let diff = snapshots.diff(first, Some(last), 400, &[]).unwrap();
+    assert_eq!(diff["files"][0]["path"], "result.txt");
+    assert_eq!(diff["files"][0]["status"], "A");
+    assert_eq!(entry["owner"], dir.file_name().unwrap().to_string_lossy().as_ref());
+}

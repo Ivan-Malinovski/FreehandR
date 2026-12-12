@@ -6,12 +6,13 @@
 
 mod setup;
 
-use crate::cli::{record_message, watch_interrupts, Cli};
+use crate::cli::{watch_interrupts, Cli};
 use crate::inputs::{image_limit, store_image, Message};
 use crate::meter;
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::session;
+use crate::snapshots::{Checkpoint, Snapshots};
 use crate::tui;
 use serde_json::{json, Map, Value};
 use std::io::{IsTerminal, Write};
@@ -186,6 +187,8 @@ pub struct Repl {
     pub dir: PathBuf,
     pub cwd: PathBuf,
     pub agent: Agent,
+    pub snapshots: Snapshots,
+    snap_warned: bool,
     renderer: Arc<Mutex<Renderer>>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
@@ -420,7 +423,22 @@ impl Repl {
         }));
         let fresh = agent.items.is_empty();
         let (dir, cwd) = (dir.to_path_buf(), cwd.to_path_buf());
-        Ok(Repl { dir, cwd, agent, renderer, fresh, models: None, log: None, queued, stage })
+        let work =
+            agent.cfg.get("workdir").and_then(Value::as_str).filter(|p| !p.is_empty()).map(Path::new).unwrap_or(&cwd);
+        let snapshots = Snapshots::new(&dir, work);
+        Ok(Repl {
+            dir,
+            cwd,
+            agent,
+            renderer,
+            fresh,
+            models: None,
+            log: None,
+            queued,
+            stage,
+            snapshots,
+            snap_warned: false,
+        })
     }
 
     fn say(&self, text: &str) {
@@ -588,31 +606,42 @@ impl Repl {
 
     fn send_message(&mut self, m: &Message, clear_cancel: bool) -> bool {
         let text = &m.text;
-        let at = self.agent.items.len();
+        if self.agent.sync() {
+            self.fresh = self.agent.items.is_empty();
+        }
         let mut body = text.to_string();
         if self.fresh {
             body = session::context_block(&self.cwd, 40000, self.trusted()) + &body;
         }
-        let mut parts = vec![];
         {
             let mut r = self.renderer.lock().unwrap();
             r.user(m.visible.trim(), &m.labels);
             for note in &m.problems {
                 r.info(&render::clean(note), "warn");
             }
-            for bytes in &m.images {
-                if let Err(e) = store_image(&self.dir, bytes) {
-                    self.agent.submitted = false;
-                    r.error(&format!("Could not save image: {e}"));
-                    return false;
-                }
-                parts.extend(crate::runtime::images::image_part(bytes));
-            }
         }
-        record_message(&self.dir, at, text);
+        let parts = m.images.iter().filter_map(|b| crate::runtime::images::image_part(b)).collect();
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
-        let result = self.agent.submit(&body, parts, clear_cancel);
+        let result = self.agent.submit_guarded(
+            &body,
+            parts,
+            clear_cancel,
+            Agent::interrupted,
+            |agent| {
+                for bytes in &m.images {
+                    store_image(&agent.h, bytes)?;
+                }
+                Checkpoint::begin(agent, self.snapshots.clone(), text)
+            },
+            Checkpoint::finish,
+        );
+        if !self.snap_warned {
+            if let Some(note) = self.snapshots.disabled() {
+                self.renderer.lock().unwrap().notice(&note, "warn");
+                self.snap_warned = true;
+            }
+        }
         // the context goes with the first message the session takes, not with one stopped before it
         if self.agent.submitted {
             self.fresh = false;

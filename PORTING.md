@@ -76,6 +76,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `json.dumps` | [src/pyjson.rs](src/pyjson.rs) |
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
+| `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
@@ -96,6 +97,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
+| Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal and native app sessions |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
@@ -112,7 +114,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
-| Snapshots and `/undo` | `snapshots.py` | |
+| `/diff` and `/undo` controls | `snapshots.py` | |
 | Lifecycle hooks | `hooks.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | User slash commands (Markdown files) | `usercommands.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |

@@ -5,12 +5,12 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
-use crate::cli::record_message;
 use crate::conversation::Conversation;
 use crate::render;
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::runtime::providers::RESPONSES;
 use crate::session;
+use crate::snapshots::{Checkpoint, Snapshots};
 use crate::util;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -226,7 +226,17 @@ impl Chat {
             body = session::context_block(&self.cwd, 40000, trusted) + &body;
             self.fresh = false;
         }
-        record_message(&dir, agent.items.len(), text);
+        let snapshots = Snapshots::new(
+            &dir,
+            agent
+                .cfg
+                .get("workdir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+                .unwrap_or(&self.cwd),
+        );
+        let asked = text.to_string();
         if self.title.is_empty() {
             self.title = session::clip_title(util::splitlines(text).next().unwrap_or(""), 80);
         }
@@ -242,7 +252,14 @@ impl Chat {
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = agent.submit(&body, vec![], true);
+            let result = agent.submit_guarded(
+                &body,
+                vec![],
+                true,
+                Agent::interrupted,
+                |a| Checkpoint::begin(a, snapshots, &asked),
+                Checkpoint::finish,
+            );
             agent.observer = None;
             let _ = tx.send(Msg::Done(Box::new(agent), result));
             notify();

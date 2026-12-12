@@ -1,0 +1,477 @@
+//! Reverse only the changes between each turn's recorded start and end. The preview is also the restore plan.
+//! A later edit is merged, or an explicit conflict. The folder is checked again after a confirmation.
+use super::{check_id, entries, git, name, run, safe_path, Changes, Error, Result, Snapshots};
+use crate::util;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+enum Version {
+    File(bool, Vec<u8>),
+    Link(Vec<u8>),
+}
+type Content = Option<Version>;
+type Tree = BTreeMap<String, (String, String)>;
+
+#[derive(Debug)]
+struct Step {
+    path: String,
+    current: Content,
+    result: Content,
+    kept: bool,
+    conflict: bool,
+}
+
+impl Step {
+    fn status(&self) -> &'static str {
+        if self.current.is_none() {
+            "D"
+        } else if self.result.is_none() {
+            "A"
+        } else {
+            "M"
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Restore {
+    now: String,
+    index: PathBuf,
+    entries: Vec<Value>,
+    truncate: Option<usize>,
+    steps: Vec<Step>,
+}
+
+impl Restore {
+    pub fn changes(&self) -> Changes {
+        self.steps.iter().map(|s| (s.status().into(), s.path.clone())).collect()
+    }
+
+    pub fn conflicts(&self) -> Vec<String> {
+        self.steps.iter().filter(|s| s.conflict).map(|s| s.path.clone()).collect()
+    }
+
+    pub fn files(&self) -> Result<Vec<Value>> {
+        self.steps
+            .iter()
+            .map(|step| {
+                let (binary, added, deleted) = counts(&step.current, &step.result)?;
+                Ok(json!({"path":step.path,"status":step.status(),"kept":step.kept,"conflict":step.conflict,
+                "binary":binary,"added":added,"deleted":deleted}))
+            })
+            .collect()
+    }
+}
+
+fn nested(path: &str) -> Error {
+    Error::Failed(format!(
+        "Cannot restore files: nested Git repository at {path}. \
+        The checkpoint does not contain its files or history. No files were changed; checkpoints were kept."
+    ))
+}
+
+fn merge(now: &Content, after: &Content, before: &Content) -> Result<Option<Version>> {
+    let (Some(Version::File(ours, a)), Some(Version::File(end, b)), Some(Version::File(start, c))) =
+        (now, after, before)
+    else {
+        return Ok(None);
+    };
+    if a.contains(&0) || b.contains(&0) || c.contains(&0) {
+        return Ok(None);
+    }
+    let dir = tempfile::tempdir()?;
+    for (path, bytes) in [("current", a), ("end", b), ("start", c)] {
+        fs::write(dir.path().join(path), bytes)?;
+    }
+    let res = run(git(dir.path()).args(["merge-file", "-p", "current", "end", "start"]))?;
+    let mode = if ours == end { *start } else { *ours };
+    Ok(res.status.success().then_some(Version::File(mode, res.stdout)))
+}
+
+fn bytes(v: &Content) -> &[u8] {
+    match v {
+        Some(Version::File(_, x) | Version::Link(x)) => x,
+        None => &[],
+    }
+}
+
+fn counts(old: &Content, new: &Content) -> Result<(bool, usize, usize)> {
+    let (a, b) = (bytes(old), bytes(new));
+    if a.contains(&0) || b.contains(&0) {
+        return Ok((true, 0, 0));
+    }
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("a"), a)?;
+    fs::write(dir.path().join("b"), b)?;
+    let res = run(git(dir.path()).args(["diff", "--no-index", "--numstat", "--no-ext-diff", "a", "b"]))?;
+    let text = String::from_utf8_lossy(&res.stdout);
+    let mut cols = text.split('\t');
+    let mut num = || cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Ok((false, num(), num()))
+}
+
+fn id<'a>(entry: &'a Value, key: &str) -> Result<&'a str> {
+    let value = entry[key].as_str().unwrap_or("");
+    check_id(value)?;
+    Ok(value)
+}
+
+impl Snapshots {
+    pub fn take_overwritten(&self) -> Option<(String, Vec<String>)> {
+        self.state.lock().unwrap().overwritten.take()
+    }
+
+    fn check_overlap(&self, selected: &[Value]) -> Result<()> {
+        let first = selected[0]["time"].as_f64().unwrap_or_default();
+        let last = selected.last().unwrap()["end_time"].as_f64().unwrap_or(f64::INFINITY);
+        let Some(root) = self.index.parent().and_then(Path::parent) else { return Ok(()) };
+        for dir in root.read_dir()?.flatten().map(|d| d.path()) {
+            let index = dir.join("snapshots.json");
+            if index == self.index || !index.is_file() {
+                continue;
+            }
+            let Ok(cfg) = util::read_json(&dir.join("config.json")) else { continue };
+            let Some(work) = cfg["workdir"].as_str() else { continue };
+            if !Path::new(work).canonicalize().is_ok_and(|p| p == self.workdir) {
+                continue;
+            }
+            for entry in entries(&index) {
+                if entry["owner"] != name(&dir) || selected.iter().any(|e| e["commit"] == entry["commit"]) {
+                    continue;
+                }
+                if entry["time"].as_f64().unwrap_or_default() < last
+                    && entry["end_time"].as_f64().unwrap_or(f64::INFINITY) > first
+                {
+                    return Err(Error::Failed(
+                        "Another session overlapped this turn in the same folder. \
+                        Authorship is ambiguous; review the diff and restore individual changes in Git, \
+                        or use separate worktrees for parallel work."
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tree(&self, commit: &str, paths: &[String]) -> Result<Tree> {
+        check_id(commit)?;
+        let mut tree = BTreeMap::new();
+        for batch in paths.chunks(150) {
+            let mut cmd = self.cmd();
+            cmd.args(["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--"]).args(batch);
+            for row in super::git_text(run(&mut cmd)?)?.split_terminator('\0') {
+                let Some((meta, path)) = row.split_once('\t') else { continue };
+                if !batch.iter().any(|s| s == path) {
+                    continue;
+                }
+                let mut cols = meta.split_whitespace();
+                let mode = cols.next().unwrap_or("");
+                let oid = cols.nth(1).unwrap_or("");
+                if mode == "160000" {
+                    return Err(nested(path));
+                }
+                check_id(oid)?;
+                tree.insert(path.into(), (mode.into(), oid.into()));
+            }
+        }
+        Ok(tree)
+    }
+
+    fn version(&self, tree: &Tree, path: &str) -> Result<Content> {
+        let Some((mode, oid)) = tree.get(path) else {
+            return Ok(None);
+        };
+        let res = run(self.cmd().args(["cat-file", "blob", oid]))?;
+        if !res.status.success() {
+            return Err(Error::Failed(format!("Cannot read checkpoint for {path}")));
+        }
+        match mode.as_str() {
+            "100644" | "100755" => Ok(Some(Version::File(mode == "100755", res.stdout))),
+            "120000" => Ok(Some(Version::Link(res.stdout))),
+            _ => Err(nested(path)),
+        }
+    }
+
+    /// Missing end records are accepted for old-format snapshots only when the caller explicitly requests it.
+    pub fn preview_restore_to(&self, commit: &str, require_end: bool) -> Result<Restore> {
+        check_id(commit)?;
+        let _guard = self.lock()?;
+        let list = self.entries();
+        let at = list
+            .iter()
+            .position(|v| v["commit"] == commit)
+            .ok_or_else(|| Error::Failed("Unknown checkpoint.".into()))?;
+        let rows = &list[at..];
+        if rows.iter().any(|e| e["end"].as_str().is_none()) {
+            if require_end || rows.iter().any(|e| e["end"].is_null() && !e["owner"].is_null()) {
+                return Err(Error::Failed(
+                    "These checkpoints have no recorded turn end. \
+                    Use Git to restore reviewed files."
+                        .into(),
+                ));
+            }
+            return self.direct_plan(commit, None, list, Some(at));
+        }
+        self.check_overlap(rows)?;
+        let now = self.commit("before safe restore")?;
+        let mut paths = BTreeSet::new();
+        let mut ids = BTreeSet::from([now.as_str()]);
+        for entry in rows {
+            let (before, after) = (id(entry, "commit")?, id(entry, "end")?);
+            ids.extend([before, after]);
+            paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
+        let mut steps = vec![];
+        for path in paths {
+            let current = self.version(&trees[now.as_str()], &path)?;
+            let mut result = current.clone();
+            let (mut kept, mut conflict) = (false, false);
+            for entry in rows.iter().rev() {
+                let t0 = &trees[id(entry, "commit")?];
+                let t1 = &trees[id(entry, "end")?];
+                if t0.get(&path) == t1.get(&path) {
+                    continue;
+                }
+                let before = self.version(t0, &path)?;
+                let after = self.version(t1, &path)?;
+                if result == after {
+                    result = before;
+                } else if result == before {
+                    continue;
+                } else if let Some(new) = merge(&result, &after, &before)? {
+                    result = Some(new);
+                    kept = true;
+                } else {
+                    result = self.version(&trees[commit], &path)?;
+                    conflict = true;
+                    kept = false;
+                    break;
+                }
+            }
+            if current != result {
+                steps.push(Step { path, current, result, kept, conflict });
+            }
+        }
+        self.preflight(&steps)?;
+        Ok(Restore { now, index: self.index.clone(), entries: list, truncate: Some(at), steps })
+    }
+
+    fn direct_plan(
+        &self,
+        commit: &str,
+        paths: Option<&[String]>,
+        list: Vec<Value>,
+        truncate: Option<usize>,
+    ) -> Result<Restore> {
+        let now = self.commit("now")?;
+        let paths = self
+            .pairs(commit, &now, &[])?
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| paths.is_none_or(|filter| filter.contains(p)))
+            .collect::<Vec<_>>();
+        let before = self.tree(commit, &paths)?;
+        let current = self.tree(&now, &paths)?;
+        let mut steps = vec![];
+        for path in paths {
+            let result = self.version(&before, &path)?;
+            let current = self.version(&current, &path)?;
+            steps.push(Step { path, current, result, kept: false, conflict: false });
+        }
+        self.preflight(&steps)?;
+        Ok(Restore { now, index: self.index.clone(), entries: list, truncate, steps })
+    }
+
+    pub fn preview_paths(&self, commit: &str, paths: &[String]) -> Result<Restore> {
+        let _lock = self.lock()?;
+        self.direct_plan(commit, Some(paths), self.entries(), None)
+    }
+
+    pub fn restore_paths(&self, commit: &str, paths: &[String]) -> Result<Changes> {
+        let plan = self.preview_paths(commit, paths)?;
+        self.apply(plan, false)
+    }
+
+    pub fn restore_to(&self, commit: &str, require_end: bool, force: bool) -> Result<Changes> {
+        let plan = self.preview_restore_to(commit, require_end)?;
+        self.apply(plan, force)
+    }
+
+    pub fn undo(&self, require_end: bool, force: bool) -> Result<Option<(Value, Changes)>> {
+        let Some(last) = self.last() else { return Ok(None) };
+        let changes = self.restore_to(id(&last, "commit")?, require_end, force)?;
+        Ok(Some((last, changes)))
+    }
+
+    pub fn apply(&self, plan: Restore, force: bool) -> Result<Changes> {
+        let _lock = self.lock()?;
+        if plan.index != self.index || plan.entries != self.entries() {
+            return Err(Error::Failed("The checkpoint list changed. Review the changes again.".into()));
+        }
+        let conflicts = plan.conflicts();
+        if !conflicts.is_empty() && !force {
+            return Err(Error::Conflict(conflicts));
+        }
+        if let Some(at) = plan.truncate {
+            self.check_overlap(&plan.entries[at..])?;
+        }
+        self.preflight(&plan.steps)?;
+        let changes = plan.changes();
+        let apply = self.install(&plan.steps, false).and_then(|_| {
+            if let Some(at) = plan.truncate {
+                self.save(plan.entries[..at].to_vec())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = apply {
+            if let Err(rollback) = self.install(&plan.steps, true) {
+                return Err(Error::Failed(format!(
+                    "{e}. Restore failed; recovery checkpoint {}: {rollback}",
+                    plan.now
+                )));
+            }
+            return Err(e);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.overwritten = (!conflicts.is_empty()).then_some((plan.now, conflicts));
+        Ok(changes)
+    }
+
+    fn preflight(&self, steps: &[Step]) -> Result<()> {
+        let removed: BTreeSet<_> = steps.iter().filter(|s| s.result.is_none()).map(|s| s.path.as_str()).collect();
+        for step in steps {
+            safe_path(&step.path)?;
+            let path = self.workdir.join(&step.path);
+            if path.starts_with(&self.git_dir) || path.starts_with(&self.home) && !self.workdir.starts_with(&self.home)
+            {
+                return Err(Error::Failed("Cannot restore Freehand's own data.".into()));
+            }
+            let changed =
+                || Error::Failed(format!("{} changed since the preview. Review the changes again.", step.path));
+            let mut dir = self.workdir.clone();
+            let mut blocked = false;
+            for part in Path::new(&step.path).parent().unwrap().components() {
+                dir.push(part);
+                if dir.is_symlink() {
+                    return Err(Error::Failed(format!("Cannot restore through link {}", dir.display())));
+                }
+                if dir.join(".git").symlink_metadata().is_ok() {
+                    return Err(nested(&step.path));
+                }
+                if dir.is_file() {
+                    let rel = dir.strip_prefix(&self.workdir).unwrap().to_string_lossy();
+                    if !removed.contains(rel.as_ref()) {
+                        return Err(changed());
+                    }
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked && step.current.is_none() {
+                continue;
+            }
+            match (path.symlink_metadata(), &step.current) {
+                (Err(e), None) if e.kind() == io::ErrorKind::NotFound => {}
+                (Ok(m), Some(Version::File(exec, expected))) if m.is_file() => {
+                    if m.len() != expected.len() as u64
+                        || (m.permissions().mode() & 0o111 != 0) != *exec
+                        || fs::read(&path)? != *expected
+                    {
+                        return Err(changed());
+                    }
+                }
+                (Ok(m), Some(Version::Link(expected))) if m.is_symlink() => {
+                    if fs::read_link(&path)?.as_os_str().as_encoded_bytes() != expected {
+                        return Err(changed());
+                    }
+                }
+                (Ok(m), _) if m.is_dir() => {
+                    // Never recursively remove a directory. Every non-directory must be separately tracked and
+                    // selected for removal. This also protects ignored files and nested repositories.
+                    let mut pending = vec![path];
+                    while let Some(dir) = pending.pop() {
+                        if dir.join(".git").symlink_metadata().is_ok() {
+                            return Err(nested(&step.path));
+                        }
+                        for entry in dir.read_dir()? {
+                            let entry = entry?;
+                            let p = entry.path();
+                            if entry.file_type()?.is_dir() {
+                                pending.push(p);
+                                continue;
+                            }
+                            let rel = p.strip_prefix(&self.workdir).unwrap().to_string_lossy();
+                            if !removed.contains(rel.as_ref()) {
+                                return Err(Error::Failed(format!("Cannot replace a folder containing {rel}.")));
+                            }
+                        }
+                    }
+                    if step.current.is_some() {
+                        return Err(changed());
+                    }
+                }
+                _ => return Err(changed()),
+            }
+        }
+        Ok(())
+    }
+
+    fn install(&self, steps: &[Step], rollback: bool) -> Result<()> {
+        let wanted = |s: &Step| if rollback { s.current.is_some() } else { s.result.is_some() };
+        for step in steps.iter().rev().filter(|s| !wanted(s)) {
+            let file = self.workdir.join(&step.path);
+            if file.is_symlink() || file.is_file() {
+                fs::remove_file(&file)?;
+            }
+            for dir in file.ancestors().skip(1) {
+                if dir == self.workdir || dir.is_symlink() || fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+        for step in steps.iter().filter(|s| wanted(s)) {
+            let file = self.workdir.join(&step.path);
+            let parent = file.parent().unwrap();
+            fs::create_dir_all(parent)?;
+            if parent.canonicalize()? != parent {
+                return Err(Error::Failed("Cannot restore through a symbolic link.".into()));
+            }
+            if file.is_dir() && !file.is_symlink() {
+                fs::remove_dir(&file)?;
+            }
+            let item = if rollback { &step.current } else { &step.result };
+            match item {
+                Some(Version::File(executable, data)) => {
+                    let mode = file
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map_or(0o644, |m| m.permissions().mode() & 0o666);
+                    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                    temp.write_all(data)?;
+                    let mode = if *executable { mode | 0o111 } else { mode };
+                    temp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+                    temp.persist(&file).map_err(|e| e.error)?;
+                }
+                Some(Version::Link(target)) => {
+                    let tmp = tempfile::tempdir_in(parent)?;
+                    let link = tmp.path().join("link");
+                    symlink(OsString::from_vec(target.clone()), &link)?;
+                    fs::rename(link, &file)?;
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
