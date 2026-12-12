@@ -37,6 +37,28 @@ pub fn to_string(v: &Value, style: Style) -> String {
     out
 }
 
+/// Split Python's default encoding around a top-level array so the trace verifier can stream
+/// its items into the hash. Splitting on a text marker would also match nested keys and values.
+pub(crate) fn array_frame(frame: &serde_json::Map<String, Value>, key: &str) -> Option<(String, String)> {
+    let mut text = String::from("{");
+    let mut prefix = None;
+    for (i, (name, v)) in frame.iter().enumerate() {
+        if i != 0 {
+            text.push_str(DEFAULT.item_sep);
+        }
+        write_str(&mut text, name, DEFAULT.ensure_ascii);
+        text.push_str(DEFAULT.key_sep);
+        if name == key {
+            text.push('[');
+            prefix = Some(std::mem::replace(&mut text, String::from("]")));
+        } else {
+            write_value(&mut text, v, DEFAULT, 1);
+        }
+    }
+    text.push('}');
+    Some((prefix?, text))
+}
+
 fn newline(out: &mut String, style: Style, level: usize) {
     if let Some(n) = style.indent {
         out.push('\n');

@@ -14,7 +14,8 @@
 use crate::pyjson::{self, COMPACT};
 use crate::util::{self, round};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -39,13 +40,26 @@ fn sha(text: &str) -> String {
 pub fn mark_cache_points(items: &[Value], points: &[usize]) -> Vec<Value> {
     let mut out = items.to_vec();
     for &i in points {
-        if let Some(Value::Array(content)) = out.get_mut(i).and_then(|m| m.get_mut("content")) {
-            if let Some(Value::Object(last)) = content.last_mut() {
-                last.insert("cache_control".into(), json!({"type": "ephemeral"}));
-            }
+        if let Some(item) = out.get_mut(i) {
+            mark(item);
         }
     }
     out
+}
+
+fn mark(item: &mut Value) {
+    if let Some(Value::Array(content)) = item.get_mut("content") {
+        if let Some(Value::Object(last)) = content.last_mut() {
+            last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+    }
+}
+
+fn marked(record: &Value, i: usize) -> bool {
+    record
+        .get("cache_points")
+        .and_then(Value::as_array)
+        .is_some_and(|points| points.iter().any(|p| p.as_u64() == Some(i as u64)))
 }
 
 fn ts() -> Value {
@@ -87,8 +101,10 @@ impl Trace {
         let mut seen = HashSet::new();
         if let Ok(f) = std::fs::File::open(&blobs) {
             for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                if line.starts_with("{\"h\":\"") && line.len() >= 70 {
-                    seen.insert(line[6..70].to_string());
+                if let Some((hash, _)) = line.strip_prefix("{\"h\":\"").and_then(|s| s.split_once("\",\"v\":")) {
+                    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && line.ends_with('}') {
+                        seen.insert(hash.to_owned());
+                    }
                 }
             }
         }
@@ -201,7 +217,7 @@ impl Trace {
 
 /// Rebuilds what a run's model calls sent and received, and what its context edits did, from its trace dir.
 pub struct Reader {
-    pub blobs: std::collections::HashMap<String, Value>,
+    pub blobs: HashMap<String, Value>,
     pub requests: BTreeMap<i64, Value>,
     pub responses: BTreeMap<i64, Vec<Value>>,
     pub edits: Vec<Value>,
@@ -210,10 +226,10 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(dir: &Path) -> Reader {
-        let mut blobs = std::collections::HashMap::new();
-        for rec in lines(&dir.join("blobs.jsonl")) {
-            if let (Some(h), Some(v)) = (rec.get("h").and_then(Value::as_str), rec.get("v")) {
-                blobs.insert(h.to_string(), v.clone());
+        let mut blobs = HashMap::new();
+        for mut rec in lines(&dir.join("blobs.jsonl")) {
+            if let (Some(h), Some(v)) = (rec.get("h").and_then(Value::as_str).map(str::to_owned), rec.get_mut("v")) {
+                blobs.insert(h, v.take());
             }
         }
         let (mut requests, mut responses, mut edits, mut notes) = (BTreeMap::new(), BTreeMap::new(), vec![], vec![]);
@@ -224,7 +240,7 @@ impl Reader {
                     let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
                     last.truncate(keep);
                     last.extend(hashes(rec.get("add")));
-                    rec["list"] = json!(last.clone());
+                    rec["list"] = json!(last);
                     let n = rec.get("n").and_then(Value::as_i64).unwrap_or(0);
                     requests.insert(n, rec);
                 }
@@ -243,13 +259,15 @@ impl Reader {
     pub fn body(&self, n: i64) -> Option<Value> {
         let rec = self.requests.get(&n)?;
         let mut frame = self.blobs.get(rec.get("frame")?.as_str()?)?.as_object()?.clone();
-        let items: Vec<Value> = hashes(rec.get("list")).iter().filter_map(|h| self.blobs.get(h).cloned()).collect();
-        let points: Vec<usize> = rec
-            .get("cache_points")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect())
-            .unwrap_or_default();
-        frame.insert(rec.get("key")?.as_str()?.to_string(), Value::Array(mark_cache_points(&items, &points)));
+        let mut items = Vec::new();
+        for (i, hash) in rec.get("list")?.as_array()?.iter().enumerate() {
+            let mut item = self.blobs.get(hash.as_str()?)?.clone();
+            if marked(rec, i) {
+                mark(&mut item);
+            }
+            items.push(item);
+        }
+        frame.insert(rec.get("key")?.as_str()?.to_string(), Value::Array(items));
         Some(Value::Object(frame))
     }
 
@@ -258,6 +276,17 @@ impl Reader {
             (Some(b), Some(want)) => sha(&pyjson::dumps(&b)) == want,
             _ => false,
         }
+    }
+
+    /// Reuse the digest of the unchanged start of the previous request. This also works for a
+    /// retry, an edit in the middle, and Anthropic cache markers that move from call to call.
+    pub fn mismatches(&self) -> Vec<i64> {
+        let mut verifier = Verifier::default();
+        self.requests
+            .iter()
+            .filter(|(_, record)| verifier.check(&self.blobs, record) != Some(true))
+            .map(|(&n, _)| n)
+            .collect()
     }
 
     pub fn output(&self, n: i64) -> Option<Vec<Value>> {
@@ -271,6 +300,59 @@ impl Reader {
             }
         }
         None
+    }
+}
+
+#[derive(Default)]
+struct Verifier<'a> {
+    frame: Option<(&'a str, &'a str)>,
+    prefix: Sha256,
+    suffix: String,
+    // One hash state per item of the preceding request, including its cache marker if present.
+    states: Vec<(&'a str, bool, Sha256)>,
+}
+
+impl<'a> Verifier<'a> {
+    fn check(&mut self, blobs: &HashMap<String, Value>, rec: &'a Value) -> Option<bool> {
+        let frame = rec.get("frame")?.as_str()?;
+        let key = rec.get("key")?.as_str()?;
+        if self.frame != Some((frame, key)) {
+            let (prefix, suffix) = pyjson::array_frame(blobs.get(frame)?.as_object()?, key)?;
+            self.prefix = Sha256::new_with_prefix(prefix);
+            self.suffix = suffix;
+            self.frame = Some((frame, key));
+            self.states.clear();
+        }
+        let list = rec.get("list")?.as_array()?;
+        self.states.truncate(list.len());
+        for (i, hash) in list.iter().enumerate() {
+            let id = hash.as_str()?;
+            let cached = marked(rec, i);
+            if self.states.get(i).is_some_and(|&(h, c, _)| h == id && c == cached) {
+                continue;
+            }
+            self.states.truncate(i);
+            let mut digest = self.last();
+            if i > 0 {
+                digest.update(pyjson::DEFAULT.item_sep);
+            }
+            let item = blobs.get(id)?;
+            if cached {
+                let mut copy = item.clone();
+                mark(&mut copy);
+                digest.update(pyjson::dumps(&copy));
+            } else {
+                digest.update(pyjson::dumps(item));
+            }
+            self.states.push((id, cached, digest));
+        }
+        let mut digest = self.last();
+        digest.update(&self.suffix);
+        Some(format!("{:x}", digest.finalize()) == rec.get("sha")?.as_str()?)
+    }
+
+    fn last(&self) -> Sha256 {
+        self.states.last().map_or(&self.prefix, |(_, _, digest)| digest).clone()
     }
 }
 
@@ -293,6 +375,64 @@ mod tests {
         let reader = Reader::new(dir.path());
         assert_eq!(reader.body(n).unwrap(), body);
         assert!(reader.check(n));
+        assert!(reader.mismatches().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_blob_header_does_not_panic_on_resume() {
+        let d = tempfile::tempdir().unwrap();
+        let partial = format!("{{\"h\":\"{}字\n", "a".repeat(63));
+        std::fs::write(d.path().join("blobs.jsonl"), partial).unwrap();
+        let mut trace = Trace::new(d.path());
+        let hash = trace.put(&json!("ok"));
+        assert_eq!(Reader::new(d.path()).blobs[&hash], "ok");
+    }
+
+    #[test]
+    fn a_missing_blob_cannot_turn_a_request_into_a_shorter_valid_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = Trace::new(dir.path());
+        let body = json!({"input":[{"text":"first"}, {"text":"last"}]});
+        let n = trace.request(body.as_object().unwrap(), "input", 1, &[]);
+        let mut reader = Reader::new(dir.path());
+        reader.blobs.remove(reader.requests[&n]["list"][0].as_str().unwrap());
+        assert!(reader.body(n).is_none());
+        assert!(!reader.check(n));
+        assert_eq!(reader.mismatches(), [n]);
+    }
+
+    #[test]
+    fn verification_matches_full_reconstruction_for_retries_edits_and_moving_cache_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = Trace::new(dir.path());
+        let mut body = json!({
+            "nested":{"messages":"<items>"},
+            "messages":[],
+            "other":[{"messages":"<items>"}],
+            "text":"🌏\t\n\""
+        });
+        trace.request(body.as_object().unwrap(), "messages", 1, &[]);
+        for n in 0..15 {
+            if n == 6 {
+                body["text"] = json!("new frame after the array");
+            }
+            if n == 9 {
+                body["messages"].as_array_mut().unwrap().truncate(2);
+            }
+            let item = json!({"content":[{"text":format!("{}💬", n % 3)}]});
+            body["messages"].as_array_mut().unwrap().push(item);
+            for _ in 0..2 {
+                trace.request(body.as_object().unwrap(), "messages", 1, &[n % 2, n % 4]);
+            }
+        }
+        let mut r = Reader::new(dir.path());
+        assert!(r.mismatches().is_empty());
+        r.requests.get_mut(&5).unwrap()["sha"] = json!("damaged");
+        r.requests.get_mut(&6).unwrap()["frame"] = json!("missing");
+        r.requests.get_mut(&11).unwrap()["cache_points"] = json!([]);
+        let bad: Vec<_> = r.requests.keys().copied().filter(|&n| !r.check(n)).collect();
+        assert_eq!(bad, [5, 6, 11]);
+        assert_eq!(r.mismatches(), bad);
     }
 
     #[test]

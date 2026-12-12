@@ -192,3 +192,28 @@ fn a_check_without_a_real_tool_result_is_not_successful() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("Some checks failed."));
 }
+
+#[test]
+fn an_incomplete_request_fails_verification_without_overwriting_a_saved_export() {
+    let home = Home::new();
+    home.write("sessions/demo/session.json", "{}");
+    let trace_dir = home.home.join("trace/demo");
+    let mut trace = freehand::runtime::calltrace::Trace::new(&trace_dir);
+    let body = json!({"messages":[{"role":"user","content":[{"text":"hello"}]}],"model":"local"});
+    trace.request(body.as_object().unwrap(), "messages", 1, &[]);
+    trace.request(body.as_object().unwrap(), "messages", 1, &[0]);
+    let args = ["trace", "demo", "--verify"];
+    assert_eq!(home.run(&args), "2 of 2 requests rebuild exactly as sent\n");
+
+    let blobs = trace_dir.join("blobs.jsonl");
+    let data = fs::read_to_string(&blobs).unwrap();
+    fs::write(blobs, data.split_once('\n').unwrap().1).unwrap();
+    let failed = home.command().args(args).output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(stdout(&failed), "0 of 2 requests rebuild exactly as sent; these do not: 1, 2\n");
+    let path = home.write("saved.json", "previous");
+    let request = home.command().args(["trace", "demo", "--request", "2", "-o"]).arg(&path).output().unwrap();
+    assert_eq!(request.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&request.stderr).contains("trace is incomplete"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "previous");
+}

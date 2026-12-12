@@ -1431,7 +1431,11 @@ fn cmd_trace(id: Option<String>, request: Option<i64>, verify: bool, output: Opt
     }
     if let Some(n) = request {
         let Some(body) = r.body(n) else {
-            eprintln!("No request {n}; this session has 1 to {}.", r.requests.keys().max().unwrap());
+            if r.requests.contains_key(&n) {
+                eprintln!("Request {n} cannot be rebuilt because its trace is incomplete.");
+            } else {
+                eprintln!("No request {n}; this session has 1 to {}.", r.requests.keys().max().unwrap());
+            }
             return 1;
         };
         let text = crate::pyjson::to_string(&body, crate::pyjson::FILE) + "\n";
@@ -1452,7 +1456,7 @@ fn cmd_trace(id: Option<String>, request: Option<i64>, verify: bool, output: Opt
         return 0;
     }
     if verify {
-        let bad: Vec<String> = r.requests.keys().filter(|n| !r.check(**n)).map(|n| n.to_string()).collect();
+        let bad: Vec<String> = r.mismatches().iter().map(i64::to_string).collect();
         let tail = if bad.is_empty() { String::new() } else { format!("; these do not: {}", bad.join(", ")) };
         println!("{} of {} requests rebuild exactly as sent{tail}", r.requests.len() - bad.len(), r.requests.len());
         return if bad.is_empty() { 0 } else { 1 };
