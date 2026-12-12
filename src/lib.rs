@@ -1,8 +1,10 @@
 //! Freehand: an agent harness with one ReAct loop and one bash tool. A Rust port of the Python Freehand.
 #![recursion_limit = "256"]
 
+mod acp;
 pub mod chat;
 pub mod cli;
+mod control;
 pub mod conversation;
 pub mod export;
 #[cfg(feature = "gui")]

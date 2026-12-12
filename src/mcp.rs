@@ -119,11 +119,11 @@ impl Client {
             let proxy = proxy::Proxy::new(name, spec, t, &cancel)?;
             return Ok(Self { transport: transport::Transport::Proxy(proxy), n: 0, timeout: t, cancel });
         }
-        Self::direct(spec, t, cancel)
+        Self::direct(spec, t, cancel, true)
     }
 
-    fn direct(spec: &Value, t: Duration, cancel: Cancel) -> Result<Self> {
-        let mut client = Self { transport: transport::Transport::open(spec)?, n: 0, timeout: t, cancel };
+    pub(crate) fn direct(spec: &Value, t: Duration, cancel: Cancel, own_group: bool) -> Result<Self> {
+        let mut client = Self { transport: transport::Transport::open(spec, own_group)?, n: 0, timeout: t, cancel };
         let hello = client.request(
             "initialize",
             json!({"protocolVersion":PROTOCOL,"capabilities":{},

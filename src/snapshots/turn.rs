@@ -34,11 +34,18 @@ impl Checkpoint {
     }
 
     pub fn finish(self, agent: &mut Agent) {
+        self.finish_with(agent, |_, _, _| {});
+    }
+
+    pub(crate) fn finish_with(self, agent: &mut Agent, report: impl FnOnce(&mut Agent, &str, &str)) {
         agent.tools_gate = None;
         if let Ok(Some(id)) = self.ready.join() {
-            if let Err(e) = self.snapshots.finish(&id) {
-                let mut state = self.snapshots.state.lock().unwrap();
-                state.disabled = Some(format!("undo is off until the next checkpoint succeeds: {e}"));
+            match self.snapshots.finish(&id) {
+                Ok(end) => report(agent, &id, &end),
+                Err(e) => {
+                    let mut state = self.snapshots.state.lock().unwrap();
+                    state.disabled = Some(format!("undo is off until the next checkpoint succeeds: {e}"));
+                }
             }
         }
     }

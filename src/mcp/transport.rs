@@ -26,11 +26,11 @@ fn left(end: Instant, timeout: Duration, cancel: &Cancel) -> Result<Duration> {
 }
 
 impl Transport {
-    pub fn open(spec: &Value) -> Result<Self> {
+    pub fn open(spec: &Value, own_group: bool) -> Result<Self> {
         if truthy(spec.get("url")) {
             Ok(Self::Http(Box::new(Http::new(spec)?)))
         } else {
-            Ok(Self::Stdio(Process::start(spec)?))
+            Ok(Self::Stdio(Process::start(spec, own_group)?))
         }
     }
     pub fn set_version(&mut self, version: &str) -> Result<()> {
@@ -70,6 +70,7 @@ impl Transport {
 
 pub(super) struct Process {
     child: Child,
+    own_group: bool,
     stdin: Option<ChildStdin>,
     inbox: mpsc::Receiver<Value>,
     tail: Arc<Mutex<String>>,
@@ -97,15 +98,17 @@ fn drain_errors(mut stream: impl Read, tail: Arc<Mutex<String>>, secrets: Vec<St
 }
 
 impl Process {
-    fn start(spec: &Value) -> Result<Self> {
+    fn start(spec: &Value, own_group: bool) -> Result<Self> {
         let mut cmd = Command::new(s(spec, "command"));
         let env = fields(spec, "env");
         cmd.args(arguments(spec)).envs(&env);
         if let Some(dir) = spec["cwd"].as_str().filter(|s| !s.is_empty()) {
             cmd.current_dir(dir);
         }
+        if own_group {
+            cmd.process_group(0);
+        }
         let mut child = cmd
-            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -116,7 +119,7 @@ impl Process {
         let err = child.stderr.take().unwrap();
         let tail = Arc::new(Mutex::new(String::new()));
         let (tx, inbox) = mpsc::sync_channel(32);
-        let p = Self { child, stdin: Some(stdin), inbox, tail: tail.clone(), broken: false };
+        let p = Self { child, own_group, stdin: Some(stdin), inbox, tail: tail.clone(), broken: false };
         let fd = p.stdin.as_ref().unwrap().as_raw_fd();
         // SAFETY: fd belongs to this child's input pipe and stays open here.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
@@ -213,8 +216,12 @@ impl Drop for Process {
         while let Ok(None) = self.child.try_wait() {
             if Instant::now() >= stop {
                 // SAFETY: only signal the process group this transport created, while its leader is unreaped.
-                unsafe {
-                    libc::killpg(self.child.id() as i32, libc::SIGKILL);
+                if self.own_group {
+                    unsafe {
+                        libc::killpg(self.child.id() as i32, libc::SIGKILL);
+                    }
+                } else {
+                    let _ = self.child.kill();
                 }
                 let _ = self.child.wait();
                 break;
@@ -246,7 +253,7 @@ impl Http {
         let headers = fields(spec, "headers");
         for (k, v) in &headers {
             if k.is_empty()
-                || k.bytes().any(|c| !(c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|~".contains(&c)))
+                || k.bytes().any(|c| !(c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)))
                 || matches!(k.to_ascii_lowercase().as_str(), "content-length" | "host" | "transfer-encoding")
                 || !valid_value(v)
             {

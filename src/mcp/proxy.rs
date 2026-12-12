@@ -184,7 +184,7 @@ pub(super) fn serve(name: &str, spec: &Value, idle: Duration) -> Result<()> {
     let bound = Bound(path.clone(), ident(&path));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     server.set_nonblocking(true).map_err(io)?;
-    let mut client = Client::direct(spec, timeout(TIMEOUT)?, Cancel::default())?;
+    let mut client = Client::direct(spec, timeout(TIMEOUT)?, Cancel::default(), true)?;
     let mut last = Instant::now();
     while last.elapsed() < idle && client.transport.alive() {
         let (mut sock, _) = match server.accept() {

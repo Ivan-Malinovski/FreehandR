@@ -176,6 +176,8 @@ pub enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Connect an editor over ACP v1 on standard input and output.
+    Acp,
     /// Configure MCP servers, inspect tools or call one.
     Mcp {
         #[command(subcommand)]
@@ -191,7 +193,7 @@ pub enum Cmd {
 }
 
 const COMMANDS: &[&str] =
-    &["login", "logout", "status", "models", "sessions", "trace", "mcp", "skills", "app", "run", "help"];
+    &["login", "logout", "status", "models", "sessions", "trace", "acp", "mcp", "skills", "app", "run", "help"];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
 /// `freehand "fix the failing test"`: a first word that is not a subcommand is the session's first message. Returns
@@ -252,6 +254,9 @@ pub fn opened_as_app(exe: Option<&Path>, args: &[String]) -> bool {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
+    if argv == ["__acp_mcp__"] {
+        return crate::acp::worker();
+    }
     let (rest, first) = first_message(&argv);
     let mut full = vec!["freehand".to_string()];
     full.extend(rest);
@@ -274,6 +279,18 @@ pub fn main(argv: Vec<String>) -> i32 {
         eprintln!("{e}"); // going on would mean the defaults, and writing over the file
         return 2;
     }
+    let mut overrides = Map::new();
+    for (k, v) in [
+        ("model", &args.model),
+        ("reasoning_effort", &args.effort),
+        ("provider", &args.provider),
+        ("api_base", &args.api_base),
+        ("api_key_env", &args.api_key_env),
+    ] {
+        if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+            overrides.insert(k.into(), json!(v));
+        }
+    }
     if let Some(cmd) = args.command.take() {
         return match cmd {
             Cmd::Login { service, key_env, default, region, resource, deployment, new_account, port, no_browser } => {
@@ -292,6 +309,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 cmd_sessions(&action, id, all, limit, output, html, yes)
             }
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
+            Cmd::Acp => crate::acp::run(overrides),
             Cmd::Mcp { action } => crate::mcp::run(action),
             Cmd::Skills => cmd_skills(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
@@ -299,18 +317,6 @@ pub fn main(argv: Vec<String>) -> i32 {
         };
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut overrides = Map::new();
-    for (k, v) in [
-        ("model", &args.model),
-        ("reasoning_effort", &args.effort),
-        ("provider", &args.provider),
-        ("api_base", &args.api_base),
-        ("api_key_env", &args.api_key_env),
-    ] {
-        if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
-            overrides.insert(k.into(), json!(v));
-        }
-    }
     if args.provider.as_deref() == Some(CHAT) && !(args.api_base.is_some() && args.model.is_some()) {
         eprintln!(
             "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 \

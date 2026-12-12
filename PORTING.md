@@ -77,6 +77,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
 | `src/freehand/modelmetadata.py`, `model-metadata.json` | [catalog](src/modelmetadata.rs), [bundled data](assets/model-metadata.json), [discovery](src/models.rs), [picker](src/repl/models.rs) |
 | `src/freehand/hooks.py`, `usercommands.py` | [lifecycle hooks](src/hooks.rs), [slash commands](src/usercommands.rs) |
+| `src/freehand/acp.py`, `acp_mcp.py`, `control.py` | [ACP](src/acp.rs), [frames](src/acp/wire.rs), [content and replay](src/acp/content.rs), [private connections](src/acp/broker.rs), [sessions](src/control.rs), [events](src/control/events.rs) |
 | `src/freehand/mcp.py` | [client and results](src/mcp.rs), [stdio and HTTP](src/mcp/transport.rs), [persistent proxy](src/mcp/proxy.rs), [commands](src/mcp/command.rs), [terminal](src/repl/mcp.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
@@ -103,10 +104,11 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Model capabilities, reasoning effort per service, saved model lists, `models --sync` | ported, with the upstream catalog bundled for offline use |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Resume replay, /copy and /copy code, /diff, /undo, Esc Esc rewind | ported, including recovery after an explicit overwrite |
-| Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal and native app sessions |
+| Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal, native app and ACP sessions |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
+| ACP v1 (`freehand acp`) | Concurrent editor sessions over stdio, streaming and cancellation, load and replay, embedded context, images, private stdio and HTTP MCP brokers. Only names and the socket location persist. |
 | MCP add/list/remove, paginated tools and calls, media results, stdio and Streamable HTTP, opt-in persistent process | ported. The model is told only the server names and how to reach the CLI through Bash. |
 | Self-contained HTML session export, Markdown export | /export defaults to HTML, the CLI uses --html or an .html or .htm filename. Inline images are limited to 8 MB each. |
 | Terminal palettes, OSC 11 background detection, saved context bar, grouped /help and /skills, Vim input | [theme](src/theme.rs), [appearance](src/tui/appearance.rs), [normal mode](src/tui/vim.rs) |
@@ -122,7 +124,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
-| `freehand web`, `acp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `stats.py` | |
+| `freehand web`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
 | Isolated HTML file preview | `html_preview.py` | The browser file viewer is separate from HTML export |

@@ -1,0 +1,102 @@
+//! A live session and the events shared by the editor and browser interfaces. Each submission owns the
+//! agent and releases its session lock only after recording both ends of the checkpoint.
+mod events;
+use crate::runtime::{
+    agent::{Agent, TurnError},
+    images::image_part,
+};
+use crate::snapshots::{Checkpoint, Snapshots};
+use crate::{hooks, inputs, mcp, session, util};
+pub(crate) use events::{history, OUTPUT_MAX};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) type Listener = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) type Images = Vec<(String, Vec<u8>)>;
+pub(crate) const IMAGES_MAX: usize = 8;
+
+pub(crate) struct Session {
+    pub agent: Agent,
+    pub cwd: PathBuf,
+    pub snaps: Snapshots,
+    pub fresh: bool,
+    pub names: Option<Vec<String>>,
+    pub refresh: bool,
+}
+
+impl Session {
+    pub fn new(dir: &Path, cwd: &Path) -> Result<Self, String> {
+        let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
+        agent.log_to_stderr = false;
+        hooks::attach(&mut agent, cwd);
+        let fresh = !agent.start()? || agent.items.is_empty();
+        let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);
+        let snaps = Snapshots::new(dir, work);
+        Ok(Self { agent, cwd: cwd.into(), snaps, fresh, names: None, refresh: false })
+    }
+
+    fn context(&self) -> String {
+        if self.fresh && self.agent.items.is_empty() {
+            let project = self.agent.cfg.get("project_instructions") != Some(&Value::Bool(false));
+            return match &self.names {
+                Some(names) => session::context_with_servers(&self.cwd, 40000, project, names),
+                None => session::context_block(&self.cwd, 40000, project),
+            };
+        }
+        if self.refresh {
+            let note = match &self.names {
+                Some(names) if !names.is_empty() => mcp::note(names, &format!("{} mcp", session::own_command())),
+                _ => "No MCP servers.".into(),
+            };
+            return format!(
+                "<context>\nMCP connections have been refreshed for this session. \
+                The current server list replaces the earlier list.\n{note}\n</context>\n\n"
+            );
+        }
+        String::new()
+    }
+
+    pub fn turn(&mut self, asked: &str, images: Images, emit: Listener) -> Result<(String, String), TurnError> {
+        self.agent.sync();
+        let asked = if asked.trim().is_empty() { "(see the image)" } else { asked.trim() };
+        let text = self.context() + asked;
+        let parts = images.iter().filter_map(|(_, bytes)| image_part(bytes)).collect();
+        let begin = Instant::now();
+        self.agent.observer = Some(events::observer(self.agent.h.clone(), emit.clone()));
+        let result = self.agent.submit_guarded(
+            &text,
+            parts,
+            false,
+            Agent::interrupted_with_reply,
+            |agent| {
+                for (_, bytes) in &images {
+                    inputs::store_image(&agent.h, bytes)?;
+                }
+                Checkpoint::begin(agent, self.snaps.clone(), asked)
+            },
+            |checkpoint, agent| {
+                checkpoint.finish_with(agent, |agent, id, end| {
+                    if let Ok(diff) = self.snaps.diff(id, Some(end), 0, &[]) {
+                        if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
+                            let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
+                            agent.journal("changes", record.clone());
+                            record["type"] = json!("changes");
+                            emit(record);
+                        }
+                    }
+                });
+            },
+        );
+        self.agent.observer = None;
+        if self.agent.submitted {
+            self.fresh = false;
+            self.refresh = false;
+        }
+        if let Ok((status, _)) = &result {
+            hooks::post_turn(&self.agent.h, &self.cwd, status, util::round(begin.elapsed().as_secs_f64(), 1));
+        }
+        result
+    }
+}
