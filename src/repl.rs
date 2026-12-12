@@ -5,6 +5,7 @@
 
 mod clipboard;
 mod recovery;
+mod sessions;
 mod setup;
 
 use crate::cli::{watch_interrupts, Cli};
@@ -170,6 +171,7 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
             return 1;
         }
     };
+    app.overrides = overrides.clone();
     if resumed {
         let bound: Vec<&str> =
             ["provider", "api_base", "api_key_env"].into_iter().filter(|k| overrides.contains_key(*k)).collect();
@@ -194,6 +196,7 @@ pub struct Repl {
     pub snapshots: Snapshots,
     snap_warned: bool,
     hidden_steps: usize,
+    overrides: Map<String, Value>,
     renderer: Arc<Mutex<Renderer>>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
@@ -257,6 +260,13 @@ impl Staging {
             st.usage = data.as_object().cloned();
             st.estimate = None;
             return true;
+        }
+        if matches!(kind, "tool_start" | "transcript_edit") {
+            let key = if kind == "tool_start" { "tool_calls" } else { "transcript_edits" };
+            if let Some(meta) = &mut st.usage {
+                let count = meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+                meta.insert(key.into(), json!(count + 1));
+            }
         }
         if kind == "transcript_edit" {
             let num = |k: &str| data.get(k).and_then(Value::as_f64);
@@ -395,6 +405,7 @@ impl Repl {
         let mut log = Renderer::stdout();
         // the interactive session: reasoning stays out of the log unless /thinking full is set
         log.live = true;
+        log.thinking = thinking_setting();
         Repl::open_with(dir, cwd, Arc::new(Mutex::new(log)), Arc::default(), Arc::default())
     }
 
@@ -444,6 +455,7 @@ impl Repl {
             snapshots,
             snap_warned: false,
             hidden_steps: 0,
+            overrides: Map::new(),
         })
     }
 
@@ -456,10 +468,10 @@ impl Repl {
     }
 
     fn banner(&mut self) {
-        self.draw_conversation(true, false)
+        self.draw_conversation(true, false, false)
     }
 
-    fn draw_conversation(&mut self, resumed: bool, every: bool) {
+    fn draw_conversation(&mut self, resumed: bool, every: bool, redraw: bool) {
         let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
         let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
@@ -484,7 +496,7 @@ impl Repl {
             *r = Renderer::screen(log.clone());
             r.thinking = thinking;
             log.clear();
-            if !resumed {
+            if redraw {
                 log.write("\n")
             }
         }
@@ -539,8 +551,12 @@ impl Repl {
                 self.shell(rest);
             } else if is_command(&line) {
                 self.renderer.lock().unwrap().command(text);
+                let previous = self.dir.clone();
                 match self.command(text) {
                     Flow::Quit => break,
+                    Flow::Go if previous != self.dir => {
+                        input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg))
+                    }
                     Flow::Go => {}
                 }
             } else {
@@ -716,20 +732,6 @@ impl Repl {
         }
     }
 
-    /// Go on in the session in *d*, on the same screen: what was printed stays, the new session's welcome follows.
-    fn switch_to(&mut self, d: PathBuf) {
-        match Repl::open_with(&d, &self.cwd, self.renderer.clone(), self.queued.clone(), self.stage.clone()) {
-            Ok(mut new) => {
-                new.log = self.log.take();
-                *self = new;
-                *self.stage.lock() = Stage::default();
-                watch_interrupts(&self.agent.shared);
-                self.banner();
-            }
-            Err(e) => self.renderer.lock().unwrap().error(&e),
-        }
-    }
-
     /// Ask in the terminal, leaving the full screen for the question when the session is on it.
     fn ask<T>(&self, f: impl FnOnce() -> T) -> T {
         if self.log.is_some() {
@@ -748,55 +750,26 @@ impl Repl {
                 self.login();
             }
             "/logout" => self.logout(),
-            "/new" | "/clear" => {
-                if session::trust(&self.cwd).is_none() && self.ask(|| ask_trust(&self.cwd)).is_none() {
-                    return Flow::Go;
-                }
-                match session::create(Some(&self.cwd), true, &Map::new(), true) {
-                    Ok(d) => self.switch_to(d),
-                    Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
-                }
-            }
+            "/new" | "/clear" => self.new_session(),
+            "/resume" if self.log.is_some() && arg.is_empty() => self.session_picker(),
             "/resume" => {
-                let (r, full) = (self.renderer.clone(), self.log.is_some());
-                // on the full screen in the log; else on stderr, as before it, leaving stdout to the session's text
-                let mut say = |m: &str| if full { r.lock().unwrap().dim(m) } else { eprintln!("{m}") };
-                let wanted = Some(arg).filter(|a| !a.is_empty());
-                if let Some(d) = pick_session(&self.cwd, wanted, false, full, &mut say) {
+                let mut say = |m: &str| if self.log.is_some() { self.report(m, "dim") } else { eprintln!("{m}") };
+                if let Some(d) = pick_session(&self.cwd, Some(arg), false, false, &mut say) {
                     self.switch_to(d);
                 }
             }
-            "/fork" | "/branch" => match session::fork(&self.dir) {
-                Ok(d) => {
-                    self.say(&format!("Forked into {}.", d.file_name().unwrap().to_string_lossy()));
-                    self.switch_to(d);
-                }
-                Err(e) => self.renderer.lock().unwrap().error(&e),
-            },
+            "/fork" | "/branch" => self.fork(),
             "/rename" => {
                 if arg.is_empty() {
-                    self.say("Give the title after /rename.");
+                    self.report("Usage: /rename <title>", "dim");
                 } else if let Err(e) = session::set_title(&self.dir, arg) {
                     self.renderer.lock().unwrap().error(&e.to_string());
                 } else {
-                    self.say(&format!("Renamed to {arg}."));
+                    self.report(&format!("Renamed: {arg}"), "dim");
                 }
             }
-            "/status" | "/usage" => {
-                let auth = self.agent.meta.get("auth").and_then(Value::as_str).unwrap_or("not used yet").to_string();
-                let lines = [
-                    render::status_text(&self.agent),
-                    format!(
-                        "provider {} · api {} · credential {auth}",
-                        self.agent.provider.name(),
-                        self.agent.cfg.get("api_base").and_then(Value::as_str).unwrap_or("")
-                    ),
-                    format!("session {}", self.dir.display()),
-                ];
-                for l in lines {
-                    self.say(&l);
-                }
-            }
+            "/status" => self.renderer.lock().unwrap().status(&self.agent.cfg, &self.agent.meta, &self.cwd, &self.dir),
+            "/usage" => self.renderer.lock().unwrap().usage(&self.agent.meta),
             "/model" => self.set_model(arg),
             "/effort" => match crate::chat::set_effort(&mut self.agent, &self.dir, arg) {
                 Ok(()) => self.say(&format!("Reasoning effort: {arg}.")),
@@ -805,7 +778,7 @@ impl Repl {
                     self.say(&format!("Effort is {now}. {e}"));
                 }
             },
-            "/thinking" => thinking(&mut self.renderer.lock().unwrap(), arg),
+            "/thinking" => thinking(&self.renderer, self.log.as_deref(), arg),
             "/copy" => clipboard::copy(&self.dir, self.log.as_deref(), &self.renderer, arg),
             "/diff" => self.diff(arg),
             "/undo" => self.undo(),
@@ -870,14 +843,27 @@ impl Repl {
     fn edit_context(&mut self) {
         let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
         let path = self.dir.join("transcript.json");
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path);
+        let Some(args) = shlex::split(&editor).filter(|a| !a.is_empty()) else {
+            return self.report("Invalid editor command.", "err");
+        };
+        let _lock = match self.agent.session_lock() {
+            Ok(lock) => lock,
+            Err(e) => return self.report(&e.to_string(), "err"),
+        };
+        self.agent.sync();
+        let before = std::fs::read(&path).unwrap_or_default();
+        let mut command = Command::new(&args[0]);
+        command.args(&args[1..]).arg(&path);
         let status = self.ask(|| tui::editor(&mut command));
         if let Err(e) = status {
-            self.renderer.lock().unwrap().error(&format!("cannot start {editor}: {e}"));
-            return;
+            return self.report(&format!("cannot start {editor}: {e}"), "err");
         }
-        self.agent.load_transcript_if_edited("between turns");
+        let note = if std::fs::read(&path).unwrap_or_default() == before {
+            "The context is unchanged."
+        } else {
+            "Your edits are sent with the next message (an invalid edit is reported and ignored)."
+        };
+        self.report(note, "dim");
     }
 }
 
@@ -889,15 +875,40 @@ fn help(r: &mut Renderer) {
     r.dim("  !command   run a command here and share its output with the model");
 }
 
-/// /thinking: show the reasoning summaries off, by their titles, or in full.
-fn thinking(r: &mut Renderer, arg: &str) {
-    if ["off", "titles", "full"].contains(&arg) {
-        r.thinking = arg.to_string();
-        r.dim(&format!("Reasoning summaries: {arg}."));
-    } else {
-        let now = r.thinking.clone();
-        r.dim(&format!("Reasoning summaries: {now}. Choose off, titles or full."));
+fn thinking_setting() -> String {
+    session::load_settings()
+        .get("show_thinking")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "off" | "titles" | "full"))
+        .unwrap_or("titles")
+        .into()
+}
+
+fn thinking(renderer: &Mutex<Renderer>, log: Option<&tui::ScreenLog>, arg: &str) {
+    let modes = ["titles", "full", "off"];
+    let current = renderer.lock().unwrap().thinking.clone();
+    let mut value = arg;
+    if arg.is_empty() {
+        let about = [
+            "not in the conversation (the default; -p prints one line per step)",
+            "each step's whole summary in the conversation",
+            "nothing anywhere",
+        ];
+        let rows = modes.iter().zip(about).map(|(name, about)| (name.to_string(), about.into())).collect();
+        let at = modes.iter().position(|m| *m == current).unwrap_or_default();
+        let picker = tui::Choices::new("Reasoning summaries", rows).initial(at).fixed();
+        value = log.and_then(|l| picker.pick(l)).map(|i| modes[i]).unwrap_or(&current);
     }
+    let mut r = renderer.lock().unwrap();
+    if !modes.contains(&value) {
+        r.info("use one of: titles, full, off", "err");
+        value = &current;
+    }
+    r.thinking = value.to_string();
+    if let Err(e) = session::save_setting("show_thinking", json!(value)) {
+        r.error(&e)
+    }
+    r.info(&format!("Reasoning summaries: {value} (the full text is always kept in the transcript)"), "");
 }
 
 /// /skills: the skills a new session in *cwd* is told about.
@@ -1028,7 +1039,8 @@ struct Live {
 impl Live {
     fn run(mut repl: Repl, first: Option<String>) -> i32 {
         let log = Arc::new(tui::ScreenLog::default());
-        let r = Renderer::screen(log.clone());
+        let mut r = Renderer::screen(log.clone());
+        r.thinking = thinking_setting();
         *repl.renderer.lock().unwrap() = r;
         repl.log = Some(log.clone());
         let mut screen = match tui::FullScreen::enter() {
@@ -1100,7 +1112,7 @@ impl Live {
             }
             if key == tui::Key::Expand {
                 if let Some(repl) = self.repl.as_mut().filter(|r| r.hidden_steps > 0) {
-                    repl.draw_conversation(false, true);
+                    repl.draw_conversation(false, true, true);
                 }
             }
             if self.input.navigate(&key, &self.log, Instant::now()) {
@@ -1276,8 +1288,7 @@ impl Live {
                     let before = repl.dir.clone();
                     let flow = repl.command(text);
                     if repl.dir != before {
-                        self.input.drafts = Default::default();
-                        self.input.image_limit = image_limit(&repl.agent.cfg);
+                        self.input = tui::Input::project(&repl.cwd, HELP, image_limit(&repl.agent.cfg));
                     }
                     flow
                 }
@@ -1315,12 +1326,26 @@ impl Live {
     }
 
     /// A command typed while the model works (Python's `BUSY_OK`): those that need nothing of the session run, the
-    /// others go back in the input, where Enter runs them once the model is done. /status and /usage wait too: the
-    /// worker has the session's numbers.
+    /// others go back in the input, where Enter runs them once the model is done.
     fn command_meanwhile(&mut self, text: &str) -> Flow {
         let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
         let name = canonical(name);
         let Some(t) = &self.turn else { return Flow::Go };
+        if matches!(name, "/status" | "/usage") {
+            let usage = self.stage.lock().usage.clone();
+            let meta = usage.as_ref().unwrap_or(&t.was.meta);
+            let mut r = self.renderer.lock().unwrap();
+            if name == "/status" {
+                r.status(&t.was.cfg, meta, &t.was.cwd, &t.was.dir)
+            } else {
+                r.usage(meta)
+            }
+            return Flow::Go;
+        }
+        if name == "/thinking" {
+            thinking(&self.renderer, Some(&self.log), arg);
+            return Flow::Go;
+        }
         if name == "/copy" {
             clipboard::copy(&t.was.dir, Some(&self.log), &self.renderer, arg);
             return Flow::Go;
@@ -1333,7 +1358,7 @@ impl Live {
         match name {
             "/quit" => return Flow::Quit,
             "/help" => help(&mut r),
-            "/thinking" => thinking(&mut r, arg),
+
             "/skills" => skills(&mut r, &t.was.cwd, t.was.trusted),
             _ if HELP.iter().any(|(c, _)| *c == name) => {
                 r.info(

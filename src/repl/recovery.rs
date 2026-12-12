@@ -278,7 +278,7 @@ impl Repl {
                     the files kept the changes made after it: {listing}."
                 ));
             }
-            self.draw_conversation(false, false);
+            self.draw_conversation(false, false, true);
             if let Err(e) = saved {
                 self.report(&format!("Could not update the message index: {e}"), "err")
             }

@@ -580,6 +580,12 @@ fn the_footer_shows_current_usage_before_a_turn_ends() {
     p.wait_for("Thinking", 1);
     std::thread::sleep(Duration::from_millis(250));
     assert!(plain(&p.raw()).contains("context ━"), "context usage missing while waiting for the reply");
+    p.send("/usage\r");
+    p.wait_for("This session: 1 model call · in 1,000 (20% cached) · out 50", 1);
+    p.send("/status\r");
+    p.wait_for("model calls 1 · tool calls 1 · context edits 0", 1);
+    p.wait_for("OPENAI_API_KEY in the environment", 1);
+    assert!(!plain(&p.raw()).contains(KEY));
     release.send(()).unwrap();
     p.wait_input("Worked for", "Ask anything");
     p.send("\x04");
@@ -865,4 +871,58 @@ fn resume_draws_the_conversation_and_omits_rewound_messages() {
     let shown = plain(&pty.raw());
     let replay = shown.rsplit_once("/resume").unwrap().1;
     assert!(replay.contains("remembered") && replay.contains("question") && !replay.contains("deleted line"));
+}
+
+#[test]
+fn session_picker_renames_and_returns_to_an_earlier_session_without_leaving_the_screen() {
+    let fake = serve(vec![responses_text("my first reply")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("first\r");
+    p.wait_input("Worked for", "Ask anything");
+    let original = p.session_dir();
+    p.send("/new\r");
+    wait_until(
+        || {
+            std::fs::read_dir(p.freehand_home.join("sessions"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().join(".state").is_dir())
+                .count()
+                == 2
+        },
+        "second session",
+        &p,
+    );
+    p.send("/resume\r");
+    p.wait_for("ctrl+r rename", 1);
+    p.send("\x12");
+    p.wait_for("Rename the session", 1);
+    p.send("\x15renamed from menu\r");
+    wait_until(|| freehand::session::info(&original).unwrap().title == "renamed from menu", "new name", &p);
+    p.send("\x04");
+    p.wait_for("No, keep it", 1);
+    p.send("\r");
+    p.wait_for("ctrl+r rename", 3);
+    p.send("\r");
+    p.wait_for("Resumed · 1 model calls so far", 1);
+    assert_eq!(p.raw().matches("\x1b[?1049l").count(), 0);
+    assert!(original.exists());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn thinking_picker_persists_the_choice_and_undo_in_a_new_session_does_not_touch_the_previous_session() {
+    let fake = serve(vec![]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("/thinking\r");
+    p.wait_for("nothing anywhere", 1);
+    p.send("\x1b[B\r");
+    p.wait_for("Reasoning summaries: full", 1);
+    let data = freehand::util::read_json(&p.freehand_home.join("config.json")).unwrap();
+    assert_eq!(data["show_thinking"], "full");
+    p.send("/undo\r");
+    p.wait_for("Nothing to undo in this session.", 1);
+    assert!(fake.requests.lock().unwrap().is_empty());
 }

@@ -37,18 +37,42 @@ fn pad(s: &str, width: usize) -> String {
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut rows = vec![];
     let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && width_of(&line) + width_of(word) + 1 > width {
+    for mut word in text.split(' ') {
+        let mut remaining = width_of(word);
+        while remaining > width {
+            let room = width.saturating_sub(width_of(&line) + usize::from(!line.is_empty()));
+            let mut take = 0;
+            let mut cells = 0;
+            for c in word.chars() {
+                let w = super::cell(c).1;
+                if cells + w > room && (take != 0 || !line.is_empty()) {
+                    break;
+                }
+                take += c.len_utf8();
+                cells += w;
+            }
+            if !line.is_empty() && take > 0 {
+                line.push(' ')
+            }
+            line += &word[..take];
+            rows.push(std::mem::take(&mut line));
+            word = &word[take..];
+            remaining = remaining.saturating_sub(cells);
+        }
+        if !line.is_empty() && width_of(&line) + remaining + 1 > width {
             rows.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
-            line.push(' ');
+            line.push(' ')
         }
         line.push_str(word);
     }
-    rows.push(line);
+    if !line.is_empty() || rows.is_empty() {
+        rows.push(line)
+    }
     rows
 }
 
@@ -436,6 +460,13 @@ pub fn wait<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_paths_in_confirmations_remain_readable_to_the_end() {
+        assert_eq!(wrap("to /abcdefghij end", 7), vec!["to /abc", "defghij", "end"]);
+        assert_eq!(wrap("a 路径名", 4), vec!["a 路", "径名"]);
+        assert_eq!(wrap("消息", 1), vec!["消", "息"]);
+    }
+
     #[test]
     fn selecting_a_filtered_label_keeps_the_original_index_and_supports_free_text() {
         let mut p = Choices::new("model", vec![("alpha".into(), "one".into()), ("beta".into(), "two".into())])

@@ -134,9 +134,8 @@ types the same keys into both and compares the screens. Its docstring says how t
    PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
    The `@` menu suggests project files and folders, respecting Git ignores. A resize lays out the original prints again.
    Commands fold by kind and Ctrl+O shows their output. The footer follows every model response and context edit.
-   /status and /usage still wait until the end of a turn. The `/resume` list and question,
-   and the trust question that `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before;
-   Python shows its `/resume` list on the full screen.
+   /status, /usage, /copy and /diff also work while a turn runs. The full-screen /resume picker can rename or
+   trash a session, or switch to a different folder. A new session keeps the trust decision and command-line options.
    The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
    A command prefixed with !! stays local. A panic in the program
    is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.

@@ -6,6 +6,7 @@
 mod commands;
 mod diff;
 mod replay;
+mod status;
 
 use crate::markdown;
 use crate::pyjson;
@@ -1295,8 +1296,12 @@ pub fn netloc(api_base: &str) -> String {
 /// How this session signs its requests: which credential, and the service when it is not the provider's own
 /// (a gateway). Its words match /status's list of credentials, so the two never seem to disagree.
 pub fn plan_text(agent: &Agent) -> String {
+    plan_of(&agent.cfg, &agent.meta)
+}
+
+pub(crate) fn plan_of(config: &Map<String, Value>, meta: &Map<String, Value>) -> String {
     use crate::runtime::providers;
-    let cfg = |k: &str| agent.cfg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let cfg = |k: &str| config.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let provider = Some(cfg("provider")).filter(|p| !p.is_empty()).unwrap_or_else(|| providers::RESPONSES.into());
     let env = cfg("api_key_env");
     let base = cfg("api_base").trim_end_matches('/').to_string();
@@ -1326,8 +1331,8 @@ pub fn plan_text(agent: &Agent) -> String {
         let base = Some(cfg("api_base")).filter(|b| !b.is_empty()).unwrap_or_else(|| "set api_base".into());
         return format!("{base} · {}", if key.is_empty() { "no API key" } else { &key });
     }
-    let kind = agent.meta.get("auth").and_then(Value::as_str).unwrap_or("");
-    if kind == "chatgpt" || (kind.is_empty() && crate::runtime::agent::plan_signs(&agent.cfg)) {
+    let kind = meta.get("auth").and_then(Value::as_str).unwrap_or("");
+    if kind == "chatgpt" || (kind.is_empty() && crate::runtime::agent::plan_signs(config)) {
         format!("Using ChatGPT plan · Manage usage: {}", crate::runtime::auth::USAGE_URL)
     } else if !key.is_empty() {
         format!("Using {key}{via}")
