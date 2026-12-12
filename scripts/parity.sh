@@ -1,44 +1,62 @@
 #!/usr/bin/env bash
-# Compare this port with the Python Freehand on a copy of a real Freehand home. Both programs print
-# `sessions list --all`, and `sessions export` and `trace --verify` for every session, and each pair
-# of outputs must be the same bytes.
+# Compare the output and exit status of sessions list --all, sessions export and trace --verify.
 #
 #   FREEHAND_PY_BIN=../FreeHand/.venv/bin/freehand scripts/parity.sh [home to copy, default ~/.freehand]
 #
-# Each program runs on a fresh copy of one snapshot at the same path, so a session that another
-# Freehand writes meanwhile can't make them differ. The snapshot leaves out auth.json. The outputs
-# stay in a private temporary directory, named at the end. Exit status 1: at least one output differs.
-set -u
+# Each side gets a fresh copy of the same session and trace data, at the same path. Only the reports
+# remain in the private directory named at the end. Exit status 1 means a difference, 2 a setup error.
+set -eu
+shopt -s nullglob dotglob
+umask 077
 home=${1:-${FREEHAND_HOME:-$HOME/.freehand}}
 py=${FREEHAND_PY_BIN:-${FREEHAND_PY:+$FREEHAND_PY/.venv/bin/freehand}}
 rs=${FREEHAND_RS_BIN:-$(cd "$(dirname "$0")/.." && pwd)/target/release/freehand}
-[ -x "$py" ] || { echo "set FREEHAND_PY_BIN to the Python freehand (or FREEHAND_PY to its checkout)" >&2; exit 2; }
-[ -x "$rs" ] || { echo "run cargo build --release first (or set FREEHAND_RS_BIN)" >&2; exit 2; }
+[ -f "$py" ] && [ -x "$py" ] || { echo "set FREEHAND_PY_BIN or FREEHAND_PY to the Python checkout" >&2; exit 2; }
+[ -f "$rs" ] && [ -x "$rs" ] || { echo "run cargo build --release first (or set FREEHAND_RS_BIN)" >&2; exit 2; }
+[[ $py == /* ]] || py="$PWD/$py"
+[[ $rs == /* ]] || rs="$PWD/$rs"
+[ -d "$home" ] || { echo "no Freehand home to compare" >&2; exit 2; }
 tmp=${TMPDIR:-/tmp}
+[[ $tmp == /* ]] || tmp="$PWD/$tmp"
 out=$(mktemp -d "${tmp%/}/fh-parity.XXXXXX") || exit 2
-chmod 700 "$out"
-rsync -a --exclude auth.json --exclude auth.lock "$home/" "$out/snapshot/" || exit 2
-ids=$(cd "$out/snapshot/sessions" 2>/dev/null && ls -d -- */ 2>/dev/null | tr -d /)
+trap 'rm -rf "$out/run" "$out/snapshot"' EXIT
+mkdir "$out/snapshot"
+for part in sessions trace; do
+    dir="$home/$part"
+    if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+        # Recursive copy without links, devices or sockets. Other state (including sign-ins) stays outside.
+        rsync -rt --exclude auth.json --exclude auth.lock "$dir/" "$out/snapshot/$part/" || exit 2
+    fi
+done
 
-run() { # run <program> <args>...: what it prints, then its exit status
+run() {
+    local rc=0
     (cd "$out/run" && HOME="$out/run" FREEHAND_HOME="$out/run/home" NO_COLOR=1 TERM=dumb COLUMNS=200 \
-        perl -e 'alarm 120; exec @ARGV' "$@" </dev/null 2>&1; echo "[exit $?]")
+        perl -e 'alarm 120; exec @ARGV' "$@" </dev/null 2>&1) || rc=$?
+    echo "[exit $rc]"
 }
 
+# --all covers working directories. Both CLIs would still truncate the list at 30 rows by default.
+sessions=("$out/snapshot/sessions"/*/)
+n=${#sessions[@]}
 for side in py rs; do
     bin=$py; [ "$side" = rs ] && bin=$rs
-    rm -rf "$out/run" && mkdir -p "$out/run" "$out/$side/export" "$out/$side/verify"
-    cp -cR "$out/snapshot" "$out/run/home" 2>/dev/null || cp -R "$out/snapshot" "$out/run/home"
-    run "$bin" sessions list --all > "$out/$side/list.txt"
-    for id in $ids; do
-        run "$bin" sessions export "$id" > "$out/$side/export/$id.md"
-        run "$bin" trace --verify "$id" > "$out/$side/verify/$id.txt"
+    mkdir -p "$out/run" "$out/$side/export" "$out/$side/verify"
+    if ! cp -cR "$out/snapshot" "$out/run/home" 2>/dev/null; then
+        rm -rf "$out/run/home"
+        cp -R "$out/snapshot" "$out/run/home" || exit 2
+    fi
+    run "$bin" sessions list --all --limit "$n" > "$out/$side/list.txt"
+    for dir in "$out/snapshot/sessions"/*; do
+        [ -d "$dir" ] || continue
+        id=${dir##*/}
+        run "$bin" sessions export -- "$id" > "$out/$side/export/$id.md"
+        run "$bin" trace --verify -- "$id" > "$out/$side/verify/$id.txt"
     done
+    rm -rf "$out/run"
 done
-rm -rf "$out/run" "$out/snapshot"
 
 status=0
-n=$(echo $ids | wc -w | tr -d ' ')
 if cmp -s "$out/py/list.txt" "$out/rs/list.txt"; then echo "sessions list --all: same"
 else echo "sessions list --all: differs"; status=1; fi
 for kind in export verify; do
@@ -47,7 +65,7 @@ for kind in export verify; do
         if cmp -s "$f" "$out/rs/$kind/${f##*/}"; then same=$((same + 1)); else differ="$differ ${f##*/}"; fi
     done
     echo "$kind: $same of $n the same${differ:+; differ:$differ}"
-    [ -n "$differ" ] && status=1
+    [ -z "$differ" ] || status=1
 done
 echo "outputs: $out/py and $out/rs (remove the directory when done)"
 exit $status
