@@ -48,6 +48,10 @@ HELLO = "hello " * 60
 # screen once it holds still) or ("exit", name: everything left once the program ended, scrollback included).
 # A bash call that runs until the script lets it end with a ("touch", "go") step, having written two lines.
 RUNNING = "echo line1; echo line2; while [ ! -e go ]; do sleep 0.05; done; echo finished"
+# Expand the log, then extend it past the four lines of the live tail before finishing the command.
+GROWING = ("printf 'start-%s\\n' first; while [ ! -f more ]; do sleep .05; done; "
+           "printf 'middle-%s\\n' arrived; printf 'tail-%s\\n' 1 2 3 4 5 6; "
+           "for i in {1..400}; do [ -f finish ] && break; sleep .05; done")
 # A bash call that edits the session's context: transcript.json becomes one message of 60000 characters (about 15K
 # tokens), which plays the slam.
 _MESSAGE = ('{"items": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "',
@@ -79,6 +83,12 @@ SCENARIOS: dict[str, dict] = {
         ("wait", r"Ask anything"),
         ("type", "run it"), ("key", "Enter"), ("wait", r"│    line2"), ("shot", "running"),
         ("touch", "go"), ("wait", r"Worked for"), ("shot", "ran"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    "expanded": dict(size=(100, 34), key=True, replies=[[call("bash", 1, command=GROWING)], [say("done")]], steps=[
+        ("wait", r"Ask anything"), ("type", "follow output"), ("key", "Enter"), ("wait", r"start-first"),
+        ("key", "C-o"), ("wait", r"Showing every command"), ("touch", "more"), ("wait", r"middle-arrived"),
+        ("shot", "growing"), ("touch", "finish"), ("wait", r"Worked for"), ("shot", "finished"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
     # tests/test_context_window.py: test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate. The stage is

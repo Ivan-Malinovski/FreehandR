@@ -531,7 +531,9 @@ impl Renderer {
         }
         let command = args.get("command").map(py).unwrap_or_default();
         let secs = now - self.phase_t0;
-        Some((command, secs, self.live_tail(TAIL_LINES, now)))
+        let expanded = self.log.as_ref().is_some_and(|log| log.expanded());
+        let tail = if expanded { vec![] } else { self.live_tail(TAIL_LINES, now) };
+        Some((command, secs, tail))
     }
 
     /// The last lines the running command has written so far (Python's `Renderer.live_tail`): read from its output

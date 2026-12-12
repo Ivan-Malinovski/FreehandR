@@ -1407,3 +1407,32 @@ fn failed_background_discovery_is_quiet_and_the_picker_can_retry() {
     p.wait_for("recovered-list", 1);
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn control_o_follows_a_running_command_beyond_the_activity_tail() {
+    let command = "printf 'start-%s\\n' first; while [ ! -f more ]; do sleep .05; done; \
+        printf 'middle-%s\\n' newly-arrived; printf 'tail-%s\\n' 1 2 3 4 5 6; \
+        for i in {1..200}; do [ -f finish ] && break; sleep .05; done";
+    let fake = serve(vec![responses_call("growing", command), responses_text("end reply")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("follow output\r");
+    p.wait_for("start-first", 1);
+    p.send("\x0f");
+    p.wait_for("Showing every command", 1);
+    std::fs::write(p.work.join("more"), "").unwrap();
+    p.wait_for("tail-6", 1);
+    let end = Instant::now() + Duration::from_secs(4);
+    while !plain(&p.raw()).contains("middle-newly-arrived") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let live = plain(&p.raw());
+    std::fs::write(p.work.join("finish"), "").unwrap();
+    p.wait_input("Worked for", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert!(live.contains("middle-newly-arrived"), "only the four-line activity tail updated");
+    let raw = p.raw();
+    let after = plain(raw.rsplit_once("\x1b[?1049l").unwrap().1);
+    assert_eq!(after.matches("middle-newly-arrived").count(), 1, "redrawing duplicated the result");
+}

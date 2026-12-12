@@ -21,6 +21,13 @@ struct Block {
     source: Source,
 }
 
+struct LiveOutput {
+    index: usize,
+    path: String,
+    checked: Instant,
+    size: u64,
+}
+
 #[derive(Default)]
 struct Log {
     lines: Vec<String>,
@@ -30,6 +37,7 @@ struct Log {
     top: usize,
     offset: usize,
     expanded: bool,
+    output: Option<LiveOutput>,
     palette: &'static str,
     query: String,
     found: Option<Pos>,
@@ -170,6 +178,14 @@ impl ScreenLog {
         }
     }
 
+    pub(crate) fn follow(&self, index: usize, path: Option<String>) {
+        self.lock().output = path.map(|path| LiveOutput { index, path, checked: Instant::now(), size: 0 });
+    }
+
+    pub(crate) fn expanded(&self) -> bool {
+        self.lock().expanded
+    }
+
     pub fn toggle_commands(&self) -> bool {
         let mut log = self.lock();
         log.expanded = !log.expanded;
@@ -190,6 +206,21 @@ impl ScreenLog {
                 log.pressed = None;
             }
             log.redraw(0, 0);
+        } else if log.expanded {
+            // Modal pickers reflow the same log. Keep the expanded block current there too.
+            let Some(output) = log.output.as_mut() else { return };
+            if output.checked.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            output.checked = Instant::now();
+            let size = std::fs::metadata(&output.path).map(|m| m.len()).unwrap_or_default();
+            if size != output.size {
+                output.size = size;
+                let index = output.index;
+                if let Some(start) = log.blocks.get(index).map(|b| b.start) {
+                    log.redraw(index, start);
+                }
+            }
         }
     }
 

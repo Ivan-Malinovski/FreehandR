@@ -26,7 +26,7 @@ impl Group {
     pub fn add(&mut self, log: Option<&ScreenLog>, args: &Value, output: Option<String>) {
         let command = clean(args["command"].as_str().unwrap_or(""));
         let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
-        self.calls.lock().unwrap().push(Call { command, result: None, timeout, output });
+        self.calls.lock().unwrap().push(Call { command, result: None, timeout, output: output.clone() });
         let Some(log) = log else { return };
         if let Some(i) = self.index {
             log.update(i);
@@ -43,6 +43,7 @@ impl Group {
                 }),
             ));
         }
+        log.follow(self.index.unwrap(), output);
     }
 
     pub fn running(&self) -> bool {
@@ -66,6 +67,7 @@ impl Group {
             c.output = None;
         }
         if let (Some(log), Some(index)) = (log, self.index) {
+            log.follow(index, None);
             log.update(index);
         }
     }
