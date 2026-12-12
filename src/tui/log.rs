@@ -2,7 +2,11 @@
 //! visit the visible rows. The worker appends prints while the input thread scrolls and searches them.
 
 use super::{paint, shown};
-use std::sync::{Mutex, MutexGuard};
+use crate::render::clean;
+use crate::rich::{cell_len, char_cells};
+use regex::Regex;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) type Layout = Box<dyn Fn(usize, bool) -> String + Send>;
 
@@ -26,6 +30,10 @@ struct Log {
     top: usize,
     offset: usize,
     expanded: bool,
+    query: String,
+    found: Option<Pos>,
+    selection: Option<Selection>,
+    pressed: Option<(Instant, Pos)>,
 }
 
 impl Log {
@@ -131,6 +139,8 @@ impl ScreenLog {
         let mut log = self.lock();
         if log.width != width {
             log.width = width.max(1);
+            log.selection = None;
+            log.pressed = None;
             log.redraw(0, 0);
         }
     }
@@ -168,13 +178,287 @@ impl ScreenLog {
         log.offset = log.offset.min(count.saturating_sub(height));
         let end = count - log.offset;
         log.top = end.saturating_sub(height);
-        let mut rows: Vec<_> = log.lines[log.top..end].iter().map(|l| shown(l)).collect();
+        let mut rows: Vec<_> = (log.top..end).map(|n| log.decorate(n)).collect();
         if log.offset > 0 {
             if let Some(row) = rows.last_mut() {
                 *row = paint("2", &format!("  ↓ {} newer lines · scroll down, PgDn or End", log.offset));
             }
         }
         rows
+    }
+}
+
+type Pos = (usize, usize);
+
+#[derive(Default)]
+struct Selection {
+    from: Pos,
+    to: Pos,
+    word: bool,
+}
+
+impl Selection {
+    fn bounds(&self) -> Option<(Pos, Pos)> {
+        if self.from == self.to && !self.word {
+            return None;
+        }
+        let end = self.from.max(self.to);
+        Some((self.from.min(self.to), (end.0, end.1 + 1)))
+    }
+}
+
+struct Row {
+    text: String,
+    start: usize,
+    end: usize,
+    join: Option<&'static str>,
+}
+
+impl Row {
+    /// Work in cells, not bytes. Older output without a copy mark can still have a thread beside it.
+    fn read(line: &str) -> Self {
+        static GUTTER: OnceLock<Regex> = OnceLock::new();
+        let gutter = GUTTER.get_or_init(|| Regex::new(r"^ (?:[├╰]─ |│ {0,2}|› )").unwrap());
+        let raw = clean(line.rsplit('\r').next().unwrap_or(line));
+        let join = match raw.trim_end().chars().next_back() {
+            Some('\u{2063}') => Some(" "),
+            Some('\u{2062}') => Some(""),
+            _ => None,
+        };
+        let text = super::strip_marks(&raw);
+        let start = match raw.rsplit_once('\u{2064}') {
+            Some((prefix, _)) => cell_len(&super::strip_marks(prefix)),
+            None => gutter.find(&text).map_or(0, |m| cell_len(m.as_str())),
+        };
+        let end = cell_len(text.trim_end());
+        Row { text, start, end, join }
+    }
+
+    fn range(&self, n: usize, (first, last): (Pos, Pos)) -> (usize, usize) {
+        let start = if n == first.0 { first.1.max(self.start) } else { self.start };
+        let end = if n == last.0 { last.1.min(self.end) } else { self.end };
+        (start, end)
+    }
+}
+
+fn cells(text: &str, start: usize, end: usize) -> String {
+    let mut col: usize = 0;
+    text.chars()
+        .filter(|&ch| {
+            let w = char_cells(ch);
+            let at = if w == 0 { col.saturating_sub(1) } else { col };
+            col += w;
+            (start..end).contains(&at)
+        })
+        .collect()
+}
+
+fn hits(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_lowercase();
+    let mut last = 0;
+    let mut col: usize = 0;
+    let width = cell_len(query);
+    lower
+        .match_indices(query)
+        .map(|(i, word)| {
+            let start = col + cell_len(&lower[last..i]);
+            last = i + word.len();
+            col = start + width;
+            (start, col)
+        })
+        .collect()
+}
+
+/// Preserve the original ANSI runs. Highlight only their visible characters, even across a colour reset.
+fn highlight(line: &str, ranges: &[(usize, usize, &str)]) -> String {
+    if ranges.is_empty() {
+        return line.into();
+    }
+    let mut out = String::new();
+    let mut col: usize = 0;
+    let mut ansi = false;
+    let mut active = "";
+    let mut original = String::new();
+    for c in line.chars() {
+        if c == '\x1b' || ansi {
+            if !ansi {
+                original.clear();
+            }
+            ansi = c != 'm';
+            original.push(c);
+            out.push(c);
+            active = "";
+            continue;
+        }
+        let width = char_cells(c);
+        let at = if width > 0 { col } else { col.saturating_sub(1) };
+        let code = ranges.iter().rev().find(|&&(a, b, _)| a <= at && at < b).map_or("", |r| r.2);
+        if code != active {
+            if !active.is_empty() {
+                out.push_str("\x1b[0m");
+                out.push_str(&original);
+            }
+            out.push_str(code);
+            active = code;
+        }
+        out.push(c);
+        col += width;
+    }
+    if !active.is_empty() {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+impl Log {
+    fn decorate(&self, n: usize) -> String {
+        let text = shown(&self.lines[n]);
+        let mut ranges = vec![];
+        if !self.query.is_empty() {
+            for (a, b) in hits(&clean(&text), &self.query) {
+                let style = if self.found == Some((n, a)) { "\x1b[1;30;43m" } else { "\x1b[7m" };
+                ranges.push((a, b, style));
+            }
+        }
+        if let Some(sel) = self.selection.as_ref().and_then(Selection::bounds) {
+            let ((first, _), (last, _)) = sel;
+            if (first..=last).contains(&n) {
+                let (a, b) = Row::read(&self.lines[n]).range(n, sel);
+                ranges.push((a, b, "\x1b[7m"));
+            }
+        }
+        if ranges.is_empty() {
+            text
+        } else {
+            highlight(&text, &ranges)
+        }
+    }
+
+    fn selected(&self) -> String {
+        static LEAD: OnceLock<Regex> = OnceLock::new();
+        let lead = LEAD.get_or_init(|| Regex::new(r"^\s*[^\w\s]*\s*").unwrap());
+        let Some(sel) = self.selection.as_ref().and_then(Selection::bounds) else { return String::new() };
+        let mut out: Vec<String> = vec![];
+        let mut join = None;
+        let mut prefix = String::new();
+        let ((first, _), (last, _)) = sel;
+        let end = self.count().min(last + 1);
+        for (n, line) in self.lines.iter().enumerate().take(end).skip(first) {
+            let row = Row::read(line);
+            let (a, b) = row.range(n, sel);
+            let piece = cells(&row.text, a, b);
+            let text = piece.trim_end();
+            if let (Some(glue), Some(last)) = (join, out.last_mut()) {
+                let part = if prefix.trim().is_empty() { text } else { text.strip_prefix(&prefix).unwrap_or(text) };
+                if !last.is_empty() {
+                    last.push_str(glue);
+                }
+                last.push_str(part.trim_start());
+            } else {
+                prefix = lead.find(text).map_or("", |m| m.as_str()).into();
+                out.push(text.into());
+            }
+            join = row.join;
+        }
+        if out.len() > 1 {
+            let indent = out
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.len() - s.trim_start_matches(' ').len())
+                .min()
+                .unwrap_or(0);
+            for s in out.iter_mut().filter(|s| !s.is_empty()) {
+                s.drain(..indent);
+            }
+        }
+        out.join("\n")
+    }
+}
+
+impl ScreenLog {
+    pub fn search(&self, query: &str, step: i32) -> (usize, usize) {
+        let mut log = self.lock();
+        log.query = query.to_lowercase();
+        let mut all = Vec::new();
+        if !query.is_empty() {
+            for (n, line) in log.lines.iter().enumerate() {
+                all.extend(hits(&clean(&shown(line)), &log.query).into_iter().map(|(a, _)| (n, a)));
+            }
+        }
+        if all.is_empty() {
+            log.found = None;
+            return (0, 0);
+        }
+        let here = log.found.unwrap_or((log.count(), 0));
+        let i = if step > 0 {
+            all.partition_point(|&at| at <= here) % all.len()
+        } else {
+            let pos = all.partition_point(|&at| at < here || step == 0 && at == here);
+            pos.checked_sub(1).unwrap_or(all.len() - 1)
+        };
+        log.found = Some(all[i]);
+        let row = (log.height / 2).saturating_sub(1);
+        log.show(all[i].0, row);
+        (i + 1, all.len())
+    }
+
+    pub fn end_search(&self) {
+        let mut log = self.lock();
+        log.query.clear();
+        log.found = None;
+    }
+
+    pub fn press(&self, row: usize, col: usize, now: Instant) {
+        static WORD: OnceLock<Regex> = OnceLock::new();
+        let mut log = self.lock();
+        let n = log.top + row;
+        if row >= log.height || n >= log.count() {
+            log.selection = None;
+            return;
+        }
+        let at = (n, col);
+        let previous = log.pressed.replace((now, at));
+        let mut sel = Selection { from: at, to: at, word: false };
+        if previous.is_some_and(|(time, p)| p == at && now.duration_since(time) < Duration::from_millis(400)) {
+            let word = WORD.get_or_init(|| Regex::new(r"[\w./~:@%+=-]+").unwrap());
+            let text = Row::read(&log.lines[n]).text;
+            for m in word.find_iter(&text) {
+                let start = cell_len(&text[..m.start()]);
+                let end = start + cell_len(m.as_str());
+                if (start..end).contains(&col) {
+                    sel = Selection { from: (n, start), to: (n, end - 1), word: true };
+                    break;
+                }
+            }
+        }
+        log.selection = Some(sel);
+    }
+
+    pub fn drag(&self, row: usize, col: usize) {
+        let mut log = self.lock();
+        if log.selection.is_none() {
+            return;
+        }
+        let last = log.height.saturating_sub(1);
+        if row == 0 && log.top > 0 {
+            log.offset += 1;
+        } else if row >= last {
+            log.offset = log.offset.saturating_sub(1);
+        }
+        let to = (log.top + row.min(last), col);
+        if let Some(sel) = &mut log.selection {
+            sel.to = to;
+            sel.word = false;
+        }
+    }
+
+    pub fn release(&self) -> String {
+        let mut log = self.lock();
+        let text = log.selected();
+        if text.is_empty() {
+            log.selection = None;
+        }
+        text
     }
 }
 
@@ -249,5 +533,62 @@ mod rendering {
         log.reflow(80);
         assert_eq!(log.lines(), original);
         assert!(!crate::tui::scrollback(&log.lines(), 100).contains(['\u{2062}', '\u{2063}', '\u{2064}']));
+    }
+}
+
+#[cfg(test)]
+mod navigation {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn search_starts_at_the_end_cycles_both_ways_and_keeps_the_last_view() {
+        let log = ScreenLog::default();
+        log.write("你one\nfirst\nmiddle\nlast\nONE plus one\nmore\n");
+        log.view(3);
+        assert_eq!(log.search("one", 0), (3, 3));
+        assert_eq!(log.search("one", -1), (2, 3));
+        assert_eq!(log.search("One", 0), (2, 3));
+        assert_eq!(log.search("one", -1), (1, 3));
+        assert_eq!(log.lock().found, Some((0, 2)));
+        assert!(log.view(3)[0].contains("\x1b["));
+        assert_eq!(log.search("one", -1), (3, 3));
+        assert_eq!(log.search("one", 1), (1, 3));
+        log.end_search();
+        assert_eq!(log.view(3)[0], "你one");
+        assert_eq!(log.search("absent", 0), (0, 0));
+    }
+
+    #[test]
+    fn copy_joins_soft_wraps_but_keeps_explicit_newlines_and_omits_the_thread() {
+        use crate::render::Renderer;
+        use std::sync::Arc;
+        let log = Arc::new(ScreenLog::default());
+        log.reflow(19);
+        let mut r = Renderer::screen(log.clone());
+        let text = "alpha 界面 hello extraordinarilylongword after\n  indented text";
+        r.user(text, &[]);
+        let rows = log.view(20);
+        assert!(rows.len() > 2);
+        log.press(rows.len() - 1, 18, Instant::now());
+        log.drag(0, 0);
+        assert_eq!(log.release(), text);
+        assert!(log.view(20)[0].contains("\x1b[7m"));
+        log.reflow(22);
+        assert!(log.release().is_empty());
+    }
+
+    #[test]
+    fn double_click_copies_a_path_and_a_single_click_copies_nothing() {
+        let log = ScreenLog::default();
+        log.write(" ├─ look at \x1b[1m~/folder/abc.rs:22\x1b[0m here\n");
+        log.view(5);
+        let now = Instant::now();
+        log.press(0, 13, now);
+        assert_eq!(log.release(), "");
+        log.press(0, 13, now);
+        assert_eq!(log.release(), "~/folder/abc.rs:22");
+        log.press(0, 99, now);
+        assert_eq!(log.release(), "");
     }
 }

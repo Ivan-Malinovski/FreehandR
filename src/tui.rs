@@ -53,6 +53,8 @@ const NEEDS_ARG: &[&str] = &["/rename"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Key {
+    Mouse(event::MouseEvent),
+    Find,
     PageUp,
     PageDown,
     PreviousMessage,
@@ -86,6 +88,7 @@ pub fn key_of(ev: &Event) -> Option<Key> {
         Event::Key(k) if k.kind != KeyEventKind::Release => k,
         Event::Paste(s) => return Some(Key::Paste(s.replace("\r\n", "\n").replace('\r', "\n"))),
         Event::Resize(..) => return Some(Key::Redraw),
+        Event::Mouse(m) if m.kind != event::MouseEventKind::Moved => return Some(Key::Mouse(*m)),
         _ => return None,
     };
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -97,7 +100,7 @@ pub fn key_of(ev: &Event) -> Option<Key> {
             'a' => Key::Home,
             'e' => Key::End,
             'b' => Key::Left,
-            'f' => Key::Right,
+            'f' => Key::Find,
             'p' => Key::Up,
             'n' => Key::Down,
             'h' => Key::Backspace,
@@ -173,6 +176,7 @@ pub struct Input {
     /// The footer's bar: one of `meter::KINDS` (Python's `context_bar` setting).
     pub bar_kind: &'static str,
     last_ctrl_d: Option<Instant>,
+    find: Option<Box<navigation::Find>>,
 }
 
 impl Input {
@@ -195,6 +199,7 @@ impl Input {
             slam: None,
             bar_kind: "wide",
             last_ctrl_d: None,
+            find: None,
         }
     }
 
@@ -244,7 +249,7 @@ impl Input {
     }
 
     pub fn menu_visible(&self) -> bool {
-        !self.menu_closed && !self.menu().is_empty()
+        self.find.is_none() && !self.menu_closed && !self.menu().is_empty()
     }
 
     /// The marked command in place of what was typed before the cursor.
@@ -478,7 +483,8 @@ impl Input {
                 }
             }
             Key::PageUp | Key::PageDown | Key::PreviousMessage | Key::NextMessage => {}
-            Key::Esc | Key::Redraw | Key::Tab => {}
+            Key::Find => self.flash("Search works on the full screen", Duration::from_secs(2), now),
+            Key::Mouse(_) | Key::Esc | Key::Redraw | Key::Tab => {}
         }
         Outcome::Edit
     }
@@ -772,7 +778,9 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let rule = paint("2", &"─".repeat(width));
+    let find_hint = input.find.as_ref().map(|f| f.hint());
     let (hint, flash) = match input.flash_text(now) {
+        _ if find_hint.is_some() => (find_hint.as_deref().unwrap(), false),
         Some(f) => (f, true),
         None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
     };
@@ -794,7 +802,12 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     let top = rows.len();
     let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
     let prompt = paint("36;1", "› ");
-    if input.text.is_empty() {
+    let mut cursor = (top + crow, 2 + ccol);
+    if let Some(find) = &input.find {
+        let (line, col) = find.row(width);
+        cursor = (top, col);
+        rows.push(line);
+    } else if input.text.is_empty() {
         let placeholder = if input.busy { BUSY_PLACEHOLDER } else { PLACEHOLDER };
         rows.push(prompt.clone() + &paint("2", &fit(placeholder, width - 3)));
     } else {
@@ -802,7 +815,6 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
             rows.push(if i == 0 { prompt.clone() } else { "  ".into() } + line);
         }
     }
-    let cursor = (top + crow, 2 + ccol);
     rows.push(rule);
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
@@ -1357,6 +1369,21 @@ pub const SCROLLBACK_LINES: usize = 5000;
 const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?2004h";
 const LEAVE: &str = "\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h";
 
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1003l";
+static MOUSE: AtomicBool = AtomicBool::new(false);
+
+pub fn mouse_enabled() -> bool {
+    MOUSE.load(Ordering::SeqCst)
+}
+
+pub fn mouse(enabled: bool) {
+    MOUSE.store(enabled, Ordering::SeqCst);
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(if enabled { MOUSE_ON } else { MOUSE_OFF }.as_bytes());
+    let _ = out.flush();
+}
+
 /// Something was drawn on the full screen past its painter (a picker, an editor, a command's echo): the next draw
 /// starts over.
 static DRAWN_OVER: AtomicBool = AtomicBool::new(false);
@@ -1366,6 +1393,7 @@ pub fn drawn_over() {
 }
 
 mod log;
+mod navigation;
 pub use log::ScreenLog;
 
 /// The renderer's output on the full screen: what it writes goes into the log. A character split between two
@@ -1492,9 +1520,8 @@ fn clip(row: &str, width: usize) -> String {
 }
 
 /// The terminal on one fixed full screen for the whole session, as the Python Freehand runs it: the alternate screen
-/// (entered once and left once, at the end), raw mode, no line wrap, bracketed paste. The mouse stays the
-/// terminal's, so its own selection works. Each draw writes only the rows that changed. Dropping it gives the
-/// terminal back as it was.
+/// (entered once and left once, at the end), raw mode, no line wrap, bracketed paste and optional mouse capture.
+/// Each draw writes only the rows that changed. Dropping it gives the terminal back as it was.
 pub struct FullScreen {
     out: io::Stdout,
     /// The rows as last drawn, at `size`; a new size draws them all again.
@@ -1575,7 +1602,7 @@ impl FullScreen {
 impl Drop for FullScreen {
     fn drop(&mut self) {
         if self.own {
-            let _ = write!(self.out, "\x1b[0m{LEAVE}");
+            let _ = write!(self.out, "\x1b[0m{MOUSE_OFF}{LEAVE}");
             let _ = self.out.flush();
             let _ = terminal::disable_raw_mode();
             ON_SCREEN.store(false, Ordering::SeqCst);
@@ -1616,12 +1643,13 @@ pub fn take_panics() -> Vec<String> {
 /// back once *f* returns; the screen must then be drawn again. The editor may have left the alternate screen itself.
 pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
     let mut out = io::stdout();
-    let _ = write!(out, "\x1b[0m{LEAVE}");
+    let _ = write!(out, "\x1b[0m{MOUSE_OFF}{LEAVE}");
     let _ = out.flush();
     let _ = terminal::disable_raw_mode();
     let result = f();
     let _ = terminal::enable_raw_mode();
     let _ = write!(out, "{ENTER}");
+    mouse(mouse_enabled());
     let _ = out.flush();
     drawn_over();
     result
@@ -1636,10 +1664,13 @@ pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
     impl Drop for Raw {
         fn drop(&mut self) {
             let _ = terminal::enable_raw_mode();
+            mouse(mouse_enabled());
             drawn_over(); // what was typed meanwhile was echoed
         }
     }
     let _ = terminal::disable_raw_mode();
+    let _ = io::stdout().write_all(MOUSE_OFF.as_bytes());
+    let _ = io::stdout().flush();
     let _raw = Raw;
     let _keys = NoSuspend::on(libc::STDIN_FILENO); // dropped first: the keys, then raw mode
     f()

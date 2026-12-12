@@ -31,6 +31,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/context", "open the model's editable transcript in $EDITOR"),
     ("/export", "save this session as Markdown (/export notes.md)"),
     ("/skills", "the skills a new session here is told about"),
+    ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
     ("/help", "commands and keys"),
     ("/quit", "leave (Ctrl-D or Ctrl-C twice also work)"),
 ];
@@ -906,6 +907,7 @@ impl Live {
         // A Ctrl-C reaches the process as a signal only while a command has the terminal (`!`, the editor): it stops
         // the turn then, not the program with its screen still up.
         watch_interrupts(&repl.agent.shared);
+        tui::mouse(session::load_settings().get("mouse") != Some(&Value::Bool(false)));
         log.reflow(screen.size().0);
         repl.banner();
         let history = crate::runtime::auth::home().join("history.txt");
@@ -957,21 +959,11 @@ impl Live {
                 self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE))
             };
             let Some(key) = screen.key(Some(wait))? else { continue };
-            match key {
-                tui::Key::Redraw => screen.invalidate(),
-                tui::Key::PageUp | tui::Key::PageDown if !self.input.help => {
-                    self.log.page(key == tui::Key::PageUp);
-                    continue;
-                }
-                tui::Key::End if self.log.bottom() => continue,
-                tui::Key::PreviousMessage | tui::Key::NextMessage => {
-                    let earlier = key == tui::Key::PreviousMessage;
-                    if !self.log.to_message(earlier) && earlier {
-                        self.input.flash("No earlier message of yours", Duration::from_millis(1500), Instant::now());
-                    }
-                    continue;
-                }
-                _ => {}
+            if key == tui::Key::Redraw {
+                screen.invalidate();
+            }
+            if self.input.navigate(&key, &self.log, Instant::now()) {
+                continue;
             }
             match self.input.handle(key, Instant::now()) {
                 tui::Outcome::Edit => {}
@@ -1071,6 +1063,27 @@ impl Live {
         }
         if text.starts_with('/') {
             self.renderer.lock().unwrap().command(text);
+            let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+            if name == "/mouse" {
+                let enabled = match arg.trim() {
+                    "on" => true,
+                    "off" => false,
+                    _ => !tui::mouse_enabled(),
+                };
+                tui::mouse(enabled);
+                let mut r = self.renderer.lock().unwrap();
+                if let Err(e) = session::save_setting("mouse", json!(enabled)) {
+                    r.error(&e);
+                }
+                let note = if enabled {
+                    "Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the \
+                     terminal does). /mouse turns it off."
+                } else {
+                    "Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on."
+                };
+                r.info(note, "dim");
+                return Flow::Go;
+            }
             return match self.repl.as_mut() {
                 Some(repl) => repl.command(text),
                 None => self.command_meanwhile(text),

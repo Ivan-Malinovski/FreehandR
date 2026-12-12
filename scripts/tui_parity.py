@@ -96,6 +96,14 @@ SCENARIOS: dict[str, dict] = {
         ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "search": dict(size=(110, 18), key=True, replies=[[say("\n\n".join(
+        f"Text {n} is something to find here." for n in range(14)))]], steps=[
+        ("wait", r"Ask anything"), ("type", "read it"), ("key", "Enter"), ("wait", r"Worked for"),
+        ("type", "my draft"), ("key", "C-f"), ("type", "Find"), ("shot", "match"),
+        ("key", "Enter", "n", "n", "n", "n", "n", "n"), ("shot", "older"),
+        ("key", "Escape"), ("wait", r"my draft"), ("shot", "draft"),
+        ("key", "End", "C-u", "C-d"), ("exit", "exit"),
+    ]),
     "scroll": dict(size=(86, 18), key=True, replies=[[say("\n\n".join(
         f"Row {n} has **bold words** and text to wrap at a narrower width." for n in range(1, 17)))]], steps=[
         ("wait", r"Ask anything"), ("type", "read along"), ("key", "Enter"), ("wait", r"Worked for"),

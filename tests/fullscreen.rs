@@ -518,3 +518,41 @@ fn a_headless_run_on_a_terminal_shows_what_the_model_does_on_stderr_until_it_rep
     assert!(raw.contains("\r\x1b[K\x1b[2mgpt-6.1-sol · high"), "{raw:?}");
     assert_eq!(pty.stdout(), "Done.\n");
 }
+
+#[test]
+fn mouse_reporting_can_be_disabled_and_the_choice_survives_exit() {
+    let fake = serve(vec![]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    assert_eq!(mode(&p.raw(), 1006), Some(true));
+    p.send("/mouse off\r");
+    p.wait_for("Mouse off:", 1);
+    assert_eq!(mode(&p.raw(), 1006), Some(false));
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    let cfg = freehand::util::read_json(&p.freehand_home.join("config.json")).unwrap();
+    assert_eq!(cfg["mouse"], false);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn wheel_paging_and_search_return_to_the_draft_without_sending_it() {
+    let fake = serve(vec![responses_text(&"lots of matches in this paragraph\n\n".repeat(30))]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("show me\r");
+    p.wait_input("Worked for", "Ask anything");
+    p.send("unfinished\x1b[<64;2;2M");
+    p.wait_for("3 newer lines", 1);
+    p.send("\x1b[5~");
+    p.wait_for("26 newer lines", 1);
+    p.send("\x06matches");
+    p.wait_for("30 of 30", 1);
+    p.send("\rn");
+    p.wait_for("28 of 30", 1);
+    p.send("\x03");
+    p.wait_input("28 of 30", "unfinished");
+    p.send("\x03\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
