@@ -17,22 +17,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The keys `?` lists. Only what this port does: the Python list has keys for features that are not ported.
+mod drafts;
+mod modal;
+pub use modal::{ask, wait, Choice, Choices};
+
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("/", "commands"),
-    ("tab", "complete a command"),
+    ("@", "mention a file"),
     ("!", "shell command"),
     ("enter", "send"),
     ("alt+enter", "new line"),
     ("↑ ↓", "history"),
+    ("ctrl+r", "search history"),
+    ("ctrl+g", "edit in $EDITOR"),
     ("alt+p", "switch model"),
-    ("ctrl+a ctrl+e", "line start / end"),
-    ("ctrl+u", "delete to line start"),
-    ("ctrl+k", "delete to line end"),
-    ("ctrl+w", "delete a word"),
+    ("esc", "stop the model"),
+    ("esc esc", "rewind, or clear"),
+    ("ctrl+o", "command output"),
+    ("ctrl+v", "paste an image"),
+    ("pgup pgdn", "scroll"),
+    ("ctrl+f", "search"),
+    ("alt+↑ ↓", "your messages"),
     ("ctrl+l", "redraw"),
-    ("ctrl+c", "stop the model, clear the input"),
-    ("ctrl+c ctrl+c", "quit"),
     ("ctrl+d", "quit"),
 ];
 const PLACEHOLDER: &str = "Ask anything · / commands · @ files";
@@ -81,6 +87,10 @@ pub enum Key {
     Model,
     Paste(String),
     Clipboard,
+    History,
+    Editor,
+    Suspend,
+    CtrlX,
     Tab,
 }
 
@@ -105,6 +115,10 @@ pub fn key_of(ev: &Event) -> Option<Key> {
             'f' => Key::Find,
             'o' => Key::Expand,
             'v' => Key::Clipboard,
+            'r' => Key::History,
+            'g' => Key::Editor,
+            'z' => Key::Suspend,
+            'x' => Key::CtrlX,
             'p' => Key::Up,
             'n' => Key::Down,
             'h' => Key::Backspace,
@@ -115,9 +129,9 @@ pub fn key_of(ev: &Event) -> Option<Key> {
             'j' => Key::NewLine,
             _ => return None,
         },
-        KeyCode::Char('p') if alt => Key::Model,
+        KeyCode::Char('p' | 'P') if alt => Key::Model,
         KeyCode::Char(c) => Key::Char(c),
-        KeyCode::Enter if alt || k.modifiers.contains(KeyModifiers::SHIFT) => Key::NewLine,
+        KeyCode::Enter if alt || ctrl || k.modifiers.contains(KeyModifiers::SHIFT) => Key::NewLine,
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace if alt => Key::WordBack,
         KeyCode::Backspace => Key::Backspace,
@@ -158,6 +172,10 @@ pub struct Input {
     pub at: usize,
     /// The shortcut list is shown in place of the footer.
     pub help: bool,
+    help_page: usize,
+    pub height: usize,
+    pub ctrl_x: bool,
+    pub last_esc: Option<Instant>,
     pub history: Vec<String>,
     hist: Option<usize>,
     draft: String,
@@ -194,6 +212,10 @@ impl Input {
             text: String::new(),
             at: 0,
             help: false,
+            help_page: 0,
+            height: 24,
+            ctrl_x: false,
+            last_esc: None,
             history,
             hist: None,
             draft: String::new(),
@@ -449,7 +471,21 @@ impl Input {
     fn edit(&mut self, key: Key, now: Instant) -> Outcome {
         if key == Key::Char('?') && self.text.is_empty() {
             self.help = !self.help;
+            self.help_page = 0;
             return Outcome::Edit;
+        }
+        if self.help {
+            match key {
+                Key::PageDown | Key::Down => {
+                    self.help_page = self.help_page.saturating_add(1);
+                    return Outcome::Edit;
+                }
+                Key::PageUp | Key::Up => {
+                    self.help_page = self.help_page.saturating_sub(1);
+                    return Outcome::Edit;
+                }
+                _ => {}
+            }
         }
         if self.busy {
             // as Python's InputArea binds these while the model works
@@ -487,9 +523,7 @@ impl Input {
         match key {
             Key::CtrlC => {
                 if !self.text.is_empty() {
-                    self.text.clear();
-                    self.at = 0;
-                    self.hist = None;
+                    self.clear_draft(now);
                 } else if self.last_ctrl_c.is_some_and(|t| now.duration_since(t) < AGAIN_FOR) {
                     return Outcome::Quit;
                 } else {
@@ -515,15 +549,7 @@ impl Input {
                 if text.trim().is_empty() {
                     return Outcome::Edit;
                 }
-                let entry = self.drafts.for_history(&text);
-                if !entry.trim().is_empty() && self.history.last() != Some(&entry) {
-                    if let (Some(home), Some(files)) = (&self.history_home, &self.files) {
-                        if let Err(e) = crate::inputs::append_history(home, files.root(), &entry) {
-                            self.flash(&format!("Could not save history: {e}"), Duration::from_secs(3), now);
-                        }
-                    }
-                    self.history.push(entry);
-                }
+                self.remember(&text, now);
                 return Outcome::Submit(text);
             }
             Key::NewLine => self.insert("\n"),
@@ -545,7 +571,7 @@ impl Input {
                 Ok(text) => self.insert(&text),
                 Err(e) => self.flash(&e, Duration::from_secs(3), now),
             },
-            Key::Clipboard => {}
+            Key::Clipboard | Key::History | Key::Editor | Key::Suspend | Key::CtrlX => {}
             Key::Backspace => {
                 let prev = self.prev_char();
                 self.remove(prev..self.at);
@@ -581,7 +607,19 @@ impl Input {
             }
             Key::PageUp | Key::PageDown | Key::PreviousMessage | Key::NextMessage => {}
             Key::Find => self.flash("Search works on the full screen", Duration::from_secs(2), now),
-            Key::Expand | Key::Mouse(_) | Key::Esc | Key::Redraw | Key::Tab => {}
+            Key::Esc => {
+                if self.last_esc.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+                    && !self.text.is_empty()
+                {
+                    self.last_esc = None;
+                    self.clear_draft(now);
+                } else {
+                    self.last_esc = Some(now);
+                    let msg = if self.text.is_empty() { "Esc again to rewind" } else { "Esc again to clear the input" };
+                    self.flash(msg, Duration::from_secs(1), now);
+                }
+            }
+            Key::Expand | Key::Mouse(_) | Key::Redraw | Key::Tab => {}
         }
         Outcome::Edit
     }
@@ -938,7 +976,17 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
     } else if input.help {
-        rows.extend(help_rows(width));
+        let help = help_rows(width);
+        let available = input.height.saturating_sub(if input.busy { 7 } else { 5 }).max(2);
+        if help.len() > available {
+            let count = available - 1;
+            let pages = help.len().div_ceil(count);
+            let page = input.help_page.min(pages - 1);
+            rows.extend(help.into_iter().skip(page * count).take(count));
+            rows.push(paint("2", &format!(" {}/{pages} · ↑↓ more · esc close", page + 1)));
+        } else {
+            rows.extend(help);
+        }
     } else {
         rows.push(footer);
     }
@@ -2088,7 +2136,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(input.handle(Key::CtrlC, t0), Outcome::Edit);
         assert_eq!(input.text, "");
-        assert_eq!(input.flash_text(t0), None);
+        assert_eq!(input.flash_text(t0), Some("Cleared · ↑ brings it back"));
         assert_eq!(input.handle(Key::CtrlC, t0), Outcome::Edit); // the first press on the empty input only asks
     }
 

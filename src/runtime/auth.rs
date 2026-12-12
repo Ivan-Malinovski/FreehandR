@@ -495,6 +495,21 @@ pub fn login(
     notify: &dyn Fn(&str),
     timeout: Duration,
 ) -> Result<(Map<String, Value>, bool), AuthError> {
+    login_cancelable(store, new_account, port, open, notify, timeout, &|| false)
+}
+
+/// During a terminal sign-in Esc closes the callback listener and stops this attempt before it can save a result.
+pub fn login_cancelable(
+    store: &Store,
+    new_account: bool,
+    port: u16,
+    open: &dyn Fn(&str),
+    notify: &dyn Fn(&str),
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Map<String, Value>, bool), AuthError> {
+    let check = || if cancelled() { Err(AuthError::Temporary("sign-in cancelled".into())) } else { Ok(()) };
+    check()?;
     let tmp = |e: std::io::Error| AuthError::Temporary(e.to_string());
     let host_id = store.host_id().map_err(tmp)?;
     let existing = if new_account { None } else { store.active() };
@@ -536,10 +551,17 @@ pub fn login(
     let url = format!("{}/api/accounts/authorize?{query}", auth_base());
     notify(&format!("Continue with ChatGPT in your browser. If it does not open, visit:\n{url}"));
     open(&url);
-    let result = cb
-        .rx
-        .recv_timeout(timeout)
-        .map_err(|_| AuthError::Temporary("timed out waiting for the browser sign-in".into()))?;
+    let end = std::time::Instant::now() + timeout;
+    let result = loop {
+        check()?;
+        let wait = end.saturating_duration_since(std::time::Instant::now());
+        match cb.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
+            Ok(v) => break v,
+            Err(mpsc::RecvTimeoutError::Timeout) if !wait.is_zero() => continue,
+            _ => return Err(AuthError::Temporary("timed out waiting for the browser sign-in".into())),
+        }
+    };
+    check()?;
     drop(cb);
     if let Some(e) = result.get("error").and_then(Value::as_str) {
         return Err(AuthError::Temporary(format!("ChatGPT sign-in was not completed ({e})")));
@@ -603,6 +625,7 @@ pub fn login(
     apply_token_response(&mut acct, &token)?;
     data["accounts"].as_object_mut().unwrap().insert(sub.clone(), Value::Object(acct.clone()));
     data.insert("active".into(), json!(sub));
+    check()?;
     store.save(&data).map_err(tmp)?;
     Ok((acct, first))
 }
@@ -735,6 +758,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(Some(dir.path()));
         assert!(matches!(store.access_token(false), Err(AuthError::NeedLogin(_))));
+    }
+
+    #[test]
+    fn cancelling_browser_setup_does_not_save_an_account() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(temporary.path()));
+        let cancelled = std::cell::Cell::new(false);
+        let result =
+            login_cancelable(&store, true, 0, &|_| cancelled.set(true), &|_| {}, Duration::from_secs(5), &|| {
+                cancelled.get()
+            });
+        assert!(result.is_err());
+        assert!(!store.has_login());
+        assert!(!store.path.exists());
     }
 
     #[test]

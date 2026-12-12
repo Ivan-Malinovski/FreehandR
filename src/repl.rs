@@ -4,6 +4,8 @@
 //! Freehand's full-screen interface (the activity line, scrolling, search, rewind, file snapshots, themes) is not
 //! ported; the commands below act on the same session files.
 
+mod setup;
+
 use crate::cli::{record_message, watch_interrupts, Cli};
 use crate::inputs::{image_limit, store_image, Message};
 use crate::meter;
@@ -31,6 +33,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("/thinking", "show the model's reasoning summaries: off, titles or full"),
     ("/context", "open the model's editable transcript in $EDITOR"),
     ("/export", "save this session as Markdown (/export notes.md)"),
+    ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
+    ("/logout", "remove the ChatGPT sign-in or a saved API key"),
     ("/skills", "the skills a new session here is told about"),
     ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
     ("/help", "commands and keys"),
@@ -464,8 +468,10 @@ impl Repl {
         if let Some(t) = title.filter(|_| !self.fresh) {
             r.notice(&format!("Resumed: {t} · {} items", self.agent.items.len()), "dim");
         }
-        if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
-            r.notice(&problem, "warn");
+        if self.log.is_none() {
+            if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
+                r.notice(&problem, "warn");
+            }
         }
     }
 
@@ -694,6 +700,10 @@ impl Repl {
         match name {
             "/quit" | "/exit" | "/q" => return Flow::Quit,
             "/help" | "/?" => help(&mut self.renderer.lock().unwrap()),
+            "/login" => {
+                self.login();
+            }
+            "/logout" => self.logout(),
             "/new" | "/clear" => {
                 if session::trust(&self.cwd).is_none() && self.ask(|| ask_trust(&self.cwd)).is_none() {
                     return Flow::Go;
@@ -984,6 +994,9 @@ impl Live {
         tui::mouse(session::load_settings().get("mouse") != Some(&Value::Bool(false)));
         log.reflow(screen.size().0);
         repl.banner();
+        if session::credentials_problem(&repl.agent.cfg).is_some() {
+            repl.login();
+        }
         let input = tui::Input::project(&repl.cwd, HELP, image_limit(&repl.agent.cfg));
         let mut live = Live {
             renderer: repl.renderer.clone(),
@@ -1020,6 +1033,7 @@ impl Live {
             self.input.queued = self.queued.lock().unwrap().visible();
             let (width, height) = screen.size();
             self.log.reflow(width);
+            self.input.height = height;
             self.input.activity = self.activity(width);
             let frame = tui::input_frame(&self.input, width, &self.footer(), now);
             screen.draw(&tui::compose(&self.log, &frame, height))?;
@@ -1037,6 +1051,27 @@ impl Live {
             }
             if self.input.navigate(&key, &self.log, Instant::now()) {
                 continue;
+            }
+            let ctrl_x = std::mem::take(&mut self.input.ctrl_x);
+            match key {
+                tui::Key::History if !self.input.menu_visible() => {
+                    self.input.history_search(&self.log);
+                    continue;
+                }
+                tui::Key::CtrlX => {
+                    self.input.ctrl_x = true;
+                    continue;
+                }
+                tui::Key::Editor | tui::Key::End if key == tui::Key::Editor || ctrl_x => {
+                    self.input.edit_draft();
+                    continue;
+                }
+                tui::Key::Suspend => {
+                    // SAFETY: suspend only this process, with the normal screen and terminal restored for the shell.
+                    tui::suspended(|| unsafe { libc::raise(libc::SIGTSTP) });
+                    continue;
+                }
+                _ => {}
             }
             match self.input.handle(key, Instant::now()) {
                 tui::Outcome::Edit => {}
@@ -1178,6 +1213,15 @@ impl Live {
                 Some(repl) => repl.command(text),
                 None => self.command_meanwhile(text),
             };
+        }
+        if let Some(repl) = self.repl.as_mut() {
+            if session::credentials_problem(&repl.agent.cfg).is_some() {
+                self.input.put(line);
+                if repl.login() {
+                    repl.report("Your message is back in the input: Enter sends it.", "dim");
+                }
+                return Flow::Go;
+            }
         }
         let cwd = match (&self.repl, &self.turn) {
             (Some(r), _) => &r.cwd,

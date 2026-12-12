@@ -29,6 +29,7 @@ regex = "1.11"
 rustyline = { version = "15", default-features = false, features = ["with-file-history"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
+shlex = "2"
 unicode-width = "0.2"
 ureq = { version = "2.12", features = ["tls", "native-certs"] }
 url = "2.5"

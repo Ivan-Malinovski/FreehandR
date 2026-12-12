@@ -1,0 +1,294 @@
+//! Interactive sign-in uses the same credential store and service presets as the command line.
+use super::Repl;
+use crate::cli::{self, KEY_SERVICES};
+use crate::runtime::auth;
+use crate::session;
+use crate::tui::{self, Choices, ScreenLog};
+use crate::util;
+use serde_json::{json, Map, Value};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+impl Repl {
+    pub(super) fn report(&self, text: &str, style: &str) {
+        self.renderer.lock().unwrap().info(&crate::render::clean(text), style);
+    }
+
+    pub(super) fn login(&mut self) -> bool {
+        let Some(log) = self.log.clone() else {
+            self.say("Use freehand login in a terminal.");
+            return false;
+        };
+        let missing = session::credentials_problem(&self.agent.cfg).is_some();
+        let rows = pairs(&[
+            ("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
+            ("Paste an OpenAI API key", "kept in auth.json, never shown"),
+            ("Paste an Anthropic API key", "for Claude models; kept the same way"),
+            ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
+            ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+        ]);
+        let why = if missing { "Nothing to sign requests with yet. " } else { "" };
+        let pick = Choices::new(if missing { "Set up Freehand" } else { "Sign in" }, rows)
+            .fixed()
+            .subtitle(&format!("{why}Pick how the model is reached; /login brings this list back."))
+            .pick(&log);
+        let result = match pick {
+            Some(0) => self.login_chatgpt(&log),
+            Some(i @ (1 | 2)) => self.login_service(&log, KEY_SERVICES[i - 1].0, false),
+            Some(3) => self.other_service(&log),
+            Some(4) => Err("Copilot sign-in requires the optional GitHub Copilot SDK.".into()),
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            self.report(&e, "err");
+        }
+        let ready = if pick.is_some() { self.adopt_credentials() } else { !missing };
+        if missing && !ready {
+            self.report("Nothing to sign requests with yet: /login brings the choices back.", "warn");
+        }
+        ready
+    }
+
+    fn other_service(&self, log: &ScreenLog) -> Result<(), String> {
+        let others: Vec<_> = session::services().iter().filter(|s| !matches!(s.name, "openai" | "anthropic")).collect();
+        let mut rows: Vec<_> = others.iter().map(|s| (s.label.to_owned(), s.model.unwrap_or("").to_owned())).collect();
+        rows.push(("A gateway or a local server".into(), "LiteLLM, Ollama, vLLM: how to set one up".into()));
+        let Some(i) = Choices::new("Which service?", rows)
+            .subtitle(
+                "Its API key (for Vertex AI, the project) is asked \
+            for next; a key is kept in auth.json.",
+            )
+            .pick(log)
+        else {
+            return Ok(());
+        };
+        if let Some(s) = others.get(i) {
+            return self.login_service(log, s.name, true);
+        }
+        let path = session::settings_path();
+        self.report(
+            &format!(
+                "Set api_base and provider in {} for a local server, or gateway for a server \
+            that serves several model families. Use freehand login --key-env NAME to save its key.",
+                path.display()
+            ),
+            "dim",
+        );
+        Ok(())
+    }
+
+    fn login_chatgpt(&self, log: &ScreenLog) -> Result<(), String> {
+        let result = tui::wait(log, "Waiting for the sign-in in your browser", |flag, notes| {
+            let remote = cli::remote_sign_in(auth::DEFAULT_PORT);
+            let open = |url: &str| {
+                if remote.is_none() {
+                    auth::open_browser(url);
+                }
+            };
+            let notify = |text: &str| {
+                let _ = notes.send(text.to_string());
+                if let Some(hint) = &remote {
+                    let _ = notes.send(hint.clone());
+                }
+            };
+            auth::login_cancelable(
+                &auth::Store::default(),
+                false,
+                auth::DEFAULT_PORT,
+                &open,
+                &notify,
+                Duration::from_secs(600),
+                &|| flag.load(Ordering::SeqCst),
+            )
+        });
+        let Some(result) = result else {
+            self.report("Stopped waiting for the browser.", "dim");
+            return Ok(());
+        };
+        let (account, first) = result.map_err(|e| format!("Sign-in failed: {e}"))?;
+        if !util::truthy(account.get("plan_usage")) {
+            return Err("Plan usage was not granted. /login again and allow it, or save an API key.".into());
+        }
+        let who = account
+            .get("email")
+            .and_then(Value::as_str)
+            .or_else(|| account.get("subject").and_then(Value::as_str))
+            .unwrap_or("");
+        self.report(&format!("Signed in with ChatGPT as {who}."), "ok");
+        if first {
+            self.report(
+                &format!("Freehand's requests count toward your ChatGPT plan usage. Manage usage: {}", auth::USAGE_URL),
+                "bold",
+            );
+        }
+        Ok(())
+    }
+
+    fn login_service(&self, log: &ScreenLog, name: &str, default: bool) -> Result<(), String> {
+        let svc = session::service(name).ok_or_else(|| format!("Unknown service: {name}"))?;
+        let label = svc.label;
+        let mut places = vec![];
+        for (place, offered) in session::service_places(name) {
+            let detail = match place.as_str() {
+                "region" => "Where its models are called, like us-east-1 or eu-west-1.",
+                "resource" => "Your resource's name, as it appears in its endpoint address.",
+                "project" => "Your Google Cloud project's ID.",
+                _ => "",
+            };
+            let Some(value) = tui::ask(log, &format!("{label} {place}"), detail, &offered, false) else {
+                return Ok(());
+            };
+            if let Some(problem) = session::place_problem(&place, &value) {
+                return Err(problem.to_string());
+            }
+            places.push((place, value));
+        }
+        let model = if svc.deployment {
+            let Some(value) = tui::ask(
+                log,
+                &format!("{label} deployment name"),
+                "The name the model was given when it was deployed.",
+                svc.model.unwrap_or(""),
+                false,
+            ) else {
+                return Ok(());
+            };
+            Some(value)
+        } else {
+            None
+        };
+        let Some(env) = svc.api_key_env else { return Err(auth::GOOGLE_UNSUPPORTED.into()) };
+        let path = auth::Store::default().path;
+        let title = format!("{label} API key");
+        let detail = format!(
+            "Paste or type it; it is not shown. It is saved in {}, which only your account can read.",
+            path.display()
+        );
+        let Some(key) = tui::ask(log, &title, &detail, "", true) else {
+            self.report("No key given; nothing was saved.", "dim");
+            return Ok(());
+        };
+        let (said, other) =
+            cli::save_key(label, Some(svc.provider), env, &key, default, name, &places, model.as_deref())?;
+        drop(key);
+        self.report(&format!("{label} API key saved in {}.", path.display()), "ok");
+        for line in &said[1..] {
+            self.report(line, "dim");
+        }
+        if std::env::var_os(env).is_some() {
+            self.report(&format!("{env} is set in the environment and comes first."), "dim");
+        }
+        if other {
+            let question = format!("Use {label} for new sessions?");
+            let rows = vec![
+                ("Yes".into(), format!("new sessions use {label} and its models")),
+                ("No".into(), "keep the provider you have".into()),
+            ];
+            if Choices::new(&question, rows).fixed().pick(log) == Some(0) {
+                let extra = session::service_settings(name, &places, model.as_deref())?;
+                session::set_default_provider(svc.provider, &extra)?;
+                self.report(&format!("New sessions use {label}."), "dim");
+            }
+        }
+        Ok(())
+    }
+
+    fn adopt_credentials(&mut self) -> bool {
+        if session::credentials_problem(&self.agent.cfg).is_none() {
+            return true;
+        }
+        if !self.agent.items.is_empty() {
+            return false;
+        }
+        let mut overrides = Map::new();
+        overrides.insert("project_instructions".into(), json!(self.trusted()));
+        let cfg = session::new_config(&self.cwd, true, &overrides);
+        if session::credentials_problem(&cfg).is_some() {
+            return false;
+        }
+        let Ok(dir) = session::create(Some(&self.cwd), true, &overrides, true) else { return false };
+        self.switch_to(dir);
+        let ready = session::credentials_problem(&self.agent.cfg).is_none();
+        if ready {
+            self.report(
+                &format!("This session now uses {} ({}).", self.agent.model(), self.agent.provider.name()),
+                "dim",
+            );
+        }
+        ready
+    }
+
+    pub(super) fn logout(&mut self) {
+        let Some(log) = self.log.clone() else {
+            self.say("Use freehand logout in a terminal.");
+            return;
+        };
+        let store = auth::Store::default();
+        let mut found = vec![];
+        if store.has_login() {
+            let account = store.active().unwrap_or_default();
+            let email = account.get("email").and_then(Value::as_str).unwrap_or("");
+            found.push((None, "ChatGPT sign-in".to_string(), email.to_string()));
+        }
+        let mut names = store.api_keys().into_iter().map(|p| p.0).collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let label = KEY_SERVICES
+                .iter()
+                .find(|s| s.3 == name)
+                .map_or_else(|| format!("API key {name}"), |s| format!("{} API key", s.1));
+            found.push((Some(name.clone()), label, format!("saved as {name}")));
+        }
+        if found.is_empty() {
+            self.report("Nothing to remove: no ChatGPT sign-in and no saved API key.", "dim");
+            return;
+        }
+        if found.len() > 1 {
+            let mut rows: Vec<_> = found.iter().map(|(_, label, detail)| (label.clone(), detail.clone())).collect();
+            rows.push(("All of them".into(), "the sign-in and every saved key".into()));
+            let Some(i) = Choices::new("Remove which credential?", rows)
+                .fixed()
+                .subtitle("It is removed from auth.json; a key in the environment is not touched.")
+                .pick(&log)
+            else {
+                return;
+            };
+            if i < found.len() {
+                found = vec![found.swap_remove(i)];
+            }
+        }
+        for (name, label, _) in found {
+            if let Some(name) = name {
+                match store.set_api_key(&name, None) {
+                    Ok(_) => {
+                        let extra = if std::env::var_os(&name).is_some() {
+                            format!(" {name} is still set in the environment and stays in use.")
+                        } else {
+                            String::new()
+                        };
+                        self.report(&format!("Removed the saved {label}.{extra}"), "dim");
+                    }
+                    Err(e) => self.report(&e.to_string(), "err"),
+                }
+            } else {
+                let result =
+                    tui::wait(&log, "Revoking the ChatGPT sign-in", |_, _| auth::logout(&auth::Store::default()));
+                self.report(
+                    match result {
+                        Some(true) => "Signed out of ChatGPT.",
+                        Some(false) => "Signed out of ChatGPT here; revocation was not confirmed.",
+                        None => "Still revoking the ChatGPT sign-in in the background.",
+                    },
+                    "dim",
+                );
+            }
+        }
+        if session::credentials_problem(&self.agent.cfg).is_some() {
+            self.report("This session has nothing to sign requests with now: /login.", "warn");
+        }
+    }
+}

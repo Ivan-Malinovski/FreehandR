@@ -701,3 +701,50 @@ fn escape_stops_only_the_persons_command_and_its_output_is_never_shared() {
     assert!(requests[1].body["input"].to_string().contains("still working"));
     assert!(!requests[1].body["input"].to_string().contains("tail11"));
 }
+
+#[test]
+fn ctrl_r_recalls_a_filtered_message_without_losing_the_draft_and_ctrl_c_clears_it() {
+    let fake = serve(vec![responses_text("saved")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("yesterday\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("tomorrow\x12yest");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(plain(&pty.raw()).contains("Search what you sent"));
+    pty.send("\r");
+    pty.wait_input("Search what you sent", "yesterday");
+    pty.send("\x1b[A");
+    pty.wait_input("Search what you sent", "tomorrow");
+    pty.send("\x03");
+    pty.wait_for("Cleared · ↑ brings it back", 1);
+    pty.send("\x1b[A");
+    pty.wait_input("Cleared · ↑ brings it back", "tomorrow");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn setup_masks_the_key_and_keeps_it_out_of_the_message_history_and_scrollback() {
+    let mut pty = Pty::start_args("", false, &["--provider", "anthropic"]);
+    pty.wait_for("Set up Freehand", 1);
+    pty.send("\x1b[B\x1b[B\r");
+    pty.wait_for("enter save", 1);
+    let value = format!("{}{}", "temporary", std::process::id());
+    pty.send(&format!("\x1b[200~   {value}\r\n\x1b[201~"));
+    pty.wait_for("characters", 1);
+    assert!(!pty.raw().contains(&value));
+    pty.send("\r");
+    pty.wait_for("Use Anthropic for new sessions?", 1);
+    pty.send("\x1b[B\r");
+    pty.wait_input("Use Anthropic for new sessions?", "Ask anything");
+    let store = freehand::runtime::auth::Store::new(Some(&pty.freehand_home));
+    assert!(store.api_keys().get("ANTHROPIC_API_KEY").and_then(|v| v.as_str()) == Some(value.as_str()));
+    pty.send("/logout\r");
+    pty.wait_for("Removed the saved Anthropic API key", 1);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    assert!(!store.api_keys().contains_key("ANTHROPIC_API_KEY"));
+    assert!(!pty.raw().contains(&value));
+    let history = std::fs::read_to_string(pty.freehand_home.join("history")).unwrap_or_default();
+    assert!(!history.contains(&value));
+}

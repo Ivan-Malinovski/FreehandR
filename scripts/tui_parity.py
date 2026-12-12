@@ -104,6 +104,13 @@ SCENARIOS: dict[str, dict] = {
         ("wait", r"esc to stop waiting"), ("shot", "working"), ("key", "Escape"),
         ("wait", r"stopped: echo"), ("shot", "stopped"), ("key", "C-d"), ("exit", "exit"),
     ]),
+    "history": dict(size=(86, 25), key=True, replies=[[say("thanks")]], steps=[
+        ("wait", r"Ask anything"), ("type", "earlier"), ("key", "Enter"), ("wait", r"Worked for"),
+        ("type", "replace me"), ("key", "C-r"), ("wait", r"Search what you sent"), ("shot", "open"),
+        ("type", "ear"), ("shot", "filter"), ("key", "Enter"), ("shot", "selected"),
+        ("key", "Up"), ("shot", "restored"), ("key", "C-c"), ("shot", "cleared"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
     "paste": dict(size=(90, 23), key=True, replies=[[say("Got it.")]], images=["one image.png"], steps=[
         ("wait", r"Ask anything"), ("type", "inspect "), ("paste", "one image.png"), ("shot", "image"),
         ("paste", "many lines\n"*23), ("type", "please"), ("shot", "long"),

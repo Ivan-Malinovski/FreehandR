@@ -562,7 +562,7 @@ fn read_line(prompt: &str, offered: &str) -> String {
 /// its provider (and service preset) the one new sessions use. Returns what to tell the person, and whether another
 /// provider is still the default.
 #[allow(clippy::too_many_arguments)]
-fn save_key(
+pub(crate) fn save_key(
     label: &str,
     provider: Option<&str>,
     name: &str,
@@ -606,7 +606,7 @@ fn save_key(
 }
 
 /// On a machine reached over SSH, or in a container, the browser that signs in is on another computer.
-fn remote_sign_in(port: u16) -> Option<String> {
+pub(crate) fn remote_sign_in(port: u16) -> Option<String> {
     if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return Some(format!(
             "This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from your own \
