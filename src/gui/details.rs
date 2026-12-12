@@ -1,5 +1,6 @@
 //! The session's changes and current model context. Only a matching session, tab and checkpoint can
 //! consume a background result. Selecting history compares the two recorded commits, never today's files.
+mod patch;
 mod review;
 use super::*;
 use crate::render::kfmt;
@@ -30,7 +31,7 @@ struct Query {
 struct Data {
     entries: Vec<Value>,
     details: Value,
-    patch: String,
+    patch: patch::Patch,
     cut: bool,
 }
 
@@ -61,7 +62,7 @@ fn changes(snaps: &Snapshots, commit: Option<&str>, file: Option<&str>) -> Resul
         let patch = diff["patch"].take();
         (patch.as_str().unwrap_or_default().to_string(), diff["cut"] == true)
     };
-    Ok(Data { entries, details: diff, patch, cut })
+    Ok(Data { entries, details: diff, patch: patch.into(), cut })
 }
 
 impl Query {
@@ -306,7 +307,7 @@ fn patch(ui: &mut Ui, data: &Data, choices: Choices<'_>, p: &Palette) {
         ui.colored_label(p.red, format!("−{}", total("deleted")));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if view::icon_button(ui, "copy", 15., 24., p.muted, "Copy the displayed patch").clicked() {
-                ui.ctx().copy_text(data.patch.clone());
+                ui.ctx().copy_text(data.patch.text.clone());
             }
             let ink = if *choices.wrap { p.violet } else { p.muted };
             if view::icon_button(ui, "wrap", 15., 24., ink, "Wrap lines").clicked() {
@@ -314,18 +315,27 @@ fn patch(ui: &mut Ui, data: &Data, choices: Choices<'_>, p: &Palette) {
             }
         });
     });
+    let row_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.fonts_mut(|f| f.row_height(&theme::mono(12.))) + 2. * ui.spacing().button_padding.y);
     ScrollArea::vertical()
-        .id_salt("changed-files")
+        .id_salt(("changed-files", &v["commit"].as_str()))
         .max_height((ui.available_height() * 0.32).max(48.))
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for f in files {
+        .show_rows(ui, row_height, files.len(), |ui, visible| {
+            for f in &files[visible] {
                 let name = s(f, "path");
                 let delta =
                     if f["binary"] == true { "binary".into() } else { format!("+{} −{}", f["added"], f["deleted"]) };
                 let label = format!("{}  {delta}  {name}", s(f, "status"));
                 let on = choices.file.as_deref() == Some(name);
-                let r = ui.add(egui::Button::selectable(on, RichText::new(label).font(theme::mono(12.))).truncate());
+                let r = ui.add(
+                    egui::Button::selectable(on, RichText::new(label).font(theme::mono(12.)))
+                        .min_size(egui::vec2(0., row_height))
+                        .truncate(),
+                );
                 if r.on_hover_text(name).clicked() {
                     *choices.file = (!on).then(|| name.into());
                 }
@@ -336,22 +346,10 @@ fn patch(ui: &mut Ui, data: &Data, choices: Choices<'_>, p: &Palette) {
         ui.colored_label(p.amber, "Patch truncated. Select a file for more detail.");
     }
     let key = ("changes", &v["commit"].as_str(), choices.file.as_ref());
-    ScrollArea::new([!*choices.wrap, true]).id_salt(key).auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.;
-        for line in data.patch.lines() {
-            let color = if line.starts_with("diff --git ") || line.starts_with("@@") {
-                p.violet
-            } else if line.starts_with('+') {
-                p.ok
-            } else if line.starts_with('-') {
-                p.red
-            } else {
-                p.soft
-            };
-            let label = egui::Label::new(RichText::new(line).font(theme::mono(12.)).color(color)).selectable(true);
-            ui.add(if *choices.wrap { label.wrap() } else { label.extend() });
-        }
-    });
+    ScrollArea::new([!*choices.wrap, true])
+        .id_salt(key)
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| data.patch.show(ui, viewport, *choices.wrap, p));
 }
 
 const KINDS: [(&str, &str, [u8; 3]); 6] = [
@@ -437,6 +435,59 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_long_file_list_only_typesets_visible_filenames() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let files = (0..1000)
+            .map(|i| json!({"path":format!("file_{i}"),"added":1,"deleted":0,"status":"A"}))
+            .collect::<Vec<_>>();
+        let data = Data {
+            entries: vec![json!({"commit":"abc"})],
+            details: json!({"commit":"abc","files":files}),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(360.);
+            ui.set_height(440.);
+            let choices = Choices { commit: &mut None, file: &mut None, wrap: &mut false };
+            patch(ui, &data, choices, &theme::palette(true));
+            let count = ui.fonts(|f| f.num_galleys_in_cache());
+            assert!(count < 100, "laid out {count} strings to list files");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_large_patch_only_typesets_the_rows_in_view() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let mut patch_text = String::from("diff --git a/x b/x\n@@ -1,1 +1,10000 @@\n-before\n");
+        for n in 0..10_000 {
+            patch_text.push_str(&format!("+changed line {n}\n"));
+        }
+        let data = Data {
+            entries: vec![json!({"commit":"abc"})],
+            details: json!({"commit":"abc","files":[{"path":"x","added":10000,"deleted":1,"status":"M"}]}),
+            patch: patch_text.into(),
+            ..Default::default()
+        };
+        for mut wrap in [false, true] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(360.);
+                ui.set_height(440.);
+                let choices = Choices { commit: &mut None, file: &mut None, wrap: &mut wrap };
+                patch(ui, &data, choices, &theme::palette(true));
+                let count = ui.fonts(|f| f.num_galleys_in_cache());
+                assert!(count < 250, "laid out {count} separate strings with wrap={wrap}");
+                assert!(ui.min_rect().width() <= 361.);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn changing_the_view_keeps_later_files_out_of_checkpoint_diffs() {
         let root = tempfile::tempdir().unwrap();
         let (home, dir, work) =
@@ -452,12 +503,12 @@ mod tests {
         let end = snaps.finish(&before).unwrap();
         fs::write(&file, "later\n").unwrap();
         let latest = changes(&snaps, None, None).unwrap();
-        assert!(latest.patch.contains("+later"));
+        assert!(latest.patch.text.contains("+later"));
         let then = changes(&snaps, Some(&before), Some("story.txt")).unwrap();
         assert_eq!(then.details["to"], end);
         assert_eq!(then.details["files"].as_array().unwrap().len(), 2);
-        assert!(then.patch.contains("+original"));
-        assert!(!then.patch.contains("later") && !then.patch.contains("second"));
+        assert!(then.patch.text.contains("+original"));
+        assert!(!then.patch.text.contains("later") && !then.patch.text.contains("second"));
         assert!(changes(&snaps, Some("missing"), None).is_err());
         assert!(changes(&snaps, Some(&before), Some("../outside")).is_err());
         let next = snaps.checkpoint("turn 2").unwrap();
