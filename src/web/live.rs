@@ -8,6 +8,7 @@ mod recovery;
 mod settings;
 mod suggestions;
 use super::{sidebar, Error, Result};
+use crate::background::suggestion::{journal_size, turn_id};
 use crate::control::Session;
 use crate::runtime::agent::Shared;
 use crate::{
@@ -26,10 +27,6 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-fn journal_size(dir: &Path) -> u64 {
-    dir.join("log/journal.jsonl").metadata().map_or(0, |m| m.len())
-}
 
 pub(super) struct Conversation {
     pub dir: PathBuf,
@@ -144,9 +141,7 @@ impl Conversation {
         let session = Session::new(&dir, &cwd).map_err(Error::refused)?;
         let shared = session.agent.shared.clone();
         let snaps = session.snaps.clone();
-        let marker = util::read_json(&dir.join(".state/workbench.json")).unwrap_or_default();
-        let suggestion =
-            if matches!(s(&marker, "outcome"), "replied" | "done") { marker["turn_id"].clone() } else { Value::Null };
+        let suggestion = turn_id(&dir);
         let inner = Inner {
             cfg: session.agent.cfg.clone(),
             meta: session.agent.meta.clone(),

@@ -63,17 +63,6 @@ fn can_restore(dir: &Path, work: &Path, folder: &Snapshots) -> Result<(), String
     Ok(())
 }
 
-fn invalidate(dir: &Path) {
-    let Ok(_guard) = util::FileLock::directory(dir) else { return };
-    let path = dir.join(".state/workbench.json");
-    if let Ok(mut marker) = util::read_json(&path) {
-        if let Some(obj) = marker.as_object_mut() {
-            obj.remove("turn_id");
-            let _ = util::write_json(&path, &marker);
-        }
-    }
-}
-
 impl Chat {
     pub(crate) fn workdir(&self) -> &Path {
         self.cfg.get("workdir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Path::new).unwrap_or(&self.cwd)
@@ -87,7 +76,8 @@ impl Chat {
         let done = review.folder.apply(review.plan, false).map_err(|e| e.to_string())?;
         if !done.is_empty() {
             agent.notes.push(crate::control::undo_note(&review.label, &done));
-            invalidate(&agent.h);
+            self.question = None;
+            crate::background::suggestion::invalidate(&agent.h, None);
         }
         Ok(done.len())
     }
@@ -256,8 +246,9 @@ impl Chat {
         } else {
             t.commit(req.n).and_then(|id| review.folder.changes_since(id).ok()).unwrap_or_default()
         };
+        self.question = None;
         let cut = review.cut.filter(|_| talk);
-        invalidate(&agent.h);
+        crate::background::suggestion::invalidate(&agent.h, None);
         t.rewind(agent, req.n, cut, code, &changes).map_err(|e| e.to_string())?;
         if talk {
             self.titling.cancel();

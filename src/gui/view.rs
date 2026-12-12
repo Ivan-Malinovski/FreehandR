@@ -535,6 +535,7 @@ pub fn composer(
         ui.add_space(8.0);
     }
     let focused = ui.ctx().memory(|m| m.has_focus(composer_id()));
+    let question = chat.suggestion().filter(|_| draft.text.is_empty() && draft.files.is_empty() && !loading);
     Frame::new()
         .fill(p.raised)
         .stroke(Stroke::new(1.0, if focused { p.faint } else { p.hair }))
@@ -544,13 +545,19 @@ pub fn composer(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             media::strip(ui, draft, loading);
-            let hint = RichText::new("Ask anything, or describe a task").color(p.faint);
+            let hint = RichText::new(question.unwrap_or("Ask anything, or describe a task")).color(p.faint);
             let max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
             ScrollArea::vertical().id_salt("composer-scroll").max_height(max).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
                     let edit = TextEdit::multiline(&mut draft.text)
                         .id(composer_id())
+                        .event_filter(egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            tab: question.is_some(),
+                            escape: question.is_some(),
+                        })
                         .hint_text(hint)
                         .font(theme::font(14.5))
                         .text_color(p.ink)
@@ -586,7 +593,9 @@ pub fn composer(
                 });
             });
         });
-    let hint = if busy {
+    let hint = if question.is_some() {
+        "Tab or → accepts · Esc dismisses"
+    } else if busy {
         "Enter sends for the next step · Esc stops · Shift+Enter new line"
     } else {
         "Enter sends · Shift+Enter new line"

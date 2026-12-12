@@ -4,6 +4,7 @@
 //! files and the same settings (config.json's `web_theme`, `show_thinking` and `web_projects`).
 
 mod activity;
+mod communication;
 mod copilot;
 mod details;
 mod find;
@@ -97,6 +98,7 @@ struct Toast {
 
 struct App {
     settings: store::Settings,
+    preferences: communication::Preferences,
     sessions: Vec<Info>,
     refreshed: f64,
     open: Vec<Open>,
@@ -146,6 +148,7 @@ impl App {
         };
         let mut app = App {
             settings,
+            preferences: Default::default(),
             sessions,
             refreshed: util::now(),
             open: vec![Open::new(chat)],
@@ -420,6 +423,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.preferences = communication::Preferences::load();
         self.dialog = Some(Dialog::Settings);
         self.check_status();
     }
@@ -1045,6 +1049,7 @@ impl App {
                 }
             }
         });
+        self.communication(ui, p);
         group_label(ui, "ChatGPT", p);
         let working = self.login.is_some() || self.device.is_some();
         group(ui, p, |ui| {
@@ -1659,6 +1664,7 @@ impl eframe::App for App {
             let o = &mut self.open[self.current];
             media::input(&ctx, &mut o.draft, &mut o.imports, self.notify.clone());
         }
+        self.questions(&ctx, modal);
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             let here = self.here();
             self.new_conversation(here.as_deref(), &ctx);

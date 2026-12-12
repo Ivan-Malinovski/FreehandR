@@ -597,3 +597,93 @@ fn a_desktop_rewind_honors_the_scope_and_rechecks_edits_and_other_windows() {
     assert!(text.contains("the user put the files back") && text.contains("the user rewound the conversation"));
     assert!(!text.contains("Done two."));
 }
+
+fn question_chat(fake: &Fake) -> (tempfile::TempDir, Chat) {
+    let (work, chat) = new_chat(fake);
+    let mut cfg = overrides(fake);
+    cfg.insert("next_question".into(), json!(true));
+    (work, Chat::new_with(&chat.cwd, true, cfg))
+}
+
+fn start_question(chat: &mut Chat, draft: &freehand::chat::Draft) {
+    let now = Instant::now();
+    let delay = chat.update_question(draft, false, true, now, nothing());
+    assert_eq!(delay, Some(Duration::from_millis(250)));
+    chat.update_question(draft, false, true, now + delay.unwrap(), nothing());
+}
+
+#[test]
+fn desktop_next_question_is_opt_in_once_per_reply_and_never_sends_a_draft() {
+    use freehand::chat::Draft;
+    let fake = serve(vec![
+        responses_text("default"),
+        responses_call("show", "echo private-output"),
+        responses_text("Add one?"),
+        responses_text("“Yes, add it.”"),
+    ]);
+    let (_original, mut off) = new_chat(&fake);
+    off.send("Hello", nothing()).unwrap();
+    wait(&mut off);
+    let mut draft = Draft::default();
+    assert_eq!(off.update_question(&draft, false, true, Instant::now(), nothing()), None);
+    assert!(off.suggestion().is_none());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+
+    let (work, mut chat) = question_chat(&fake);
+    std::fs::write(work.path().join("AGENTS.md"), "private-instructions").unwrap();
+    chat.send("Fix a test", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.clone().unwrap();
+    let read = || ["transcript.json", ".state/meta.json", "log/journal.jsonl"].map(|p| std::fs::read(dir.join(p)));
+    let before = read().map(Result::unwrap);
+    assert!(chat.update_question(&draft, false, false, Instant::now(), nothing()).is_none());
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    start_question(&mut chat, &draft);
+    let until = Instant::now() + Duration::from_secs(6);
+    while chat.suggestion().is_none() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+        chat.update_question(&draft, false, true, Instant::now(), nothing());
+    }
+    assert_eq!(chat.suggestion(), Some("Yes, add it."));
+    assert!(!chat.accept_question(&mut Draft::plain("something else")));
+    assert!(chat.accept_question(&mut draft));
+    assert_eq!(draft.text, "Yes, add it.");
+    assert!(!chat.busy());
+    let mut reopened = Chat::open(&dir).unwrap();
+    draft.text.clear();
+    start_question(&mut reopened, &draft);
+    assert_eq!(reopened.suggestion(), chat.suggestion());
+    reopened.dismiss_question();
+    assert!(reopened.suggestion().is_none());
+    let mut dismissed = Chat::open(&dir).unwrap();
+    start_question(&mut dismissed, &draft);
+    assert!(dismissed.suggestion().is_none());
+    assert!(read().map(Result::unwrap) == before);
+    let seen = fake.requests.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let pred = &seen[3].body;
+    assert!(!pred.to_string().contains("private-"));
+    assert_eq!(pred["tools"], json!([]));
+    assert!(pred["input"].to_string().contains("Add one?"));
+}
+
+#[test]
+fn desktop_draft_or_pending_attachment_stops_a_question_before_it_starts() {
+    use freehand::chat::Draft;
+    let fake = serve(vec![responses_text("one"), responses_text("two")]);
+    let (_work, mut chat) = question_chat(&fake);
+    for loading in [true, false] {
+        chat.send("message", nothing()).unwrap();
+        wait(&mut chat);
+        let now = Instant::now();
+        let empty = Draft::default();
+        assert!(chat.update_question(&empty, false, true, now, nothing()).is_some());
+        let changed = if loading { Draft::default() } else { Draft::plain(" ") };
+        chat.update_question(&changed, loading, true, now + Duration::from_millis(50), nothing());
+        chat.update_question(&empty, false, true, now + Duration::from_secs(1), nothing());
+        assert!(chat.suggestion().is_none());
+        assert!(!chat.dir.as_ref().unwrap().join(".state/suggestion.json").exists());
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}

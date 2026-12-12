@@ -7,18 +7,7 @@ fn change(session: &mut Session, key: &str, value: &Value) -> std::result::Resul
     match key {
         "model" => chat::switch_model(agent, &dir, value.as_str().unwrap_or("")),
         "reasoning_effort" => chat::set_effort(agent, &dir, value.as_str().unwrap_or("")),
-        _ => {
-            let _lock = agent.session_lock().map_err(|e| e.to_string())?;
-            let path = dir.join("config.json");
-            let mut cfg = util::read_json(&path).map_err(|e| e.to_string())?;
-            cfg[key] = value.clone();
-            util::write_json_ascii(&path, &cfg).map_err(|e| e.to_string())?;
-            agent.cfg.insert(key.into(), value.clone());
-            if key == "progress_updates" {
-                agent.load_prompt();
-            }
-            session::save_setting(key, value.clone())
-        }
+        _ => chat::set_option(agent, key, value.clone()),
     }
 }
 

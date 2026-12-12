@@ -7,6 +7,7 @@
 
 mod draft;
 mod recovery;
+mod suggestion;
 pub use draft::{quote_path, Attachment, Draft, IMAGE_LIMIT};
 pub use recovery::{Rewind, RewindRequest, RewindReview, UndoReview};
 
@@ -103,6 +104,21 @@ pub fn set_effort(agent: &mut Agent, dir: &Path, level: &str) -> Result<(), Stri
     session::save_session_setting(&agent.cfg, "reasoning_effort", json!(level))
 }
 
+/// Change just one persisted setting, preserving provider defaults and unrelated edits in the file.
+pub(crate) fn set_option(agent: &mut Agent, key: &str, value: Value) -> Result<(), String> {
+    let _lock = agent.session_lock().map_err(|e| e.to_string())?;
+    let path = agent.h.join("config.json");
+    let mut cfg = util::read_json(&path).map_err(|e| e.to_string())?;
+    let map = cfg.as_object_mut().ok_or("config.json must be a JSON object")?;
+    map.insert(key.into(), value.clone());
+    util::write_json_ascii(&path, &cfg).map_err(|e| e.to_string())?;
+    agent.cfg.insert(key.into(), value.clone());
+    if key == "progress_updates" {
+        agent.load_prompt();
+    }
+    session::save_setting(key, value)
+}
+
 pub struct Chat {
     /// The session folder; None for a new conversation until its first message.
     pub dir: Option<PathBuf>,
@@ -117,6 +133,8 @@ pub struct Chat {
     pub status: String,
     pub title: String,
     titling: crate::background::Titling,
+    question: Option<suggestion::Question>,
+    options: Map<String, Value>,
     named: Option<Receiver<String>>,
     /// Messages queued while the model works, until the runtime delivers them.
     pub queued: Vec<String>,
@@ -153,6 +171,8 @@ impl Chat {
             cfg: session::new_config(cwd, true, &overrides),
             status: String::new(),
             title: String::new(),
+            question: None,
+            options: Map::new(),
             titling: Default::default(),
             named: None,
             queued: vec![],
@@ -205,6 +225,8 @@ impl Chat {
             cfg: agent.cfg.clone(),
             status,
             title,
+            question: suggestion::Question::load(dir),
+            options: Map::new(),
             titling: Default::default(),
             named: None,
             queued: vec![],
@@ -257,6 +279,7 @@ impl Chat {
         if let Some(info) = session::info(&agent.h) {
             self.title = info.title;
         }
+        self.reload_question();
         true
     }
 
@@ -313,6 +336,7 @@ impl Chat {
         }
         let dir = self.dir.clone().unwrap();
         self.refresh();
+        self.question = None;
         let mut agent = self.agent.take().ok_or("the session is not open")?;
         let mut body = asked.clone();
         if self.fresh {
@@ -481,6 +505,14 @@ impl Chat {
                         self.named = Some(rx);
                     }
                     self.agent = Some(*agent);
+                    for (key, value) in std::mem::take(&mut self.options) {
+                        if let Err(e) = self.set_communication(&key, value == true, true) {
+                            self.conv.entries.push(crate::conversation::Entry::Note { text: e, error: true });
+                        }
+                    }
+                    if replied {
+                        self.reload_question();
+                    }
                     for draft in pending {
                         if !replied || self.send_draft(&draft, notify.clone()).is_err() {
                             self.give_back(draft);
@@ -491,9 +523,42 @@ impl Chat {
         }
     }
 
+    pub fn pending_communication(&self, key: &str) -> Option<bool> {
+        self.options.get(key).and_then(Value::as_bool)
+    }
+
+    /// The current-conversation scope also sets the default for new sessions, as in the browser.
+    pub fn set_communication(&mut self, key: &str, on: bool, current: bool) -> Result<(), String> {
+        if !matches!(key, "progress_updates" | "next_question") {
+            return Err(format!("{key} cannot be set here."));
+        }
+        if !current || self.dir.is_none() {
+            session::save_setting(key, json!(on))?;
+            if self.dir.is_none() {
+                self.cfg.insert(key.into(), json!(on));
+                self.overrides.insert(key.into(), json!(on));
+            }
+            return Ok(());
+        }
+        let Some(agent) = self.agent.as_mut() else {
+            self.options.insert(key.into(), json!(on));
+            return Ok(());
+        };
+        let result = set_option(agent, key, json!(on));
+        self.cfg = agent.cfg.clone();
+        if key == "next_question" {
+            self.question = None;
+            if self.cfg.get(key) == Some(&Value::Bool(true)) {
+                self.reload_question();
+            }
+        }
+        result
+    }
+
     pub fn set_model(&mut self, model: &str) -> Result<(), String> {
         match (self.agent.as_mut(), &self.dir) {
             (Some(agent), Some(dir)) => {
+                self.question = None;
                 switch_model(agent, dir, model)?;
                 self.cfg = agent.cfg.clone();
             }
@@ -510,6 +575,7 @@ impl Chat {
         validate_effort(&self.cfg, level)?;
         match (self.agent.as_mut(), &self.dir) {
             (Some(agent), Some(dir)) => {
+                self.question = None;
                 set_effort(agent, dir, level)?;
                 self.cfg = agent.cfg.clone();
             }

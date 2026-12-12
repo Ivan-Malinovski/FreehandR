@@ -1,5 +1,6 @@
 //! Session naming and next-message suggestions run outside the conversation. They never extend the
 //! editable transcript, perform a tool call or contribute to the main session's usage and trace.
+pub(crate) mod suggestion;
 use crate::{
     export, pyjson,
     runtime::{
