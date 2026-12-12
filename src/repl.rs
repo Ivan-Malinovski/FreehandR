@@ -208,6 +208,7 @@ pub struct Repl {
     fresh: bool,
     /// The models the picker offers, fetched once.
     models: Option<(String, Vec<String>)>,
+    window_refresh: Option<models::WindowRefresh>,
     /// On the full screen: the log the renderer writes to.
     log: Option<Arc<tui::ScreenLog>>,
     /// Messages typed while the model works (Python's `Session.queued`).
@@ -498,6 +499,7 @@ impl Repl {
             renderer,
             fresh,
             models: None,
+            window_refresh: None,
             log: None,
             queued,
             stage,
@@ -588,9 +590,7 @@ impl Repl {
     /// The session until the person leaves: on the full screen in a terminal, else with the input drawn in place
     /// below what was printed (the output goes to a file or a pipe).
     pub fn run(mut self, first: Option<String>) -> i32 {
-        if session::saved_models(&self.agent.cfg).is_none() {
-            crate::models::warm(&self.agent.cfg);
-        }
+        self.start_discovery();
         if std::io::stdout().is_terminal() {
             return Live::run(self, first);
         }
@@ -613,6 +613,7 @@ impl Repl {
                     }
                 },
             };
+            self.refresh_window();
             let text = line.trim();
             if text.is_empty() {
                 continue;
@@ -1306,8 +1307,9 @@ impl Live {
     /// The session's context window, for the stage: kept up between turns, and set as a turn starts, since a message
     /// given with the command starts one before the screen's loop. Only the full screen sets it: with no window an
     /// edit is not held, as there is no screen to play it.
-    fn sync_window(&self) {
-        if let Some(repl) = &self.repl {
+    fn sync_window(&mut self) {
+        if let Some(repl) = &mut self.repl {
+            repl.refresh_window();
             let window = repl.agent.cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w > 0.0);
             self.stage.lock().window = window;
         }

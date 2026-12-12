@@ -758,6 +758,11 @@ pub fn models_cache() -> Map<String, Value> {
     util::read_json(&auth::home().join("models.json")).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
+pub(crate) fn models_stale() -> bool {
+    let fetched = models_cache().get("fetched").and_then(Value::as_f64).unwrap_or_default();
+    util::now() - fetched > 24.0 * 3600.0
+}
+
 /// Cache model display names and context windows alongside the rest of the shared catalog.
 pub fn remember_models(models: &[(String, String, Option<i64>)]) -> std::io::Result<()> {
     let rows = models
@@ -1798,6 +1803,20 @@ mod tests {
         let r = f(dir.path());
         std::env::remove_var("FREEHAND_HOME");
         r
+    }
+
+    #[test]
+    fn plan_metadata_is_stale_after_a_day_or_if_the_fetch_time_is_missing() {
+        with_home(|path| {
+            let file = path.join("models.json");
+            assert!(models_stale());
+            for (age, stale) in [(0, false), (86300, false), (86401, true)] {
+                util::write_json(&file, &json!({"fetched":util::now()-f64::from(age)})).unwrap();
+                assert_eq!(models_stale(), stale);
+            }
+            util::write_json(&file, &json!({"fetched":null})).unwrap();
+            assert!(models_stale());
+        });
     }
 
     #[test]

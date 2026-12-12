@@ -80,7 +80,7 @@ pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
 }
 
 const FRESH: Duration = Duration::from_secs(600);
-type Pending = Arc<OnceLock<Result<Vec<String>, DiscoveryError>>>;
+pub(crate) type Pending = Arc<OnceLock<Result<Vec<String>, DiscoveryError>>>;
 
 #[derive(Default)]
 struct Cache {
@@ -111,20 +111,25 @@ pub(crate) fn ready(cfg: &Config) -> bool {
 }
 
 /// Start discovery without holding up the first prompt. An early picker joins the same request.
-pub(crate) fn warm(cfg: &Config) {
+pub(crate) fn warm(cfg: &Config) -> Option<Pending> {
     let key = identity(cfg);
     let mut cache = LISTS.lock().unwrap();
-    if cache.warming.contains_key(&key) || cache.seen.get(&key).is_some_and(|(when, _)| when.elapsed() < FRESH) {
-        return;
+    if let Some(request) = cache.warming.get(&key) {
+        return Some(request.clone());
+    }
+    if cache.seen.get(&key).is_some_and(|(when, _)| when.elapsed() < FRESH) {
+        return None;
     }
     let pending = Pending::default();
     cache.warming.insert(key.clone(), pending.clone());
     drop(cache);
     let cfg = cfg.clone();
+    let request = pending.clone();
     std::thread::spawn(move || {
-        pending.get_or_init(|| discover(&cfg));
+        request.get_or_init(|| discover(&cfg));
         LISTS.lock().unwrap().warming.remove(&key);
     });
+    Some(pending)
 }
 
 fn models_now(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
@@ -153,6 +158,14 @@ pub(crate) fn vertex_guidance() -> String {
     })
 }
 
+pub(crate) fn plan_catalog(cfg: &Config) -> bool {
+    let official = providers::defaults(providers::RESPONSES).0;
+    setting(cfg, "provider", providers::RESPONSES) == providers::RESPONSES
+        && !cfg.get("gateway").is_some_and(Value::is_object)
+        && setting(cfg, "api_base", official).trim_end_matches('/') == official.trim_end_matches('/')
+        && agent::plan_signs(cfg)
+}
+
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let name = setting(cfg, "provider", providers::RESPONSES);
     if name == providers::COPILOT {
@@ -163,10 +176,7 @@ fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let base = setting(cfg, "api_base", providers::defaults(name).0);
     let mode = setting(cfg, "auth", "auto");
     let key = |cfg: &Config| providers::api_key(setting(cfg, "api_key_env", ""));
-    let plan = name == providers::RESPONSES
-        && !cfg.get("gateway").is_some_and(Value::is_object)
-        && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
-        && agent::plan_signs(cfg);
+    let plan = plan_catalog(cfg);
     let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
     } else if mode == "google" {
@@ -298,6 +308,26 @@ pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_official_plan_refreshes_a_live_session_window() {
+        let mut cfg = json!({"auth":"chatgpt"}).as_object().unwrap().clone();
+        assert!(plan_catalog(&cfg));
+        for (key, value) in [
+            ("gateway", json!({"api_base":"http://example.invalid"})),
+            ("api_base", json!("http://example.invalid")),
+            ("provider", json!(providers::CHAT)),
+            ("auth", json!("api_key")),
+            ("auth", json!("none")),
+        ] {
+            let old = cfg.insert(key.into(), value);
+            assert!(!plan_catalog(&cfg));
+            cfg.remove(key);
+            if let Some(v) = old {
+                cfg.insert(key.into(), v);
+            }
+        }
+    }
+
     #[test]
     fn stale_lists_open_immediately_and_refresh_only_their_service() {
         // A Responses address without a named key returns an empty list without contacting any server.

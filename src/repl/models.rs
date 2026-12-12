@@ -2,7 +2,7 @@
 use super::Repl;
 use crate::runtime::providers;
 use crate::tui::{self, Choice, Choices};
-use crate::{chat, models, session};
+use crate::{chat, models, session, util};
 use serde_json::Value;
 
 fn label<'a>(level: &'a str, offered: &[&str]) -> &'a str {
@@ -64,7 +64,68 @@ pub(super) fn close(wanted: &str, available: &[String], cutoff: f64) -> Vec<Stri
     scored.into_iter().take(3).map(|(_, m)| m.clone()).collect()
 }
 
+/// Apply the plan's daily metadata refresh between turns. A delayed reply belongs only to the
+/// connection, model and automatic window for which it was requested.
+pub(super) struct WindowRefresh {
+    request: models::Pending,
+    scope: String,
+    model: String,
+    previous: Value,
+}
+
+impl WindowRefresh {
+    fn new(cfg: &models::Config, request: models::Pending) -> Self {
+        Self {
+            request,
+            scope: models::scope(cfg),
+            model: cfg.get("model").and_then(Value::as_str).unwrap_or_default().into(),
+            previous: cfg.get("context_window").cloned().unwrap_or_default(),
+        }
+    }
+
+    fn still_current(&self, cfg: &models::Config) -> bool {
+        cfg.get("model").is_some_and(|m| m == &self.model)
+            && cfg.get("context_window").unwrap_or(&Value::Null) == &self.previous
+            && models::scope(cfg) == self.scope
+            && !util::truthy(cfg.get("model_defaults").and_then(|m| m.get("context_window")))
+            && !util::truthy(
+                cfg.get("model_options").and_then(|m| m.get(&self.model)).and_then(|m| m.get("context_window")),
+            )
+    }
+}
+
 impl Repl {
+    pub(super) fn start_discovery(&mut self) {
+        let cfg = &self.agent.cfg;
+        if session::saved_models(cfg).is_some() {
+            return;
+        }
+        let stale = models::plan_catalog(cfg) && session::models_stale();
+        let request = models::warm(cfg);
+        self.window_refresh = request.filter(|_| stale).map(|r| WindowRefresh::new(cfg, r));
+    }
+
+    pub(super) fn refresh_window(&mut self) {
+        let Some(refresh) = self.window_refresh.take_if(|r| r.request.get().is_some()) else { return };
+        if !matches!(refresh.request.get(), Some(Ok(_))) || !refresh.still_current(&self.agent.cfg) {
+            return;
+        }
+        let Some(window) = session::context_window(&refresh.model).map(Value::from) else { return };
+        if window == refresh.previous {
+            return;
+        }
+        let Ok(_lock) = self.agent.session_lock() else { return };
+        let path = self.dir.join("config.json");
+        let Ok(mut saved) = util::read_json(&path) else { return };
+        if !saved.as_object().is_some_and(|cfg| refresh.still_current(cfg)) {
+            return;
+        }
+        saved["context_window"] = window.clone();
+        if util::write_json_ascii(&path, &saved).is_ok() {
+            self.agent.cfg.insert("context_window".into(), window);
+        }
+    }
+
     fn effort(&self) -> &str {
         self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("None")
     }
@@ -218,6 +279,62 @@ impl Repl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_plan_refresh_updates_only_the_original_sessions_automatic_window() {
+        use crate::util::{read_json, write_json_ascii};
+        use serde_json::json;
+        for change in ["none", "disk", "model", "route", "window", "pinned", "options", "blocked", "offline"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.json");
+            let mut config = json!({
+                "provider":providers::RESPONSES, "api_base":providers::defaults(providers::RESPONSES).0,
+                "auth":"chatgpt", "model":"gpt-6.1-sol", "workdir":tmp.path(), "context_window":2048,
+                "title":"café"});
+            if change == "pinned" {
+                config["model_defaults"] = json!({"context_window":2048});
+            }
+            if change == "options" {
+                config["model_options"] = json!({"gpt-6.1-sol":{"context_window":2048}});
+            }
+            write_json_ascii(&path, &config).unwrap();
+            let mut repl = Repl::open(tmp.path(), tmp.path()).unwrap();
+            // Complete the shared lookup by hand. No sign-in or service request is made.
+            let result = models::Pending::default();
+            repl.window_refresh = Some(WindowRefresh::new(&repl.agent.cfg, result.clone()));
+            repl.refresh_window();
+            assert!(repl.window_refresh.is_some());
+            let guard = (change == "blocked").then(|| repl.agent.session_lock().unwrap());
+            match change {
+                "disk" => config["context_window"] = json!(1024),
+                "model" => config["model"] = json!("gpt-6.2-sol"),
+                "route" => config["api_base"] = json!("https://example.invalid"),
+                "window" => {
+                    repl.agent.cfg.insert("context_window".into(), json!(4096));
+                }
+                _ => {}
+            }
+            config["title"] = json!("edited café");
+            write_json_ascii(&path, &config).unwrap();
+            let reply = if change == "offline" {
+                Err(models::DiscoveryError { code: "network", message: "offline".into() })
+            } else {
+                Ok(vec!["gpt-6.1-sol".into()])
+            };
+            result.set(reply).unwrap();
+            repl.refresh_window();
+            drop(guard);
+            if change == "none" {
+                config["context_window"] = json!(session::context_window("gpt-6.1-sol").unwrap());
+                assert_ne!(config["context_window"], 2048);
+                assert_eq!(repl.agent.cfg["context_window"], config["context_window"]);
+            } else {
+                assert_eq!(repl.agent.cfg["context_window"], if change == "window" { 4096 } else { 2048 }, "{change}");
+            }
+            assert_eq!(read_json(&path).unwrap(), config, "{change}");
+            assert!(std::fs::read_to_string(&path).unwrap().is_ascii());
+        }
+    }
+
     #[test]
     fn typo_suggestions_prioritize_the_closest_model_and_efforts_use_toggle_labels() {
         let list = vec!["gpt-6".into(), "unrelated".into(), "gpt-6.1-sol".into()];
