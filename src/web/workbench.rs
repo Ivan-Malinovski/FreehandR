@@ -3,6 +3,7 @@ mod advanced;
 pub(super) mod connections;
 mod folders;
 pub(super) mod git;
+pub(super) mod limits;
 mod scripts;
 use super::{
     live::{self, Conversation},
@@ -143,6 +144,7 @@ impl Hub {
             "git-summary" => git::summary(self, &self.place(d)?.0, d["pr"] != "0"),
             "scripts" => self.scripts(d, false),
             "connections" => connections::overview(),
+            "limits" => Ok(self.limits.list(d["fresh"] == "1")),
             "skills" => advanced::skills(),
             "advanced" => advanced::get(),
             "health" => Ok(self.health()),
@@ -171,6 +173,7 @@ impl Hub {
 
     pub(super) fn workbench_post(&self, action: &str, d: &Value) -> Result<Value> {
         match action {
+            "limits-install" => return self.limits.install(d),
             "connection-models" => return connections::discover(d, &self.cwd),
             "connection" => return connections::mutate(d),
             "advanced" => return advanced::save(d),

@@ -22,21 +22,7 @@ use std::time::{Duration, Instant};
 pub const JSON_SCHEMA: i64 = 1;
 const OUTPUT_LINES: usize = 6;
 
-/// Text from the model or a command with terminal control sequences removed: written raw, they act on the terminal
-/// (clear the screen, move the cursor, set the clipboard) instead of being read. Newlines and tabs stay.
-/// Unlike the Python `clean`, it also removes the 8-bit controls (U+0080 to U+009F), which some terminals act on.
-pub fn clean(text: &str) -> String {
-    static ESCAPES: OnceLock<Regex> = OnceLock::new();
-    let re = ESCAPES.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?:\x1b\[|\x{9b})[0-9;?<>=]*[ -/]*[@-~]",
-            r"|(?:\x1b\]|\x{9d})[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})",
-            r"|\x1b[()][A-Z0-9]|[\x00-\x08\x0b-\x1f\x7f-\x{9f}]"
-        ))
-        .unwrap()
-    });
-    re.replace_all(text, "").into_owned()
-}
+pub use crate::util::clean;
 
 pub fn kfmt(n: f64) -> String {
     if n >= 1e6 {

@@ -11,6 +11,7 @@ pub mod export;
 pub mod gui;
 pub mod hooks;
 pub mod inputs;
+mod json_process;
 pub mod markdown;
 pub mod mcp;
 pub mod meter;

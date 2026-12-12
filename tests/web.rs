@@ -59,7 +59,7 @@ fn answer(result: Result<ureq::Response, ureq::Error>) -> ureq::Response {
 
 impl App {
     fn start(fake: Option<&Fake>) -> Self {
-        let (tmp, cwd, home, mut cmd) = sandbox();
+        let (tmp, cwd, home, cmd) = sandbox();
         if let Some(f) = fake {
             util::write_json(
                 &home.join("config.json"),
@@ -68,6 +68,10 @@ impl App {
             )
             .unwrap();
         }
+        Self::launch(tmp, cwd, home, cmd)
+    }
+
+    fn launch(tmp: tempfile::TempDir, cwd: PathBuf, home: PathBuf, mut cmd: Command) -> Self {
         let mut proc = cmd.arg("--json").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
         let start = line(proc.stdout.take().unwrap());
         assert_eq!(start["version"], freehand::runtime::agent::VERSION);
@@ -819,4 +823,27 @@ fn a_tab_follows_a_cli_turn_and_the_next_message_continues_its_transcript() {
     assert_eq!(sent.matches("from the terminal").count(), 1);
     assert!(!sent.contains("never sent"));
     assert_eq!(sent.matches("<context>").count(), 1);
+}
+
+#[test]
+fn limits_install_is_a_fixed_command_requires_confirmation_and_never_accepts_arguments() {
+    let (tmp, cwd, home, mut cmd) = sandbox();
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let npm = bin.join("npm");
+    std::fs::write(&npm, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n").unwrap();
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fake = bin.join("codex");
+    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cmd.env("PATH", &bin);
+    let a = App::launch(tmp, cwd, home, cmd);
+    let api = "/api/workbench/limits-install";
+    assert_eq!(a.get("/api/workbench/limits"), json!({"items":[]}));
+    assert_eq!(a.post(api, json!({"service":"chatgpt"})).0, 400);
+    assert_eq!(a.ok(api, json!({"service":"chatgpt --extra","confirm":true}))["ok"], false);
+    let args = a.cwd.join("args");
+    assert!(!args.exists());
+    assert_eq!(a.ok(api, json!({"service":"chatgpt","args":["more"],"confirm":true}))["ok"], true);
+    assert_eq!(std::fs::read_to_string(args).unwrap(), "install\n-g\n@openai/codex\n");
 }
