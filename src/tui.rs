@@ -2721,7 +2721,7 @@ mod tests {
         let f = input_frame(&input, 80, &footer(), Instant::now());
         let rows: Vec<String> = f.rows.iter().map(|r| plain(r)).collect();
         assert_eq!(rows[0], " ┆");
-        assert_eq!(rows[1], ""); // the activity line, not ported yet
+        assert_eq!(rows[1], ""); // No activity until the worker reports its first step.
         assert_eq!(rows[2], " │  ↳ first · at the next step");
         assert_eq!(rows[3], " │  ↳ second · at the next step · ↑ takes it back");
         assert_eq!(rows[4], "");

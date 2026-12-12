@@ -406,6 +406,47 @@ impl Queue {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Alert {
+    Bell,
+    System(String),
+}
+
+fn turn_alert(elapsed: f64, status: &str, mode: Option<&str>, mac: bool) -> Option<Alert> {
+    if elapsed < 30.0 || mode == Some("off") {
+        None
+    } else if mac && mode == Some("system") {
+        let message = match status {
+            "replied" | "done" => "Turn finished".into(),
+            _ => format!("Turn ended: {status}"),
+        };
+        Some(Alert::System(message))
+    } else {
+        Some(Alert::Bell)
+    }
+}
+
+fn notify(elapsed: f64, status: &str) {
+    let settings = session::load_settings();
+    let mode = settings.get("notify").and_then(Value::as_str);
+    match turn_alert(elapsed, status, mode, cfg!(target_os = "macos")) {
+        Some(Alert::Bell) => {
+            // Ring once, outside the log. Redraws and the scrollback copy must not repeat it.
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\x07");
+            let _ = out.flush();
+        }
+        Some(Alert::System(message)) => {
+            // Pass the status as data, and give the helper no access to the interactive terminal.
+            let script = "on run argv\ndisplay notification (item 1 of argv) with title \"Freehand\"\nend run";
+            let mut cmd = Command::new("osascript");
+            cmd.args(["-e", script, &message]);
+            let _ = crate::process::capture(&mut cmd, &[], Duration::from_secs(5), 0);
+        }
+        None => {}
+    }
+}
+
 impl Repl {
     pub fn open(dir: &Path, cwd: &Path) -> Result<Repl, String> {
         let mut log = Renderer::stdout();
@@ -713,11 +754,11 @@ impl Repl {
         if self.agent.submitted {
             self.fresh = false;
         }
-        let elapsed = t0.elapsed().as_secs_f64();
         // a context edit just before the end plays out first; a stopped or failed turn cuts it short
         self.stage.wait(&self.renderer, result.is_err());
         match result {
             Ok((status, summary)) => {
+                let elapsed = t0.elapsed().as_secs_f64();
                 crate::hooks::post_turn(&self.dir, &self.cwd, &status, elapsed);
                 let mut r = self.renderer.lock().unwrap();
                 let replied = status == "replied" || status == "done";
@@ -726,6 +767,22 @@ impl Repl {
                     self.titling.start(&self.dir, |_| {});
                 }
                 r.end_turn(&status, &summary, elapsed);
+                // Python checks the last reported usage here, even if the footer shows an edit estimate.
+                let used = self.agent.meta.get("last_context_tokens").and_then(Value::as_f64).unwrap_or_default();
+                if let Some(window) = self.agent.cfg.get("context_window").and_then(Value::as_f64) {
+                    if window > 0.0 && used >= 0.85 * window && status != "context_full" {
+                        r.notice(
+                            &format!(
+                                "The context is {:.0}% full. The model sees this too and can trim its transcript; \
+                                 /context lets you do it.",
+                                100.0 * used / window
+                            ),
+                            "warn",
+                        );
+                    }
+                }
+                drop(r);
+                notify(elapsed, &status);
                 replied
             }
             Err(TurnError::Cancelled) => {
@@ -1621,6 +1678,20 @@ mod tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn long_turn_notifications_follow_the_current_preference_and_platform() {
+        assert_eq!(turn_alert(29.999, "done", None, true), None);
+        assert_eq!(turn_alert(30.0, "done", None, true), Some(Alert::Bell));
+        assert_eq!(turn_alert(30.0, "error", Some("bell"), false), Some(Alert::Bell));
+        assert_eq!(turn_alert(60.0, "done", Some("off"), true), None);
+        assert_eq!(turn_alert(60.0, "done", Some("system"), false), Some(Alert::Bell));
+        for (status, message) in
+            [("replied", "Turn finished"), ("done", "Turn finished"), ("error", "Turn ended: error")]
+        {
+            assert_eq!(turn_alert(30.0, status, Some("system"), true), Some(Alert::System(message.into())));
         }
     }
 

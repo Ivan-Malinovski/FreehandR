@@ -203,13 +203,17 @@ fn mode(raw: &str, n: u32) -> Option<bool> {
 }
 
 fn reply_text(text: &str) -> String {
+    reply_with_usage(text, usage())
+}
+
+fn reply_with_usage(text: &str, usage: serde_json::Value) -> String {
     sse(&[
         json!({"type": "response.output_text.delta", "delta": text}),
         json!({"type": "response.output_item.done", "output_index": 0,
                "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text",
                    "text": text}]}}),
         json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.1-sol",
-            "usage": usage()}}),
+            "usage": usage}}),
     ])
 }
 
@@ -1291,4 +1295,28 @@ fn a_manual_palette_ignores_late_reports_and_preserves_bracketed_text() {
     let requests = server.requests.lock().unwrap();
     assert!(last_user_text(&requests[0]).ends_with("draft paste\x1b[?997;1n"));
     assert_eq!(mode(&p.raw(), 2031), None);
+}
+
+#[test]
+fn warn_at_eighty_five_percent_of_the_model_window_after_the_turn() {
+    let response = |text: &str, n| {
+        let mut usage = usage();
+        usage["input_tokens"] = json!(n);
+        Reply::Sse(reply_with_usage(text, usage))
+    };
+    let fake = serve(vec![response("first reply", 424_999), response("second reply", 425_000)]);
+    let mut p = Pty::start_args(&fake.base, false, &["--model", "gpt-6.1-sol"]);
+    p.wait_for("Ask anything", 1);
+    p.send("below\r");
+    p.wait_input("Worked for", "Ask anything");
+    assert!(!plain(&p.raw()).contains("The context is "));
+    p.send("threshold\r");
+    p.wait_input("second reply", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    let raw = p.raw();
+    let scrollback = plain(raw.rsplit_once("\x1b[?1049l").unwrap().1);
+    assert_eq!(scrollback.matches("The context is 85% full.").count(), 1, "{scrollback}");
+    assert!(scrollback.contains("The model sees this too and can trim its transcript"));
+    assert!(!scrollback.contains('\x07'));
 }
