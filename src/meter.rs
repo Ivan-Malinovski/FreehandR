@@ -775,6 +775,12 @@ mod tests {
         x == y || (x - y).abs() <= f64::EPSILON * x.abs().max(y.abs())
     }
 
+    // The recorded sin, cos and exp can differ by a last bit across libm implementations, before
+    // multiplication and rounding in the fixture. Every rendered cell is still checked exactly.
+    fn same_motion(x: f64, recorded: &Value) -> bool {
+        same(x, recorded) || x.to_bits().abs_diff(f(recorded).to_bits()) <= 4
+    }
+
     /// Cells as runs of [text, style], neighbours with one style joined, as the recording writes them.
     fn runs(cells: &[Cell]) -> Value {
         let mut out: Vec<(String, String)> = vec![];
@@ -853,12 +859,18 @@ mod tests {
     fn a_slam_moves_its_edge_and_throws_its_sparks_as_in_python() {
         let py = python();
         for (slam, case) in slams(&py).iter().zip(py["slams"].as_array().unwrap()) {
-            for (&(a, b, c, d), want) in slam.sparks.iter().zip(case["sparks"].as_array().unwrap()) {
-                assert!([a, b, c, d].iter().enumerate().all(|(i, &x)| same(x, &want[i])), "{a} {b} {c} {d} {want}");
+            let sparks = case["sparks"].as_array().unwrap();
+            assert_eq!(slam.sparks.len(), sparks.len());
+            for (&(x, y, life, offset), want) in slam.sparks.iter().zip(sparks) {
+                assert!(same_motion(x, &want[0]) && same_motion(y, &want[1]), "{x} {y} {want}");
+                assert!(same(life, &want[2]) && same(offset, &want[3]), "{life} {offset} {want}");
             }
             assert!(same(slam.top_speed, &case["top_speed"]));
             for e in case["edge"].as_array().unwrap() {
-                assert!(same(slam.edge(f(&e[0])), &e[1]), "frame {}", e[0]);
+                let frame = f(&e[0]);
+                let edge = slam.edge(frame);
+                let matches = if frame < HIT { same(edge, &e[1]) } else { same_motion(edge, &e[1]) };
+                assert!(matches, "frame {frame}: {edge} vs {}", e[1]);
             }
             assert_eq!(runs(&slam.line(&DARK)), case["line"]);
             for d in case["done"].as_array().unwrap() {
