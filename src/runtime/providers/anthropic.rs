@@ -20,6 +20,11 @@ use std::sync::OnceLock;
 
 pub struct Anthropic;
 
+pub(crate) fn vertex_base(base: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^https?://[^/]+/v1/projects/[^/]+/locations/[^/]+/?$").unwrap()).is_match(base)
+}
+
 pub const MAX_TOKENS: i64 = 128_000; // max_output_tokens null = the model's maximum
 pub const CACHE_BREAKPOINTS: usize = 4; // the API's limit per request, the top-level automatic breakpoint included
 pub const API_VERSION: &str = "2023-06-01";
@@ -657,14 +662,7 @@ impl Provider for Anthropic {
         _kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
-        if req.cfg.get("auth").and_then(Value::as_str) == Some("google") {
-            return Err(CallError::Http {
-                status: 401,
-                body: crate::pyjson::dumps(&json!({"error": {"type": "authentication_error",
-                        "message": crate::runtime::auth::GOOGLE_UNSUPPORTED}})),
-                retry_after: None,
-            });
-        }
+        let vertex = req.cfg.get("auth").and_then(Value::as_str) == Some("google");
         let Some(token) = token else {
             let need = match super::key_env(req.cfg, self.name()) {
                 Some(env) => format!("set {env}"),
@@ -686,13 +684,32 @@ impl Provider for Anthropic {
         }
         wire.insert("stream".into(), json!(true));
         let base = req.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(self.api_base());
-        let url = format!("{}/v1/messages", base.trim_end_matches('/'));
-        let headers = vec![
+        let mut headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Accept".to_string(), "text/event-stream".to_string()),
-            ("x-api-key".to_string(), token.to_string()),
             ("anthropic-version".to_string(), API_VERSION.to_string()),
         ];
+        let base = base.trim_end_matches('/');
+        let url = if vertex {
+            if !vertex_base(base) {
+                return Err(CallError::Http {
+                    status: 400,
+                    body: "Invalid Vertex AI project or location.".into(),
+                    retry_after: None,
+                });
+            }
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
+            let model = wire.remove("model").unwrap_or_default();
+            let model = model.as_str().unwrap_or_default();
+            const SEGMENT: &percent_encoding::AsciiSet =
+                &percent_encoding::CONTROLS.add(b'/').add(b'%').add(b'?').add(b'#').add(b' ');
+            let model = percent_encoding::utf8_percent_encode(model, SEGMENT);
+            wire.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+            format!("{base}/publishers/anthropic/models/{model}:streamRawPredict")
+        } else {
+            headers.push(("x-api-key".into(), token.to_string()));
+            format!("{base}/v1/messages")
+        };
         let data = match post(hooks, &url, &headers, &wire)? {
             Answer::Stream(mut s) => {
                 let ra = s.retry_after;

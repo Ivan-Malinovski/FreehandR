@@ -721,7 +721,7 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     let mode = cfg.get("auth").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("auto");
     let env = providers::key_env(cfg, name).unwrap_or_default();
     if mode == "google" {
-        return Some(auth::GOOGLE_UNSUPPORTED.into());
+        return auth::google_problem();
     }
     if mode == "none" || name == CHAT {
         return None;

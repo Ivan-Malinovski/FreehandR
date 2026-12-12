@@ -110,6 +110,9 @@ pub enum Cmd {
         /// the resource name in an Azure service's address (azure, azure-claude)
         #[arg(long)]
         resource: Option<String>,
+        /// Google Cloud project ID for vertex or vertex-claude
+        #[arg(long)]
+        project: Option<String>,
         /// the deployment name an Azure service calls the model by
         #[arg(long)]
         deployment: Option<String>,
@@ -342,9 +345,29 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
     if let Some(cmd) = args.command.take() {
         return match cmd {
-            Cmd::Login { service, key_env, default, region, resource, deployment, new_account, port, no_browser } => {
-                cmd_login(&service, key_env, default, region, resource, deployment, new_account, port, no_browser)
-            }
+            Cmd::Login {
+                service,
+                key_env,
+                default,
+                region,
+                resource,
+                deployment,
+                project,
+                new_account,
+                port,
+                no_browser,
+            } => cmd_login(
+                &service,
+                key_env,
+                default,
+                region,
+                resource,
+                deployment,
+                project,
+                new_account,
+                port,
+                no_browser,
+            ),
             Cmd::Logout { service, key_env } => cmd_logout(&service, key_env),
             Cmd::Status => cmd_status(),
             Cmd::Models { provider, sync, catalog_url } => {
@@ -743,6 +766,20 @@ on your own machine instead, or publish the port."
     None
 }
 
+pub(crate) fn use_google(svc: &session::Service, project: &str, show_file: bool) -> Result<String, String> {
+    if let Some(problem) = session::place_problem("project", project) {
+        return Err(problem.to_owned());
+    }
+    let settings = session::service_settings(svc.name, &[("project".into(), project.into())], None)?;
+    let dropped = session::set_default_provider(svc.provider, &settings)?;
+    let mut message = format!("New sessions use {} in the project {project}", svc.label);
+    if !dropped.is_empty() {
+        let path = if show_file { format!(" from {}", session::settings_path().display()) } else { String::new() };
+        message.push_str(&format!(" (removed the previous provider's {}{path})", dropped.join(", ")));
+    }
+    Ok(message + ".")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_login(
     service: &str,
@@ -751,11 +788,29 @@ fn cmd_login(
     region: Option<String>,
     resource: Option<String>,
     deployment: Option<String>,
+    project: Option<String>,
     new_account: bool,
     port: u16,
     no_browser: bool,
 ) -> i32 {
-    if key_env.is_none() && ["copilot", "vertex", "vertex-claude"].contains(&service) {
+    if key_env.is_none() && matches!(service, "vertex" | "vertex-claude") {
+        let svc = session::service(service).unwrap();
+        let offered = session::service_places(service).into_iter().next().unwrap().1;
+        let value = project.unwrap_or_else(|| read_line(&format!("{} project", svc.label), &offered));
+        let value = value.trim();
+        match use_google(svc, value, true) {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("{e}{}", if value.is_empty() { " Pass --project." } else { "" });
+                return 1;
+            }
+        }
+        if let Some(problem) = auth::google_problem() {
+            eprintln!("{problem}");
+        }
+        return 0;
+    }
+    if key_env.is_none() && service == "copilot" {
         eprintln!("{service} is not supported by the Rust port of Freehand; use the Python Freehand for it.");
         return 1;
     }
@@ -765,7 +820,7 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Services: chatgpt, {}.",
+            "Unknown service '{service}'. Services: chatgpt, vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
         return 2;
@@ -1073,6 +1128,10 @@ fn cmd_models(provider: Option<String>) -> i32 {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    if gw.is_none() && mine && pick("auth").as_deref() == Some("google") {
+        eprintln!("{}", crate::models::vertex_guidance());
+        return 1;
+    }
     let base = pick("api_base").unwrap_or_else(|| default_base.to_string());
     let signs = json!({"api_base": base, "api_key_env": pick("api_key_env")});
     let env = providers::key_env(signs.as_object().unwrap(), &name).unwrap_or_default();

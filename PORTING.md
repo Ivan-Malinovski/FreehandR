@@ -107,6 +107,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Resume replay, /copy and /copy code, /diff, /undo, Esc Esc rewind | ported, including recovery after an explicit overwrite |
 | Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal, native app, web and ACP sessions |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
+| Vertex AI and Vertex AI Claude | [Application Default Credentials](src/runtime/auth/google.rs) uses Google’s Rust SDK for refresh. `login vertex` and `login vertex-claude` save the project and route only. The existing Google sign-in stays outside Freehand. |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
 | ACP v1 (`freehand acp`) | Concurrent editor sessions over stdio, streaming and cancellation, load and replay, embedded context, images, private stdio and HTTP MCP brokers. Only names and the socket location persist. |
@@ -135,7 +136,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
-| Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
 | Responses over WebSocket | `runtime/wsclient.py` | HTTP streaming only |
 | Harbor benchmark integration | `integrations/harbor.py` | |
 

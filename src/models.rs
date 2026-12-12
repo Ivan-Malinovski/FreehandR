@@ -120,6 +120,14 @@ fn models_now(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     Ok(names)
 }
 
+pub(crate) fn vertex_guidance() -> String {
+    auth::google_problem().unwrap_or_else(|| {
+        "Vertex AI does not list its models here; enter a model ID, like \
+        google/gemini-4-neon or claude-opus-5-5."
+            .into()
+    })
+}
+
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let name = setting(cfg, "provider", providers::RESPONSES);
     let base = setting(cfg, "api_base", providers::defaults(name).0);
@@ -128,10 +136,7 @@ fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
     } else if mode == "google" {
-        return Err(DiscoveryError::credentials(
-            "Vertex AI does not list its models here; enter a model ID, like google/gemini-4-neon or \
-            claude-opus-5-5.",
-        ));
+        return Err(DiscoveryError::credentials(vertex_guidance()));
     } else if name == providers::RESPONSES
         && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
         && agent::plan_signs(cfg)

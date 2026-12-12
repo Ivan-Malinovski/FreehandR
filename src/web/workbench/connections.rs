@@ -30,8 +30,12 @@ pub(in crate::web) fn credential(cfg: &Obj) -> Value {
     let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
     let env = key_env(cfg);
     let saved = store.api_keys().contains_key(&env);
-    if provider(cfg) == COPILOT || mode == "google" {
-        return json!({"source":"","ready":false,"variable":if mode=="google"{""}else{"COPILOT_GITHUB_TOKEN"},
+    if mode == "google" {
+        let ready = auth::google_problem().is_none();
+        return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
+    }
+    if provider(cfg) == COPILOT {
+        return json!({"source":"","ready":false,"variable":"COPILOT_GITHUB_TOKEN",
             "saved":false});
     }
     let source = if mode == "none" {
@@ -78,7 +82,7 @@ fn preset(svc: &session::Service) -> Value {
         value["deployment"] = json!(true);
     }
     if svc.auth == Some("google") {
-        value["signin"] = json!(auth::GOOGLE_UNSUPPORTED);
+        value["signin"] = json!(auth::google_problem().unwrap_or_default());
     }
     value
 }
@@ -145,8 +149,7 @@ fn validate(v: &Value) -> Result<Obj> {
             "The Google Cloud sign-in is for Vertex AI's Chat Completions or Claude.",
         )?;
         require(
-            name != ANTHROPIC
-                || regex::Regex::new(r"^https?://[^/]+/v1/projects/[^/]+/locations/[^/]+$").unwrap().is_match(base),
+            name != ANTHROPIC || providers::anthropic::vertex_base(base),
             "Claude on Vertex AI is reached at https://aiplatform.googleapis.com/v1/\
             projects/<project>/locations/<location>.",
         )?;

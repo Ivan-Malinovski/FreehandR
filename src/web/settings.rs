@@ -70,9 +70,10 @@ pub(super) fn credentials() -> Vec<Value> {
             "provider":svc.provider,"detail":env,"source":source,"present":!source.is_empty(),
             "primary":matches!(svc.name,"openai"|"anthropic")}));
     }
+    let google = auth::google_problem().is_none();
     for svc in session::services().iter().filter(|s| s.auth == Some("google")) {
         rows.push(json!({"id":svc.name,"name":svc.label,"label":svc.label,"provider":svc.provider,
-            "present":false,"source":"","detail":"Google Cloud sign-in","primary":false}));
+            "present":google,"source":if google{"sign-in"}else{""},"detail":"Google Cloud sign-in","primary":false}));
     }
     rows
 }

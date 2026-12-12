@@ -161,7 +161,15 @@ impl Repl {
         } else {
             None
         };
-        let Some(env) = svc.api_key_env else { return Err(auth::GOOGLE_UNSUPPORTED.into()) };
+        if svc.auth == Some("google") {
+            let project = places.iter().find(|(k, _)| k == "project").map(|(_, v)| v.as_str()).unwrap_or("");
+            self.report(&cli::use_google(svc, project, false)?, "ok");
+            if let Some(problem) = auth::google_problem() {
+                self.report(&problem, "dim");
+            }
+            return Ok(());
+        }
+        let env = svc.api_key_env.ok_or("This service has no key variable.")?;
         let path = auth::Store::default().path;
         let title = format!("{label} API key");
         let detail = format!(

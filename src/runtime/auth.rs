@@ -700,13 +700,8 @@ pub fn list_models(token: &str, api_base: &str, timeout: Duration) -> Result<Vec
         .unwrap_or_default())
 }
 
-pub const GOOGLE_UNSUPPORTED: &str = "Vertex AI signs requests with a Google Cloud sign-in, which the Rust port of \
-Freehand does not support yet; use the Python Freehand for Vertex AI";
-
-/// Vertex AI's access token. Not supported in this port: the person is told so instead of a failed request.
-pub fn google_token(_force_refresh: bool) -> Result<String, AuthError> {
-    Err(AuthError::NeedLogin(GOOGLE_UNSUPPORTED.into()))
-}
+mod google;
+pub use google::{problem as google_problem, token as google_token};
 
 #[cfg(test)]
 mod tests {

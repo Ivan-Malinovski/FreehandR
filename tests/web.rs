@@ -847,3 +847,33 @@ fn limits_install_is_a_fixed_command_requires_confirmation_and_never_accepts_arg
     assert_eq!(a.ok(api, json!({"service":"chatgpt","args":["more"],"confirm":true}))["ok"], true);
     assert_eq!(std::fs::read_to_string(args).unwrap(), "install\n-g\n@openai/codex\n");
 }
+
+#[test]
+fn vertex_profiles_use_the_google_sign_in_and_offer_guidance_instead_of_sending_a_model_list_request() {
+    let a = App::start(None);
+    let overview = "/api/workbench/connections";
+    let v = a.get(overview);
+    let preset = v["presets"].as_array().unwrap().iter().find(|v| v["id"] == "vertex").unwrap();
+    assert_eq!(preset["config"]["auth"], "google");
+    assert!(preset["config"].get("api_key_env").is_none());
+    assert!(preset["signin"].as_str().unwrap().contains("gcloud auth application-default login"));
+    let path = "/api/workbench/connection";
+    let mut profile = json!({"name":"Cloud","default":true,"config":preset["config"]});
+    assert_eq!(a.post(path, profile.clone()).0, 400);
+    profile["config"]["api_base"] = json!(
+        "https://aiplatform.googleapis.com/v1/projects/test-project/\
+        locations/global/endpoints/openapi"
+    );
+    let id = a.ok(path, profile)["id"].clone();
+    assert_eq!(a.get("/api/settings")["current"], "vertex");
+    assert_eq!(a.get("/api/state")["ready"], false);
+    let adc = a.home.parent().unwrap().join(".config/gcloud");
+    std::fs::create_dir_all(&adc).unwrap();
+    std::fs::write(adc.join("application_default_credentials.json"), "{}").unwrap();
+    let settings = a.get("/api/settings");
+    assert_eq!(settings["connection_credential"]["source"], "sign-in");
+    assert_eq!(a.get("/api/state")["ready"], true);
+    let (status, error) = a.post("/api/workbench/connection-models", json!({"id":id}));
+    assert_eq!(status, 502);
+    assert!(error["error"].as_str().unwrap().contains("enter a model ID"));
+}
