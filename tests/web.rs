@@ -892,7 +892,10 @@ with open(os.path.join(os.environ["FREEHAND_HOME"],"invoked"),"a") as f:
 if op["operation"]=="login":
     assert op["allow_plaintext"] is True
     print(json.dumps({"login":{"url":"https://github.com/login/device","code":str(os.getpid()),"omit":1}}),flush=True)
-    time.sleep(.50)
+    until=time.monotonic()+15
+    while not os.path.exists(os.path.join(os.environ["FREEHAND_HOME"],"finish")):
+        assert time.monotonic() < until
+        time.sleep(.02)
 print(json.dumps({"result":{"authenticated":op["operation"]!="logout","login":"demo","omit":1}}),flush=True)
 "#,
     )
@@ -907,12 +910,20 @@ print(json.dumps({"result":{"authenticated":op["operation"]!="logout","login":"d
         assert!(!app.home.join("invoked").exists());
     }
     let login = json!({"service":"copilot","allow_plaintext":true});
-    let first = app.ok("/api/login", login.clone());
+    // Like the page, allow the first request to return while the SDK process is still starting.
+    let mut first = app.ok("/api/login", login.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first["signin"]["code"].is_null() {
+        assert!(first["signin"]["error"].is_null() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+        first = app.get("/api/settings");
+    }
     let status = &first["signin"];
     assert!(status.get("omit").is_none() && status["code"].is_string());
     assert_eq!(status["url"], "https://github.com/login/device");
     let again = app.ok("/api/login", login);
     assert!(again["signin"]["code"] == status["code"]);
+    std::fs::write(app.home.join("finish"), "").unwrap();
     let end = Instant::now() + Duration::from_secs(5);
     let settings = loop {
         let data = app.get("/api/settings");
