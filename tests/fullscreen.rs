@@ -1052,10 +1052,16 @@ fn the_theme_changes_existing_lines_and_background_replies_do_not_go_into_the_in
     p.wait_input("Theme: auto", "Ask anything");
     assert!(p.raw().contains("\x1b]11;?\x1b\\"));
     let mark = p.raw().len();
-    p.send("one \x1b]11;rgb:ffff/ffff/ffff\x1b\\two");
+    p.send("one \x0c");
+    p.wait_for("› one ", 1);
+    wait_until(|| p.raw()[mark..].contains("38;2;102;102;107mGive the model"), "retain light without a reply", &p);
+    let mark = p.raw().len();
+    p.send("\x1b]11;rgb:00/00/00\x07two");
     p.wait_for("› one two", 1);
-    assert!(p.raw()[mark..].contains("\x1b[3;38;2;102;102;107mGive the model"));
-    p.send("\x1b]11;rgb:00/00/00\x07 three\r");
+    assert!(p.raw()[mark..].contains("38;2;156;156;161mGive the model"));
+    let mark = p.raw().len();
+    p.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\ three\r");
+    wait_until(|| p.raw()[mark..].contains("38;2;102;102;107mGive the model"), "light from OSC 11", &p);
     p.wait_for("Worked for", 1);
     assert_eq!(freehand::util::read_json(&path).unwrap()["theme"], "auto");
     let requests = fake.requests.lock().unwrap();
@@ -1153,4 +1159,59 @@ fn the_first_successful_terminal_turn_names_the_conversation_once() {
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     assert_eq!(fake.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn automatic_appearance_reports_do_not_interrupt_turns_or_consume_typed_keys() {
+    let (first, send) = held("ok");
+    let fake = serve(vec![first, responses_text("again")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    assert!(!p.raw().contains("\x1b[?2031$p"));
+    p.send("/theme auto\r");
+    p.wait_input("Theme: auto", "Ask anything");
+    assert!(p.raw().contains("\x1b[?2031$p"));
+    p.send("\x1b[?2031;2$y");
+    wait_until(|| mode(&p.raw(), 2031) == Some(true), "appearance notifications enabled", &p);
+    assert!(p.raw().contains("\x1b[?996n"));
+    p.send("first\r");
+    wait_until(|| !fake.requests.lock().unwrap().is_empty(), "the model is working", &p);
+    let mark = p.raw().len();
+    p.send("wait\x1b[?997;");
+    std::thread::sleep(Duration::from_millis(290));
+    p.send("2ning\x1b[?997;9n!");
+    p.wait_for("› waiting!", 1);
+    assert!(p.raw()[mark..].contains("38;2;102;102;107"));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    send.send(()).unwrap();
+    p.wait_for("Worked for", 1);
+    p.send("\r");
+    p.wait_for("Worked for", 2);
+    assert!(last_user_text(&fake.requests.lock().unwrap()[1]).ends_with("waiting!"));
+    p.send("/theme\r");
+    p.wait_for("follow terminal appearance", 1);
+    let mark = p.raw().len();
+    p.send("\x1b[?997;1n");
+    wait_until(|| p.raw()[mark..].contains("38;2;156;156;161"), "dark picker", &p);
+    assert!(plain(&p.raw()[mark..]).contains("follow terminal appearance"));
+    p.send("\x1b");
+    p.wait_input("follow terminal appearance", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert_eq!(mode(&p.raw(), 2031), Some(false));
+    assert_eq!(settings(&p.termios()), settings(&p.initial));
+}
+
+#[test]
+fn a_manual_palette_ignores_late_reports_and_preserves_bracketed_text() {
+    let server = serve(vec![responses_text("ok")]);
+    let mut p = Pty::start(&server.base);
+    p.wait_for("Ask anything", 1);
+    p.send("\x1b[?997;2ndraft");
+    p.wait_for("› draft", 1);
+    p.send("\x1b[200~ paste\x1b[?997;1n\x1b[201~\r");
+    p.wait_for("Worked for", 1);
+    let requests = server.requests.lock().unwrap();
+    assert!(last_user_text(&requests[0]).ends_with("draft paste\x1b[?997;1n"));
+    assert_eq!(mode(&p.raw(), 2031), None);
 }

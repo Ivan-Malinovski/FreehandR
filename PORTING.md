@@ -91,6 +91,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
+| `src/freehand/terminal_theme.py`, `style.py` | [terminal input](src/tui/reader.rs), [appearance notifications](src/tui/appearance.rs), [palettes](src/theme.rs) |
 | `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `desktop/` | [Electron shell](desktop/main.js), [Rust launcher](src/cli/workbench.rs), [build and smoke test](desktop/scripts) |
@@ -120,7 +121,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | ACP v1 (`freehand acp`) | Concurrent editor sessions over stdio, streaming and cancellation, load and replay, embedded context, images, private stdio and HTTP MCP brokers. Only names and the socket location persist. |
 | MCP add/list/remove, paginated tools and calls, media results, stdio and Streamable HTTP, opt-in persistent process | ported. The model is told only the server names and how to reach the CLI through Bash. |
 | Self-contained HTML session export, Markdown export | /export defaults to HTML, the CLI uses --html or an .html or .htm filename. Inline images are limited to 8 MB each. |
-| Terminal palettes, OSC 11 background detection, saved context bar, grouped /help and /skills, Vim input | [theme](src/theme.rs), [appearance](src/tui/appearance.rs), [normal mode](src/tui/vim.rs) |
+| Terminal palettes, OSC 11 and mode 2031 appearance detection, saved context bar, grouped /help and /skills, Vim input | [theme](src/theme.rs), [appearance](src/tui/appearance.rs), [normal mode](src/tui/vim.rs) |
 | Project file and folder completion, dragged or typed image paths, Ctrl-V image paste, long paste placeholders, shared per-folder history, private shell commands (`!!`) | ported |
 | Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
@@ -154,7 +155,7 @@ will not start.
 
 ## Known differences
 
-1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit. It
+1. The interactive mode uses crossterm and terminput. It
    follows the shared `mouse` setting for wheel scrolling and drag-to-copy. `/mouse off` restores native selection.
    PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
    The `@` menu suggests project files and folders, respecting Git ignores. A resize lays out the original prints again.
@@ -166,8 +167,9 @@ will not start.
    HTML export renders CommonMark with tables and strikethrough. It escapes literal HTML and omits images
    reached through symbolic links or viewed outside the project.
    Branches keep a local copy of regular command output files so replay survives moving the original to trash.
-   /theme auto queries the terminal on entry, resize and explicit refresh. The port does not subscribe to
-   mode 2031 appearance notifications. Vim input supports normal and insert modes, counts, named registers,
+   /theme auto queries the terminal on entry, resize and explicit refresh. On terminals that support mode
+   2031 it also follows appearance changes live, including in pickers. Exit restores the terminal's original mode.
+   Vim input supports normal and insert modes, counts, named registers,
    word and line operations and undo. It does not emulate every prompt_toolkit binding.
    The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
    A command prefixed with !! stays local. A panic in the program

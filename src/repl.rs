@@ -923,7 +923,11 @@ fn theme(renderer: &Mutex<Renderer>, log: Option<&tui::ScreenLog>, arg: &str) {
     }
     let mut r = renderer.lock().unwrap();
     if names.contains(&value) {
-        crate::theme::select(value);
+        if value == "auto" && log.is_some() {
+            crate::theme::follow();
+        } else {
+            crate::theme::select(value);
+        }
         current = value;
         if let Err(e) = session::save_setting("theme", json!(value)) {
             r.error(&e);

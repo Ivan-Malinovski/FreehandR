@@ -184,9 +184,11 @@ impl ScreenLog {
         let palette = crate::theme::current().text;
         if log.width != width || log.palette != palette {
             log.palette = palette;
-            log.width = width.max(1);
-            log.selection = None;
-            log.pressed = None;
+            if log.width != width {
+                log.width = width.max(1);
+                log.selection = None;
+                log.pressed = None;
+            }
             log.redraw(0, 0);
         }
     }
@@ -618,6 +620,8 @@ mod navigation {
         assert!(rows.len() > 2);
         log.press(rows.len() - 1, 18, Instant::now());
         log.drag(0, 0);
+        log.lock().palette = "other";
+        log.reflow(19);
         assert_eq!(log.release(), text);
         assert!(log.view(20)[0].contains("\x1b[7m"));
         log.reflow(22);

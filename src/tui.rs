@@ -20,6 +20,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub mod appearance;
 mod drafts;
 mod modal;
+mod reader;
 mod vim;
 pub use modal::{ask, wait, Choice, Choices};
 
@@ -1520,7 +1521,12 @@ impl Screen {
 
     /// The next key, or None when *wait* passed first.
     pub fn key(&self, wait: Option<Duration>) -> io::Result<Option<Key>> {
-        appearance::key(wait)
+        if let Some(t) = wait {
+            if !event::poll(t)? {
+                return Ok(None);
+            }
+        }
+        event::read().map(|event| key_of(&event))
     }
 }
 
@@ -1817,6 +1823,7 @@ impl FullScreen {
 impl Drop for FullScreen {
     fn drop(&mut self) {
         if self.own {
+            appearance::close();
             let _ = write!(self.out, "\x1b[0m{MOUSE_OFF}{LEAVE}");
             let _ = self.out.flush();
             let _ = terminal::disable_raw_mode();
@@ -1857,6 +1864,7 @@ pub fn take_panics() -> Vec<String> {
 /// Leave the full screen for a program that takes the terminal itself (an editor, a question asked in it), and come
 /// back once *f* returns; the screen must then be drawn again. The editor may have left the alternate screen itself.
 pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
+    appearance::close();
     let mut out = io::stdout();
     let _ = write!(out, "\x1b[0m{MOUSE_OFF}{LEAVE}");
     let _ = out.flush();
@@ -1866,6 +1874,7 @@ pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
     let _ = write!(out, "{ENTER}");
     mouse(mouse_enabled());
     let _ = out.flush();
+    appearance::refresh();
     drawn_over();
     result
 }

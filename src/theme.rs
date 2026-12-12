@@ -19,6 +19,11 @@ pub fn auto() -> bool {
     AUTO.load(Ordering::Relaxed)
 }
 
+/// Keep the last palette until the terminal actually reports another one.
+pub(crate) fn follow() {
+    AUTO.store(true, Ordering::Relaxed);
+}
+
 pub fn select(setting: &str) {
     AUTO.store(!matches!(setting, "dark" | "light"), Ordering::Relaxed);
     let p = meter::palette(Some(setting), std::env::var("COLORFGBG").ok().as_deref());
@@ -41,7 +46,10 @@ fn background(value: &str) -> Option<bool> {
 }
 
 pub fn report(value: &str) -> bool {
-    let Some(light) = background(value) else { return false };
+    background(value).is_some_and(scheme)
+}
+
+pub(crate) fn scheme(light: bool) -> bool {
     auto() && LIGHT.swap(light, Ordering::Relaxed) != light
 }
 

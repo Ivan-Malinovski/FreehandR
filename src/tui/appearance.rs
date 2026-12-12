@@ -1,77 +1,125 @@
-//! OSC 11 shares the terminal with ordinary keys. Ask without blocking startup or reading past the reply.
-//! Crossterm returns the leading ESC ] as Alt-], and a bracketed paste as a single event of its own.
-use super::{event, key_of, Event, Key, KeyCode, KeyModifiers};
+//! OSC 11 and DEC mode 2031 share the same input stream as the keyboard. Only undo a mode change
+//! made by this application. A mode already enabled by the terminal must stay enabled on exit.
+use super::{reader::Reader, Key};
 use crate::theme;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 thread_local! {
-    static PENDING: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static INPUT: RefCell<Reader> = RefCell::default();
+    static MONITOR: RefCell<Monitor> = RefCell::default();
+}
+
+#[derive(Default)]
+struct Monitor {
+    auto: bool,
+    original: Option<u8>,
+    owns: bool,
+}
+
+impl Monitor {
+    fn configure(&mut self, auto: bool, out: &mut impl Write) -> io::Result<()> {
+        if self.auto == auto {
+            return Ok(());
+        }
+        self.auto = auto;
+        if auto {
+            if self.original.is_none() {
+                out.write_all(b"\x1b[?2031$p")?;
+            } else {
+                self.subscribe(out)?;
+            }
+        } else if self.owns {
+            out.write_all(b"\x1b[?2031l")?;
+            self.owns = false;
+        }
+        Ok(())
+    }
+
+    fn subscribe(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if !self.auto || !matches!(self.original, Some(1..=3)) {
+            return Ok(());
+        }
+        if self.original == Some(2) && !self.owns {
+            out.write_all(b"\x1b[?2031h")?;
+            self.owns = true;
+        }
+        out.write_all(b"\x1b[?996n")
+    }
+
+    fn mode(&mut self, mode: u8, out: &mut impl Write) -> io::Result<()> {
+        if self.original.is_none() {
+            self.original = Some(mode);
+            self.subscribe(out)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn refresh() {
-    if theme::auto() {
-        let mut out = io::stdout().lock();
+    let mut out = io::stdout().lock();
+    let auto = theme::auto();
+    let _ = MONITOR.with_borrow_mut(|m| m.configure(auto, &mut out));
+    if auto {
         let _ = out.write_all(b"\x1b]11;?\x1b\\");
-        let _ = out.flush();
     }
+    let _ = out.flush();
 }
 
-fn key_is(e: &Event, c: char, modifiers: KeyModifiers) -> bool {
-    matches!(e, Event::Key(k) if k.code == KeyCode::Char(c) && k.modifiers == modifiers)
+pub(super) fn mode(value: u8) {
+    let mut out = io::stdout().lock();
+    let _ = MONITOR.with_borrow_mut(|m| m.mode(value, &mut out));
+    let _ = out.flush();
 }
 
-fn next(wait: Option<Duration>) -> io::Result<Option<Event>> {
-    if let Some(event) = PENDING.with_borrow_mut(VecDeque::pop_front) {
-        return Ok(Some(event));
-    }
-    if let Some(w) = wait {
-        if !event::poll(w)? {
-            return Ok(None);
-        }
-    }
-    event::read().map(Some)
+pub(super) fn close() {
+    let mut out = io::stdout().lock();
+    let _ = MONITOR.take().configure(false, &mut out);
+    let _ = out.flush();
 }
 
 pub fn key(wait: Option<Duration>) -> io::Result<Option<Key>> {
-    let Some(first) = next(wait)? else { return Ok(None) };
-    if matches!(first, Event::Resize(..) | Event::FocusGained) {
-        refresh();
-    }
-    if !key_is(&first, ']', KeyModifiers::ALT) {
-        return Ok(key_of(&first));
-    }
-    let mut pending = VecDeque::new();
-    let mut report = String::new();
-    let end = Instant::now() + Duration::from_millis(220);
-    while report.len() <= 256 {
-        let Some(event) = next(Some(end.saturating_duration_since(Instant::now())))? else { break };
-        pending.push_back(event);
-        let e = pending.back().unwrap();
-        if key_is(e, 'g', KeyModifiers::CONTROL) || key_is(e, '\\', KeyModifiers::ALT) {
-            if let Some(value) = report.strip_prefix("11;") {
-                return Ok(theme::report(value).then_some(Key::Redraw));
+    INPUT.with_borrow_mut(|reader| reader.key(wait))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_only_where_supported_and_restore_only_what_we_changed() {
+        for mode in [0, 1, 2, 3, 4, 9] {
+            let mut monitor = Monitor::default();
+            let mut out = vec![];
+            monitor.configure(true, &mut out).unwrap();
+            assert_eq!(out, b"\x1b[?2031$p");
+            for _ in 0..2 {
+                out.clear();
+                monitor.configure(true, &mut out).unwrap();
+                monitor.mode(mode, &mut out).unwrap();
+                monitor.mode(1, &mut out).unwrap();
+                monitor.configure(false, &mut out).unwrap();
+                monitor.configure(false, &mut out).unwrap();
+                let expected = match mode {
+                    2 => "\x1b[?2031h\x1b[?996n\x1b[?2031l",
+                    1 | 3 => "\x1b[?996n",
+                    _ => "",
+                };
+                assert_eq!(out, expected.as_bytes());
             }
-            break;
-        }
-        match e {
-            Event::Key(k) if k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => break,
-            Event::Key(k) => match k.code {
-                KeyCode::Char(c) => report.push(c),
-                _ => break,
-            },
-            _ => break,
-        }
-        if !report.starts_with("11;") && !"11;".starts_with(&report) {
-            break;
         }
     }
-    // Alt-] and ordinary keys that only looked like the beginning of a report are still the person's input.
-    PENDING.with_borrow_mut(|p| {
-        pending.append(p);
-        *p = pending;
-    });
-    Ok(key_of(&first))
+
+    #[test]
+    fn late_reports_wait_until_auto_is_selected_again() {
+        let mut monitor = Monitor::default();
+        let mut out = vec![];
+        monitor.configure(true, &mut out).unwrap();
+        monitor.configure(false, &mut out).unwrap();
+        monitor.mode(2, &mut out).unwrap();
+        assert_eq!(out, b"\x1b[?2031$p");
+        monitor.configure(true, &mut out).unwrap();
+        assert!(out.ends_with(b"\x1b[?2031h\x1b[?996n"));
+    }
 }

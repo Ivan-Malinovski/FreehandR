@@ -55,7 +55,9 @@ tempfile = "3.10"
 csv = "1.4"
 percent-encoding = "2.3"
 rustix = { version = "1.1", features = ["fs"] }
-nix = { version = "0.32", features = ["term"] }
+nix = { version = "0.32", features = ["term", "poll"] }
+terminput = "0.5.16"
+terminput-crossterm = "0.4.12"
 
 [profile.release]
 lto = "thin"
