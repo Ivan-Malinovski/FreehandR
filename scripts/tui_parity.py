@@ -96,6 +96,14 @@ SCENARIOS: dict[str, dict] = {
         ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "scroll": dict(size=(86, 18), key=True, replies=[[say("\n\n".join(
+        f"Row {n} has **bold words** and text to wrap at a narrower width." for n in range(1, 17)))]], steps=[
+        ("wait", r"Ask anything"), ("type", "read along"), ("key", "Enter"), ("wait", r"Worked for"),
+        ("key", "PageUp"), ("wait", r"newer lines"), ("shot", "back"),
+        ("resize", 48, 18), ("shot", "narrow"), ("key", "PageDown"), ("shot", "forward"),
+        ("key", "End"), ("wait", r"Worked for"), ("shot", "bottom"),
+        ("resize", 86, 18), ("shot", "wide"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     # tests/test_fullscreen.py: test_shortcuts_can_be_paged_in_a_small_terminal
     "small-shortcuts": dict(size=(40, 12), settings={"auth": "none", "api_base": "http://127.0.0.1:1"}, steps=[
         ("wait", r"Ask anything"), ("type", "?"), ("wait", r"1/3"), ("shot", "page1"),
@@ -251,6 +259,8 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
         for kind, *args in scenario["steps"]:
             if kind == "type":
                 pane.run("send-keys", "-t", "fh", "-l", args[0])
+            elif kind == "resize":
+                pane.run("resize-window", "-t", "fh", "-x", str(args[0]), "-y", str(args[1]))
             elif kind == "key":
                 pane.run("send-keys", "-t", "fh", *args)
             elif kind == "wait" and not wait(lambda: re.search(args[0], pane.screen())):

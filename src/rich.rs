@@ -280,14 +280,32 @@ pub fn truncate(line: Line, width: usize) -> Line {
 /// each newline, and before a word that no longer fits; a word longer than a line is cut. Spaces at the end of a
 /// line stay, up to the width. Tabs stop every *tab_size* cells.
 pub fn wrap_tabs(text: &[Seg], width: usize, tab_size: usize) -> Vec<Line> {
+    wrap_for(text, width, tab_size, false)
+}
+
+/// A copy from the screen must join a soft wrap inside a word differently from a break between words.
+/// Work from the original break points: clipping the last space can erase that distinction.
+pub(crate) fn wrap_for(text: &[Seg], width: usize, tab_size: usize, marked: bool) -> Vec<Line> {
     let width = width.max(1);
     let mut out = vec![];
     for line in split_lines(text) {
         let line = expand_tabs(&line, tab_size);
         let chars: Vec<char> = plain(&line).chars().collect();
         let at = divide_line(&chars, width, true);
-        for piece in divide(&line, &at) {
-            out.push(truncate(rstrip_end(piece, width), width));
+        for (i, piece) in divide(&line, &at).into_iter().enumerate() {
+            let mut piece = truncate(rstrip_end(piece, width), width);
+            if marked {
+                if let Some(&cut) = at.get(i).filter(|&&n| n > 0 && n < chars.len()) {
+                    let mark = if chars[cut - 1].is_whitespace() { "\u{2063}" } else { "\u{2062}" };
+                    let text = plain(&piece);
+                    let trim = text.trim_end();
+                    if !trim.is_empty() {
+                        piece = crop_chars(piece, text[trim.len()..].chars().count());
+                        piece.push(seg(mark, ""));
+                    }
+                }
+            }
+            out.push(piece);
         }
     }
     out

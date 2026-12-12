@@ -53,6 +53,10 @@ const NEEDS_ARG: &[&str] = &["/rename"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Key {
+    PageUp,
+    PageDown,
+    PreviousMessage,
+    NextMessage,
     Char(char),
     Enter,
     NewLine,
@@ -115,6 +119,10 @@ pub fn key_of(ev: &Event) -> Option<Key> {
         KeyCode::Right => Key::Right,
         KeyCode::Home => Key::Home,
         KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Up if ctrl || alt => Key::PreviousMessage,
+        KeyCode::Down if ctrl || alt => Key::NextMessage,
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
         KeyCode::Esc => Key::Esc,
@@ -469,6 +477,7 @@ impl Input {
                     self.history_step(false);
                 }
             }
+            Key::PageUp | Key::PageDown | Key::PreviousMessage | Key::NextMessage => {}
             Key::Esc | Key::Redraw | Key::Tab => {}
         }
         Outcome::Edit
@@ -1356,42 +1365,8 @@ pub fn drawn_over() {
     DRAWN_OVER.store(true, Ordering::SeqCst);
 }
 
-/// Everything the interactive session prints, for the full screen (Python's `tui.ScreenLog`): the renderer writes
-/// here as to a terminal, colour codes included, and the pane above the input shows the newest lines. Scrolling back
-/// through it is not ported yet.
-pub struct ScreenLog {
-    lines: Mutex<Vec<String>>,
-}
-
-impl Default for ScreenLog {
-    fn default() -> Self {
-        ScreenLog { lines: Mutex::new(vec![String::new()]) }
-    }
-}
-
-impl ScreenLog {
-    pub fn write(&self, text: &str) {
-        let mut lines = self.lines.lock().unwrap();
-        let mut parts = text.split('\n');
-        if let (Some(first), Some(last)) = (parts.next(), lines.last_mut()) {
-            last.push_str(first);
-        }
-        lines.extend(parts.map(str::to_string));
-    }
-
-    /// Every line, the last one being where the next print goes (empty after a whole line).
-    pub fn lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().clone()
-    }
-
-    /// The newest lines that fit in *height* rows, oldest first, as the screen shows them. A last line still empty
-    /// is where the next print goes, not a line.
-    pub fn view(&self, height: usize) -> Vec<String> {
-        let lines = self.lines.lock().unwrap();
-        let count = lines.len() - usize::from(lines.last().is_some_and(String::is_empty));
-        lines[count.saturating_sub(height)..count].iter().map(|l| shown(l)).collect()
-    }
-}
+mod log;
+pub use log::ScreenLog;
 
 /// The renderer's output on the full screen: what it writes goes into the log. A character split between two
 /// writes waits for its end.
@@ -1716,6 +1691,7 @@ pub fn pick_over(log: &ScreenLog, p: &mut Picker) -> io::Result<Option<String>> 
     let mut screen = FullScreen::over();
     let chosen = loop {
         let (width, height) = screen.size();
+        log.reflow(width);
         screen.draw(&compose(log, &picker_frame(p, width), height))?;
         let Some(key) = screen.key(None)? else { continue };
         match p.handle(key) {

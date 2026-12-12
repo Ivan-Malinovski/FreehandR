@@ -401,7 +401,6 @@ impl Repl {
         let info = session::info(&self.dir);
         let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
         let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
-        let room = tui::banner_room(width);
         let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
         let provider = self.agent.provider.name();
@@ -412,15 +411,21 @@ impl Repl {
         let plan = plan.split(" · Manage").next().unwrap_or_default();
         extra.push(plan.strip_prefix("Using ").unwrap_or(plan).to_string());
         let home = std::env::var("HOME").ok();
-        let lines = [
-            tui::about_line(&parts, &extra, room),
-            tui::short_place(&self.cwd.to_string_lossy(), home.as_deref(), room),
-        ];
-        let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
+        let cwd = self.cwd.to_string_lossy().into_owned();
+        let banner = move |width| {
+            let room = tui::banner_room(width);
+            let lines = [tui::about_line(&parts, &extra, room), tui::short_place(&cwd, home.as_deref(), room)];
+            let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
+            tui::banner_rows(&version, &lines, width)
+        };
         let mut r = self.renderer.lock().unwrap();
         r.close_line();
-        for row in tui::banner_rows(&version, &lines, width) {
-            r.raw(&row);
+        if let Some(log) = &self.log {
+            log.print(false, Box::new(move |w, _| banner(w).join("\n") + "\n"));
+        } else {
+            for row in banner(width) {
+                r.raw(&row);
+            }
         }
         // what comes next is set apart from the welcome, as in Python
         r.mark_printed();
@@ -888,8 +893,7 @@ struct Live {
 impl Live {
     fn run(mut repl: Repl, first: Option<String>) -> i32 {
         let log = Arc::new(tui::ScreenLog::default());
-        let mut r = Renderer::new(Box::new(tui::LogWriter::new(log.clone())), true);
-        (r.live, r.activity) = (true, true);
+        let r = Renderer::screen(log.clone());
         *repl.renderer.lock().unwrap() = r;
         repl.log = Some(log.clone());
         let mut screen = match tui::FullScreen::enter() {
@@ -902,6 +906,7 @@ impl Live {
         // A Ctrl-C reaches the process as a signal only while a command has the terminal (`!`, the editor): it stops
         // the turn then, not the program with its screen still up.
         watch_interrupts(&repl.agent.shared);
+        log.reflow(screen.size().0);
         repl.banner();
         let history = crate::runtime::auth::home().join("history.txt");
         let saved = tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default());
@@ -939,6 +944,7 @@ impl Live {
             self.input.busy = self.turn.is_some();
             self.input.queued = self.queued.lock().unwrap().messages.clone();
             let (width, height) = screen.size();
+            self.log.reflow(width);
             self.input.activity = self.activity(width);
             let frame = tui::input_frame(&self.input, width, &self.footer(), now);
             screen.draw(&tui::compose(&self.log, &frame, height))?;
@@ -951,8 +957,21 @@ impl Live {
                 self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE))
             };
             let Some(key) = screen.key(Some(wait))? else { continue };
-            if key == tui::Key::Redraw {
-                screen.invalidate();
+            match key {
+                tui::Key::Redraw => screen.invalidate(),
+                tui::Key::PageUp | tui::Key::PageDown if !self.input.help => {
+                    self.log.page(key == tui::Key::PageUp);
+                    continue;
+                }
+                tui::Key::End if self.log.bottom() => continue,
+                tui::Key::PreviousMessage | tui::Key::NextMessage => {
+                    let earlier = key == tui::Key::PreviousMessage;
+                    if !self.log.to_message(earlier) && earlier {
+                        self.input.flash("No earlier message of yours", Duration::from_millis(1500), Instant::now());
+                    }
+                    continue;
+                }
+                _ => {}
             }
             match self.input.handle(key, Instant::now()) {
                 tui::Outcome::Edit => {}

@@ -254,6 +254,10 @@ impl Reader<'_> {
 /// *text* as Markdown, in lines at most *width* cells wide: rich's blocks with a blank line between them (none
 /// after a rule), and without padding at the ends of lines.
 pub fn render(text: &str, width: usize) -> Vec<Line> {
+    render_for(text, width, false)
+}
+
+pub(crate) fn render_for(text: &str, width: usize, marked: bool) -> Vec<Line> {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut reader = Reader { events: Parser::new_ext(text, opts).peekable(), styles: vec![] };
     let mut out = vec![];
@@ -262,15 +266,15 @@ pub fn render(text: &str, width: usize) -> Vec<Line> {
         if new_line {
             out.push(vec![]);
         }
-        out.extend(block(&b, width));
+        out.extend(block(&b, width, marked));
         new_line = !matches!(b, Block::Rule(_));
     }
     out
 }
 
 /// The blocks inside a quote or a list item: one after another, without blank lines (rich's `Renderables`).
-fn stack(blocks: &[Block], width: usize) -> Vec<Line> {
-    blocks.iter().flat_map(|b| block(b, width)).collect()
+fn stack(blocks: &[Block], width: usize, marked: bool) -> Vec<Line> {
+    blocks.iter().flat_map(|b| block(b, width, marked)).collect()
 }
 
 fn prefixed(mark: Seg, line: Line) -> Line {
@@ -283,16 +287,16 @@ fn styled(line: Line, style: &str) -> Line {
     line.into_iter().map(|s| seg(s.text, under(style, &s.style))).collect()
 }
 
-fn block(b: &Block, width: usize) -> Vec<Line> {
+fn block(b: &Block, width: usize, marked: bool) -> Vec<Line> {
     let width = width.max(1);
     match b {
-        Block::Text(text) => rich::wrap(text, width),
-        Block::Code { lang, code } => code_block(lang, code, width),
-        Block::Quote { style, blocks } => stack(blocks, width.saturating_sub(4))
+        Block::Text(text) => rich::wrap_for(text, width, 8, marked),
+        Block::Code { lang, code } => code_block(lang, code, width, marked),
+        Block::Quote { style, blocks } => stack(blocks, width.saturating_sub(4), marked)
             .into_iter()
             .map(|l| prefixed(seg("\u{258c} ", style.clone()), styled(l, style)))
             .collect(),
-        Block::List { start, items } => list(*start, items, width),
+        Block::List { start, items } => list(*start, items, width, marked),
         Block::Rule(style) => vec![vec![seg("---", style.clone())]],
         Block::Table { head, rows } => table(head, rows, width),
         Block::Html => vec![],
@@ -301,22 +305,22 @@ fn block(b: &Block, width: usize) -> Vec<Line> {
 
 /// The Freehand's `_CodeBlock`: plain text when there is no language, else rich's `Syntax` with word wrap (each
 /// line wrapped on its own, tabs every 4 columns).
-fn code_block(lang: &str, code: &str, width: usize) -> Vec<Line> {
+fn code_block(lang: &str, code: &str, width: usize, marked: bool) -> Vec<Line> {
     let code = code.trim_end();
     if matches!(lang, "" | "text" | "default" | "plaintext") {
-        return rich::wrap(&[seg(code, "markdown.code")], width);
+        return rich::wrap_for(&[seg(code, "markdown.code")], width, 8, marked);
     }
-    code.split('\n').flat_map(|l| rich::wrap_tabs(&[seg(l, "")], width, 4)).collect()
+    code.split('\n').flat_map(|l| rich::wrap_for(&[seg(l, "")], width, 4, marked)).collect()
 }
 
 /// The Freehand's `_ListItem`: "- " before a bullet item, "N." left-aligned in the width of the list's last
 /// number plus two before a numbered one (rich counts one past the last item).
-fn list(start: Option<u64>, items: &[Item], width: usize) -> Vec<Line> {
+fn list(start: Option<u64>, items: &[Item], width: usize, marked: bool) -> Vec<Line> {
     let mut out = vec![];
     match start {
         None => {
             for it in items {
-                for (i, l) in stack(&it.blocks, width.saturating_sub(2)).into_iter().enumerate() {
+                for (i, l) in stack(&it.blocks, width.saturating_sub(2), marked).into_iter().enumerate() {
                     let mark = seg(if i == 0 { "- " } else { "  " }, "markdown.item.bullet");
                     out.push(prefixed(mark, styled(l, &it.style)));
                 }
@@ -326,7 +330,7 @@ fn list(start: Option<u64>, items: &[Item], width: usize) -> Vec<Line> {
             let last = first + items.len() as u64;
             let w = last.to_string().len() + 2;
             for (k, it) in items.iter().enumerate() {
-                for (i, l) in stack(&it.blocks, width.saturating_sub(w)).into_iter().enumerate() {
+                for (i, l) in stack(&it.blocks, width.saturating_sub(w), marked).into_iter().enumerate() {
                     let mark = if i == 0 { format!("{:<w$}", format!("{}.", first + k as u64)) } else { " ".repeat(w) };
                     out.push(prefixed(seg(mark, "markdown.item.number"), styled(l, &it.style)));
                 }

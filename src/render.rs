@@ -312,6 +312,15 @@ pub fn gutter(width: usize, mark: &[Seg], rest: Option<&[Seg]>, body: impl FnOnc
         .collect()
 }
 
+fn leads(mut mark: Line, rest: Option<Line>, marked: bool) -> (Line, Line) {
+    let mut rest = rest.unwrap_or_else(|| vec![seg(" ".repeat(rich::line_len(&mark)), "")]);
+    if marked {
+        mark.push(seg("\u{2064}", ""));
+        rest.push(seg("\u{2064}", ""));
+    }
+    (mark, rest)
+}
+
 /// The pen going round in the headless activity line (Python's `tui.SPIN`), for something being waited for.
 const FRAMES: [char; 6] = ['◜', '◠', '◝', '◞', '◡', '◟'];
 
@@ -419,6 +428,8 @@ fn tail_lines(path: &str, size: u64, args: Option<&Value>) -> std::io::Result<Ve
 pub struct Renderer {
     out: Box<dyn Write + Send>,
     color: bool,
+    /// The full screen keeps a layout for each print. A pipe and the plain terminal render once.
+    log: Option<Arc<crate::tui::ScreenLog>>,
     /// The width to lay text out for; None asks the terminal.
     pub width: Option<usize>,
     /// The interactive session, which leaves reasoning out unless `thinking` is "full".
@@ -476,6 +487,7 @@ impl Renderer {
         Renderer {
             out,
             color,
+            log: None,
             width: None,
             live: false,
             activity: false,
@@ -575,8 +587,7 @@ impl Renderer {
         let between = data.get("when").and_then(Value::as_str) == Some("between turns");
         let label = if between { "You edited the context" } else { "The model edited its own context" };
         let text = vec![seg(" ◆ ", ""), seg(label, "bold"), seg(" · ", "dim"), seg(clean(&edit_note(data)), "")];
-        let lines = gutter(self.cols(), &[], None, |w| rich::wrap(&text, w));
-        self.print(&lines);
+        self.block(vec![], None, text, false);
     }
 
     /// A model call is tried again (Python's `Renderer.retry`): why, in a few words, and when it will be, for the
@@ -631,6 +642,14 @@ impl Renderer {
         r
     }
 
+    pub fn screen(log: Arc<crate::tui::ScreenLog>) -> Self {
+        let mut r = Self::new(Box::new(crate::tui::LogWriter::new(log.clone())), true);
+        r.log = Some(log);
+        r.live = true;
+        r.activity = true;
+        r
+    }
+
     pub fn stdout() -> Self {
         Renderer::new(Box::new(std::io::stdout()), is_tty(1))
     }
@@ -651,14 +670,14 @@ impl Renderer {
             .unwrap_or(80)
     }
 
-    fn draw(&self, line: &[Seg]) -> String {
+    fn draw(line: &[Seg], color: bool) -> String {
         line.iter()
             .map(|s| {
                 let codes: Vec<&str> = s.style.split(' ').filter_map(sgr).collect();
-                if codes.is_empty() {
+                if codes.is_empty() || !color {
                     s.text.clone()
                 } else {
-                    self.paint(&codes.join(";"), &s.text)
+                    format!("\x1b[{}m{}\x1b[0m", codes.join(";"), s.text)
                 }
             })
             .collect()
@@ -667,10 +686,45 @@ impl Renderer {
     fn print(&mut self, lines: &[Line]) {
         self.spinner.stop();
         for l in lines {
-            let t = self.draw(l);
+            let t = Self::draw(l, self.color);
             let _ = writeln!(self.out, "{t}");
         }
         let _ = self.out.flush();
+    }
+
+    fn layout(&mut self, user: bool, draw: impl Fn(usize, bool) -> Vec<Line> + Send + 'static) {
+        if let Some(log) = &self.log {
+            log.print(
+                user,
+                Box::new(move |w, expanded| {
+                    draw(w, expanded).iter().map(|line| Self::draw(line, true) + "\n").collect()
+                }),
+            );
+        } else {
+            self.print(&draw(self.cols(), false));
+        }
+    }
+
+    /// The zero-width marks are private to the screen. They never reach a pipe or the scrollback on exit.
+    fn block(&mut self, mark: Line, rest: Option<Line>, text: Line, user: bool) {
+        let marked = self.log.is_some();
+        let (mark, rest) = leads(mark, rest, marked);
+        self.layout(user, move |width, _| {
+            let rows = gutter(width, &mark, Some(&rest), |w| rich::wrap_for(&text, w, 8, marked));
+            if !user {
+                return rows;
+            }
+            rows.into_iter()
+                .map(|row| {
+                    let room = width.saturating_sub(rich::line_len(&row));
+                    let mut line: Line = row.into_iter().map(|s| seg(s.text, under("band", &s.style))).collect();
+                    if room > 0 {
+                        line.push(seg(" ".repeat(room), "band"));
+                    }
+                    rich::truncate(line, width)
+                })
+                .collect()
+        });
     }
 
     /// Something was printed past the renderer (the welcome): the next item is set apart from it.
@@ -710,8 +764,11 @@ impl Renderer {
             vec![seg(BRANCH, "rule")]
         };
         let text = clean(text);
-        let lines = gutter(self.cols(), &mark, Some(&rest[..]), |w| markdown::render(&text, w));
-        self.print(&lines);
+        let marked = self.log.is_some();
+        let (mark, rest) = leads(mark, Some(rest), marked);
+        self.layout(false, move |width, _| {
+            gutter(width, &mark, Some(&rest), |w| markdown::render_for(&text, w, marked))
+        });
     }
 
     /// Streamed reply text is taken a line at a time, as each line completes.
@@ -759,8 +816,7 @@ impl Renderer {
     pub fn close_turn(&mut self, text: Line) {
         self.close_line();
         self.gap("done");
-        let lines = gutter(self.cols(), &[seg(CLOSE, "rule")], None, |w| rich::wrap(&text, w));
-        self.print(&lines);
+        self.block(vec![seg(CLOSE, "rule")], None, text, false);
         self.in_turn = false;
     }
 
@@ -779,8 +835,7 @@ impl Renderer {
         self.close_line();
         self.gap("command");
         let text = vec![seg(clean(text), "")];
-        let lines = gutter(self.cols(), &[seg(" \u{203a} ", "accent.bold")], None, |w| rich::wrap(&text, w));
-        self.print(&lines);
+        self.block(vec![seg(" \u{203a} ", "accent.bold")], None, text, false);
     }
 
     /// A note set apart from what came before, under the thread while a turn is open.
@@ -789,8 +844,7 @@ impl Renderer {
         self.gap("notice");
         let lead = self.lead();
         let text = vec![seg(clean(text), style)];
-        let lines = gutter(self.cols(), &lead, Some(&lead[..]), |w| rich::wrap(&text, w));
-        self.print(&lines);
+        self.block(lead.clone(), Some(lead), text, false);
     }
 
     /// A message the person sent, on a shaded band across the full width; it opens the turn.
@@ -811,20 +865,7 @@ impl Renderer {
         for label in attachments {
             body.push(seg(format!("\n\u{23bf}  {label}"), "dim"));
         }
-        let width = self.cols();
-        let rows = gutter(width, &[seg(" \u{203a} ", "accent.bold")], None, |w| rich::wrap(&body, w));
-        let band: Vec<Line> = rows
-            .into_iter()
-            .map(|row| {
-                let room = width.saturating_sub(rich::line_len(&row));
-                let mut line: Line = row.into_iter().map(|s| seg(s.text, under("band", &s.style))).collect();
-                if room > 0 {
-                    line.push(seg(" ".repeat(room), "band"));
-                }
-                rich::truncate(line, width)
-            })
-            .collect();
-        self.print(&band);
+        self.block(vec![seg(" \u{203a} ", "accent.bold")], None, body, true);
         self.in_turn = true;
     }
 
@@ -906,8 +947,7 @@ impl Renderer {
         self.printed = true;
         let lead = self.lead();
         let text = vec![seg(clean(text), style)];
-        let lines = gutter(self.cols(), &lead, Some(&lead[..]), |w| rich::wrap(&text, w));
-        self.print(&lines);
+        self.block(lead.clone(), Some(lead), text, false);
     }
 
     pub fn dim(&mut self, text: &str) {
