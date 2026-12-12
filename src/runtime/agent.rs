@@ -462,6 +462,8 @@ impl From<Cancelled> for CallFail {
 pub struct Shared {
     pub cancel: Arc<AtomicBool>,
     inbox: Mutex<Vec<(String, Vec<Value>)>>,
+    live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    ws_off: AtomicBool,
 }
 
 impl Shared {
@@ -476,13 +478,46 @@ impl Shared {
 
     /// Keep a whole message for the next call.
     pub fn queue_message(&self, text: &str, images: Vec<Value>) {
-        self.inbox.lock().unwrap().push((text.to_string(), images));
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.push((text.to_string(), images));
+        // An image must wait for the next request. Later text must not overtake it.
+        if inbox.iter().all(|(_, parts)| parts.is_empty()) {
+            if let Some(sender) = self.live.lock().unwrap().as_ref() {
+                let _ = sender.send(text.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn steerable(&self, cfg: &Map<String, Value>) -> bool {
+        !self.ws_off.load(Ordering::Acquire) && super::wsclient::enabled(cfg)
+    }
+
+    pub(crate) fn listen(&self) -> (impl Drop + '_, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        struct Live<'a>(&'a Shared);
+        impl Drop for Live<'_> {
+            fn drop(&mut self) {
+                self.0.live.lock().unwrap().take();
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.live.lock().unwrap() = Some(tx);
+        (Live(self), rx)
+    }
+
+    fn consume(&self, text: &str) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if let Some(i) = inbox.iter().position(|(t, parts)| t == text && parts.is_empty()) {
+            inbox.remove(i);
+        }
     }
 
     /// Take back the latest matching message.
     pub fn unqueue(&self, text: &str) -> bool {
         let mut inbox = self.inbox.lock().unwrap();
         if let Some(i) = inbox.iter().rposition(|(t, _)| t == text) {
+            if inbox[i].1.is_empty() && self.live.lock().unwrap().is_some() {
+                return false;
+            }
             inbox.remove(i);
             true
         } else {
@@ -546,6 +581,9 @@ pub struct Agent {
     pub state_loaded: bool,
     pub meta: Map<String, Value>,
     pub shared: Arc<Shared>,
+    /// Only interfaces that can accept a message during a turn opt into live steering.
+    pub steerable: bool,
+    last_websocket: bool,
     pub trace: Trace,
     pub request_ends: Vec<usize>,
     pub observer: Option<Observer>,
@@ -703,6 +741,8 @@ impl Agent {
             state_loaded: false,
             meta,
             shared: Arc::new(Shared::default()),
+            steerable: false,
+            last_websocket: false,
             trace: Trace::new(&trace_dir(root)),
             request_ends: vec![],
             observer: None,
@@ -1186,6 +1226,14 @@ each got an error result. Re-run them if still needed."
         }
     }
 
+    fn fallback_http(&mut self, detail: &str) {
+        self.shared.ws_off.store(true, Ordering::Release);
+        self.last_websocket = false;
+        let message = "Falling back from WebSockets to HTTPS transport.";
+        self.log(&format!("{message} {detail}"));
+        self.observe("transport_fallback", json!({"message":message,"detail":util::clip(detail,2000)}));
+    }
+
     fn send_once(&mut self, token: Option<&str>, kind: &str) -> Result<Value, CallError> {
         let t1 = Instant::now();
         self.req = None;
@@ -1199,6 +1247,7 @@ each got an error result. Re-run them if still needed."
         let session_id = self.meta.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
         let turn = ival(&self.meta, "turn");
         let mut summary_ends: Vec<usize> = vec![];
+        self.last_websocket = self.steerable && self.summary_input.is_none() && self.shared.steerable(&self.cfg);
         let result = {
             let Agent {
                 cfg,
@@ -1251,7 +1300,18 @@ each got an error result. Re-run them if still needed."
                     no_stream_options,
                 },
             };
-            provider.send(&mut request, token, kind, &mut hooks)
+            if self.last_websocket {
+                match providers::responses::send_ws(&request, token, kind, &mut hooks, shared) {
+                    Ok(out) => out,
+                    Err(detail) => {
+                        self.check_cancel().map_err(|_| CallError::Cancelled)?;
+                        self.fallback_http(&detail);
+                        return self.send_once(token, kind);
+                    }
+                }
+            } else {
+                provider.send(&mut request, token, kind, &mut hooks)
+            }
         };
         let latency = round(t1.elapsed().as_secs_f64(), 3);
         match result {
@@ -1274,6 +1334,11 @@ each got an error result. Re-run them if still needed."
                 Err(e)
             }
             Ok(mut out) => {
+                if let Some(Value::Array(previous)) = out.as_object_mut().and_then(|m| m.remove("_previous")) {
+                    for reply in previous {
+                        self.account(&reply);
+                    }
+                }
                 let secs = t1.elapsed().as_secs_f64();
                 out["_latency_s"] = float(secs);
                 let mut f = Map::new();
@@ -1574,6 +1639,16 @@ because waiting does not start a server"),
             }
             self.check_cancel()?;
             if retries >= limit {
+                if self.last_websocket {
+                    if let Some(wait) = retry_after {
+                        if !self.backoff(wait, &reason, retries, status, &detail, "stream", Some(limit))? {
+                            break;
+                        }
+                    }
+                    self.fallback_http(if detail.is_empty() { &reason } else { &detail });
+                    retries = 0;
+                    continue;
+                }
                 break;
             }
             let wait = retry_after.unwrap_or_else(|| retry_delay(retries));
@@ -2400,6 +2475,11 @@ because waiting does not start a server"),
                 }
             };
             self.edited_pending = false; // the API accepted what we sent
+            for text in resp["_steered"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                self.shared.consume(text);
+                self.journal("user", json!({"text":text,"queued":true,"steered":true}));
+                self.observe("delivered", json!({"text":text,"steered":true}));
+            }
             self.account(&resp);
             overflow_compacted = false;
             if let Some(mut cp) = checkpoint {

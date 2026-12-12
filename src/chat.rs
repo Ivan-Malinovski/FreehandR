@@ -173,6 +173,7 @@ impl Chat {
     pub fn open(dir: &Path) -> Result<Chat, String> {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
+        agent.steerable = true;
         agent.login_hint = "Settings › Sign in".into();
         agent.start()?;
         let info = session::info(dir);

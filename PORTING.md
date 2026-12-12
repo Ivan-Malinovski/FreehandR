@@ -67,6 +67,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | --- | --- |
 | `src/freehand/runtime/agent.py` | [src/runtime/agent.rs](src/runtime/agent.rs) (loop, retries, notes, transcript edits); [src/runtime/images.rs](src/runtime/images.rs); [src/runtime/pricing.rs](src/runtime/pricing.rs) |
 | `src/freehand/runtime/providers.py` | [src/runtime/providers/](src/runtime/providers): `mod.rs` (trait, shared code), `responses.rs`, `chat.rs`, `anthropic.rs`, `convert.rs` (transcript conversion between APIs) |
+| `src/freehand/runtime/wsclient.py`, `providers.py` | [WebSocket transport](src/runtime/wsclient.rs), [connection and proxy](src/runtime/wsclient/connect.rs), [loopback tests](tests/steering.rs) |
 | `src/freehand/runtime/compaction.py` | [src/runtime/compaction.rs](src/runtime/compaction.rs) |
 | `src/freehand/runtime/auth.py` | [src/runtime/auth.rs](src/runtime/auth.rs) (ChatGPT sign-in, `auth.json`) |
 | `src/freehand/runtime/calltrace.py` | [src/runtime/calltrace.rs](src/runtime/calltrace.rs) |
@@ -100,6 +101,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | --- | --- |
 | The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits, repair of unanswered calls, cancel | ported |
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
+| Responses over WebSocket | Interactive OpenAI GPT-6 and later by default. `mid_turn_steering` can opt a session in or out. Accepted messages stay queued until a continuation carries them. Tool calls and images preserve queue order. A refused upgrade or exhausted stream retry budget switches to HTTP for the session. Headless runs use HTTP. |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | Model capabilities, reasoning effort per service, saved model lists, `models --sync` | ported, with the upstream catalog bundled for offline use |
@@ -136,7 +138,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
-| Responses over WebSocket | `runtime/wsclient.py` | HTTP streaming only |
 | Harbor benchmark integration | `integrations/harbor.py` | |
 
 ## Known differences

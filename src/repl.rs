@@ -424,6 +424,7 @@ impl Repl {
     ) -> Result<Repl, String> {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
+        agent.steerable = true;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
         crate::hooks::attach(&mut agent, cwd);

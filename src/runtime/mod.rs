@@ -10,3 +10,4 @@ pub mod pricing;
 pub mod progress;
 pub mod providers;
 pub mod shellenv;
+mod wsclient;

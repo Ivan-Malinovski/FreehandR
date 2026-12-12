@@ -249,7 +249,7 @@ impl Conversation {
             "service":sidebar::service(cfg,m.get("auth").and_then(Value::as_str).unwrap_or("")),
             "account":account,"context_tokens":count("last_context_tokens"),"context_window":cfg.get("context_window"),
             "context_share":render::footer_of(cfg,m).level,"cost":render::cost_of(m,false),
-            "model_calls":count("model_calls"),"since":busy.then_some(v.since),"steer":false,
+            "model_calls":count("model_calls"),"since":busy.then_some(v.since),"steer":self.shared.steerable(cfg),
             "commands":count("bash_calls"),"items":v.items,"undo_off":self.snaps.disabled(),
             "queued":queued,"queued_messages":messages,"pending":v.pending});
         if elsewhere {

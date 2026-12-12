@@ -30,6 +30,7 @@ impl Session {
     pub fn new(dir: &Path, cwd: &Path) -> Result<Self, String> {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
+        agent.steerable = true;
         hooks::attach(&mut agent, cwd);
         let fresh = !agent.start()? || agent.items.is_empty();
         let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);

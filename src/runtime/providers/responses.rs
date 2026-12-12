@@ -1,7 +1,5 @@
 //! OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list.
-//!
-//! The Python Freehand also sends steerable calls over the WebSocket mode; this port always uses HTTP with server-sent
-//! events, the transport the Python version falls back to.
+//! Interactive calls can steer over a WebSocket. HTTP and WebSocket requests share the same body and affinity.
 
 use super::{
     check_json_reply, deployment, post, text_of, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request,
@@ -143,6 +141,32 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         }
     }
     Err(CallError::StreamInterrupted("the stream ended before response.completed".into()))
+}
+
+fn prepare(req: &Request, token: Option<&str>, kind: &str) -> (Map<String, Value>, String, Vec<(String, String)>) {
+    let body = Responses.body(req, kind == "chatgpt");
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if let Some(t) = token {
+        headers.push(("Authorization".into(), format!("Bearer {t}")));
+    }
+    if req.cfg.get("prompt_cache_key").map(|v| truthy(Some(v))).unwrap_or(true) {
+        // Session affinity: without it the ChatGPT sign-in route sent each call to a different cache.
+        headers.push(("session_id".into(), uuid_form(req.session_id)));
+    }
+    let base = req.cfg.get("api_base").and_then(Value::as_str).unwrap_or(Responses.api_base());
+    let url = format!("{}/responses", base.trim_end_matches('/'));
+    (body, url, headers)
+}
+
+pub(crate) fn send_ws(
+    req: &Request,
+    token: Option<&str>,
+    kind: &str,
+    hooks: &mut dyn Hooks,
+    shared: &crate::runtime::agent::Shared,
+) -> Result<Result<Value, CallError>, String> {
+    let (body, url, headers) = prepare(req, token, kind);
+    crate::runtime::wsclient::exchange(&url, headers, body, hooks, shared)
 }
 
 impl Provider for Responses {
@@ -288,17 +312,7 @@ impl Provider for Responses {
         kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
-        let body = self.body(req, kind == "chatgpt");
-        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        if let Some(t) = token {
-            headers.push(("Authorization".into(), format!("Bearer {t}")));
-        }
-        if req.cfg.get("prompt_cache_key").map(|v| truthy(Some(v))).unwrap_or(true) {
-            // Session affinity: without it the ChatGPT sign-in route sent each call to a different cache.
-            headers.push(("session_id".into(), uuid_form(req.session_id)));
-        }
-        let base = req.cfg.get("api_base").and_then(Value::as_str).unwrap_or(self.api_base());
-        let url = format!("{}/responses", base.trim_end_matches('/'));
+        let (body, url, headers) = prepare(req, token, kind);
         hooks.sending(&body, "input", &[]);
         let out = match post(hooks, &url, &headers, &body)? {
             Answer::Stream(mut s) => {
