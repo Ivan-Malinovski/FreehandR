@@ -15,13 +15,6 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-/// The terminal's suspend keys (Ctrl-Z, and Ctrl-Y where a suspend can wait for the next read), and the value that
-/// turns a key off (`_POSIX_VDISABLE`).
-#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
-const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP, libc::VDSUSP], 0xff);
-#[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
-const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP], 0);
-
 /// The program in a pseudo-terminal of 100 x 30 cells. Its home and Freehand home are fresh folders whose settings
 /// send the model calls to *api_base* and trust the folder it works in; the key is the fake one.
 struct Pty {
@@ -276,22 +269,17 @@ fn quitting_gives_the_terminal_back_as_it_was_and_leaves_the_conversation_in_its
 
 #[test]
 fn ctrl_z_cannot_stop_the_program_while_a_command_runs_on_the_full_screen() {
-    // a `!command` runs with the terminal's line editing so that Ctrl-C stops it; Ctrl-Z would stop Freehand too and
-    // leave the shell on the full screen (Python's screen stays raw while a command runs, so the key does nothing)
+    // The wait stays in raw mode. Neither Ctrl-C nor Ctrl-Z can signal the whole terminal process group.
     let fake = serve(vec![]);
     let mut pty = Pty::start(&fake.base);
     pty.wait_for("Ask anything", 1);
     pty.send("!touch started; while [ ! -e go ]; do sleep 0.05; done\r");
     wait_until(|| pty.work.join("started").exists(), "the command", &pty);
     let during = pty.termios();
+    assert_eq!(during.c_lflag & (libc::ICANON | libc::ISIG), 0);
+    pty.send("\x1a");
     std::fs::write(pty.work.join("go"), "").unwrap();
-    assert_ne!(during.c_lflag & libc::ICANON, 0, "the terminal's line editing while the command runs");
-    assert_ne!(during.c_lflag & libc::ISIG, 0, "Ctrl-C stops the command");
-    let (keys, off) = SUSPEND;
-    for &key in keys {
-        assert_eq!(during.c_cc[key], off, "suspend key {key} is off");
-    }
-    wait_until(|| pty.termios().c_lflag & libc::ICANON == 0, "the full screen's raw mode again", &pty);
+    pty.wait_for("The model will see this output", 1);
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     assert_eq!(settings(&pty.termios()), settings(&pty.initial), "the terminal's settings are given back");
@@ -621,7 +609,7 @@ fn a_leading_space_makes_shell_text_literal_and_private_commands_stay_local() {
     let mut pty = Pty::start(&fake.base);
     pty.wait_for("Ask anything", 1);
     pty.send("!!echo just_local\r");
-    pty.wait_for("just_local", 2);
+    pty.wait_input("      just_local", "Ask anything");
     pty.send(" !touch should_not_exist\r");
     wait_until(
         || !fake.requests.lock().unwrap().is_empty() || pty.work.join("should_not_exist").exists(),
@@ -667,6 +655,7 @@ fn queued_pastes_can_be_taken_back_and_images_wait_for_their_own_turn() {
     pty.wait_for("Ask anything", 1);
     std::fs::write(pty.work.join("shot.png"), b"\x89PNG\r\n\x1a\nabc").unwrap();
     pty.send("first\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "the first request", &pty);
     pty.wait_for("enter queues a message", 1);
     let body = "line\n".repeat(24);
     pty.send(&format!("\x1b[200~{body}\x1b[201~question\r"));
@@ -685,4 +674,30 @@ fn queued_pastes_can_be_taken_back_and_images_wait_for_their_own_turn() {
     let requests = fake.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].body["input"].to_string().contains("data:image/png;base64,"));
+}
+
+#[test]
+fn escape_stops_only_the_persons_command_and_its_output_is_never_shared() {
+    let (first, release) = held("still working");
+    let fake = serve(vec![first, responses_text("second reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("keep going\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 1, "first", &pty);
+    pty.send("!printf 'tail%s\\n' $((5+6)); touch started; sleep 2; touch completed\r");
+    wait_until(|| pty.work.join("started").exists(), "the command", &pty);
+    std::thread::sleep(Duration::from_millis(220));
+    let live = plain(&pty.raw());
+    assert!(live.contains("tail11") && live.contains("esc to stop waiting"), "missing live output");
+    pty.send("\x1b");
+    pty.wait_for("stopped: printf", 1);
+    assert!(!pty.work.join("completed").exists());
+    release.send(()).unwrap();
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("again\r");
+    pty.wait_for("Worked for", 2);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].body["input"].to_string().contains("still working"));
+    assert!(!requests[1].body["input"].to_string().contains("tail11"));
 }

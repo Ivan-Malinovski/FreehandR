@@ -865,6 +865,46 @@ impl Renderer {
         }
     }
 
+    /// The person's own command and output. An open turn keeps its thread beside this aside.
+    pub fn shell(&mut self, command: &str, rc: i32, output: &str) {
+        self.close_line();
+        self.gap("shell");
+        let head = vec![seg(" ! ", "shell bold"), seg(clean(command), "shell")];
+        let lines: Vec<_> = crate::util::splitlines(output.trim_end_matches('\n')).map(clean).collect();
+        let indent = if self.in_turn { " │    " } else { "      " };
+        let live = self.live;
+        let keep = if live {
+            (crossterm::terminal::size().unwrap_or((80, 24)).1 as usize).saturating_sub(12).max(20)
+        } else {
+            40
+        };
+        let marked = self.log.is_some();
+        self.layout(false, move |width, expanded| {
+            let mut rows = rich::wrap_for(&head, width, 8, marked);
+            let mut add = |text: &str, style: &str| {
+                let prefix = if marked { format!("{indent}\u{2064}") } else { indent.to_string() };
+                rows.push(vec![seg(prefix, "rule"), seg(crate::tui::fit(text, width.saturating_sub(7)), style)]);
+            };
+            if lines.is_empty() {
+                add("(no output)", "dim");
+            }
+            for (i, line) in lines.iter().enumerate() {
+                if !expanded && lines.len() > keep && i >= keep / 2 && i < lines.len() - (keep - keep / 2 - 1) {
+                    if i == keep / 2 {
+                        let extra = if live { " (ctrl+o for all of it)" } else { "" };
+                        add(&format!("… +{} lines{extra}", lines.len() - keep + 1), "dim");
+                    }
+                    continue;
+                }
+                add(line, "dim");
+            }
+            if rc != 0 {
+                add(&format!("exit {rc}"), "err");
+            }
+            rows
+        });
+    }
+
     /// A slash command as it was typed. Not on a band and not the start of a turn: it is a word to Freehand, not to
     /// the model, and its answer follows right under it.
     pub fn command(&mut self, text: &str) {

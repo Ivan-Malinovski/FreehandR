@@ -161,8 +161,10 @@ mod tests {
 
 mod attachments;
 mod history;
+mod shell;
 pub use attachments::{find_images, image_limit, size_text, span, store_image, Drafts, Message};
 pub use history::{append_history, history};
+pub use shell::Shell;
 
 impl FileIndex {
     pub fn root(&self) -> &Path {

@@ -96,6 +96,14 @@ SCENARIOS: dict[str, dict] = {
         ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "shell": dict(size=(112, 25), key=True, replies=[], steps=[
+        ("wait", r"Ask anything"), ("type", "!echo hello"), ("shot", "typed"),
+        ("key", "Enter"), ("wait", r"will see this output"), ("shot", "shared"),
+        ("type", "!!echo private; exit 3"), ("key", "Enter"), ("wait", r"exit 3"), ("shot", "private"),
+        ("type", "!echo running; while [ ! -e go ]; do sleep 0.05; done"), ("key", "Enter"),
+        ("wait", r"esc to stop waiting"), ("shot", "working"), ("key", "Escape"),
+        ("wait", r"stopped: echo"), ("shot", "stopped"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     "paste": dict(size=(90, 23), key=True, replies=[[say("Got it.")]], images=["one image.png"], steps=[
         ("wait", r"Ask anything"), ("type", "inspect "), ("paste", "one image.png"), ("shot", "image"),
         ("paste", "many lines\n"*23), ("type", "please"), ("shot", "long"),
@@ -168,6 +176,7 @@ def masker(versions: set[str]):
     session = r"\b" + "\n?".join([r"\d"] * 8 + ["-"] + [r"\d"] * 6 + ["-"] + ["[0-9a-f]"] * 6) + r"\b"
     rules = [(re.compile(p), r) for p, r in [
         (session, lambda m: re.sub(r"[^\n]+", "<session>", m.group())),
+        (r"[◜◠◝◞◡◟](?= Running )", "◜"),
         (r"127\.0\.0\.1:\d+", "127.0.0.1:<port>"),
         (r"\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?", "<time>"),
         (r"\b\d+(\.\d+)?(?=(ms|s)\b)", "<n>"),

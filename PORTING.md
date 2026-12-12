@@ -80,7 +80,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
-| `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
+| `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
@@ -133,9 +133,8 @@ types the same keys into both and compares the screens. Its docstring says how t
    /status and /usage still wait until the end of a turn. The `/resume` list and question,
    and the trust question that `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before;
    Python shows its `/resume` list on the full screen.
-   `!command` runs with the terminal in its normal mode and no "Running" line: Ctrl-C stops it (during a turn, the
-   turn too), where Python's Esc stops only the command. Ctrl-Z does nothing meanwhile, as in Python; in the input
-   box Python's Ctrl-Z sends Freehand to the shell (`fg` brings it back), which is not ported. A panic in the program
+   The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
+   A command prefixed with !! stays local. A panic in the program
    is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).

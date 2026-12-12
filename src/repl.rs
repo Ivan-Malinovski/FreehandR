@@ -646,15 +646,20 @@ impl Repl {
         if command.is_empty() {
             return;
         }
-        let shared = run_shell(&self.renderer, command, &self.workdir(), self.log.is_some());
-        if share {
+        let output =
+            run_shell(&self.renderer, command, &self.workdir(), self.log.as_deref(), shell_limit(&self.agent.cfg));
+        if let Some(shared) = output.filter(|_| share) {
             self.share_output(&shared);
         }
     }
 
     fn share_output(&mut self, shared: &str) {
         match self.agent.add_user_context(shared) {
-            Ok(()) => {}
+            Ok(()) => self
+                .renderer
+                .lock()
+                .unwrap()
+                .info("The model will see this output with your next message (!! runs without sharing).", "dim"),
             Err(TurnError::SessionBusy(_)) => self.renderer.lock().unwrap().warn(
                 "The model is working on this session in another Freehand window or terminal; this output was not \
                 shared.",
@@ -810,7 +815,7 @@ impl Repl {
         let path = self.dir.join("transcript.json");
         let mut command = Command::new("sh");
         command.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path);
-        let status = self.ask(|| command.status());
+        let status = self.ask(|| tui::editor(&mut command));
         if let Err(e) = status {
             self.renderer.lock().unwrap().error(&format!("cannot start {editor}: {e}"));
             return;
@@ -873,34 +878,40 @@ fn canonical(name: &str) -> &str {
     }
 }
 
-/// `!command` run in *workdir*: what it printed goes under it, and what the model is told of it is returned. On the
-/// full screen (*full*) the terminal is in its own mode meanwhile, so that Ctrl-C stops the command.
-fn run_shell(renderer: &Mutex<Renderer>, command: &str, workdir: &Path, full: bool) -> String {
-    let run = || {
-        Command::new("bash").arg("-lc").arg(command).current_dir(workdir).stdin(std::process::Stdio::null()).output()
-    };
-    let out = if full { tui::cooked(run) } else { run() };
-    let (rc, output) = match out {
-        Ok(o) => (
-            o.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
-        ),
-        Err(e) => (-1, e.to_string()),
-    };
+/// Run what the person typed, with a live tail when the terminal is on the full screen. Only a completed
+/// command produces context for the model.
+fn run_shell(
+    renderer: &Mutex<Renderer>,
+    command: &str,
+    workdir: &Path,
+    log: Option<&tui::ScreenLog>,
+    limit: usize,
+) -> Option<String> {
+    let head = render::clean(command.lines().next().unwrap_or_default());
+    let title = format!("Running {}", head.chars().take(48).collect::<String>());
+    let result = crate::inputs::Shell::start(command, workdir, limit)
+        .and_then(|mut child| tui::wait_shell(log, &title, &mut child));
+    if log.is_some() {
+        tui::drawn_over();
+    }
     let mut r = renderer.lock().unwrap();
-    // the full screen cuts a row at its edge: the command wraps, and an output line ends in … where it is cut, as
-    // Python's `Renderer.shell` lays them out
-    let cols = r.cols();
-    for row in crate::rich::wrap(&[crate::rich::seg(format!(" ! {}", render::clean(command)), "")], cols) {
-        r.line("35", &row.iter().map(|s| s.text.as_str()).collect::<String>());
-    }
-    for l in output.lines().take(40) {
-        r.dim(&format!("   {}", tui::fit(&render::clean(l), cols.saturating_sub(4).max(20))));
-    }
-    if rc != 0 {
-        r.warn(&format!("   exit {rc}"));
-    }
-    format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end())
+    let (rc, output) = match result {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            r.notice(&format!("stopped: {}", head.chars().take(60).collect::<String>()), "warn");
+            return None;
+        }
+        Err(e) => {
+            r.error(&format!("Shell command failed: {e}"));
+            return None;
+        }
+    };
+    r.shell(command, rc, &output);
+    Some(format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end()))
+}
+
+fn shell_limit(cfg: &Map<String, Value>) -> usize {
+    cfg.get("tool_output_max_chars").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(40000) as usize
 }
 
 /// How often the screen is drawn while the model works (Python's `_animate`: the activity line's light moves 30
@@ -968,8 +979,7 @@ impl Live {
                 return 1;
             }
         };
-        // A Ctrl-C reaches the process as a signal only while a command has the terminal (`!`, the editor): it stops
-        // the turn then, not the program with its screen still up.
+        // A signal should stop a turn without leaving the alternate screen up.
         watch_interrupts(&repl.agent.shared);
         tui::mouse(session::load_settings().get("mouse") != Some(&Value::Bool(false)));
         log.reflow(screen.size().0);
@@ -1109,7 +1119,11 @@ impl Live {
             match (self.repl.as_mut(), &self.turn) {
                 (Some(repl), _) => repl.shell(rest),
                 (None, Some(t)) if !command.is_empty() => {
-                    let told = run_shell(&self.renderer, command, &t.was.workdir, true);
+                    let Some(told) =
+                        run_shell(&self.renderer, command, &t.was.workdir, Some(&self.log), shell_limit(&t.was.cfg))
+                    else {
+                        return Flow::Go;
+                    };
                     if !share {
                         return Flow::Go;
                     }
@@ -1117,6 +1131,11 @@ impl Live {
                     if q.open {
                         // the model still works: the output goes to it at its next step
                         t.shared.queue_message(&told, vec![]);
+                        drop(q);
+                        self.renderer
+                            .lock()
+                            .unwrap()
+                            .info("The model will see this output at its next step (!! runs without sharing).", "dim");
                         return Flow::Go;
                     }
                     // the turn ended while the command ran: the output goes to the session, as between turns
@@ -1562,12 +1581,12 @@ mod tests {
         r.width = Some(40);
         let dir = tempfile::tempdir().unwrap();
         let command = format!("printf '%0120d' 0; echo ENDS # {}", "x".repeat(30));
-        let told = run_shell(&Mutex::new(r), &command, dir.path(), false);
+        let told = run_shell(&Mutex::new(r), &command, dir.path(), None, 40000).unwrap();
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         let rows: Vec<&str> = text.lines().collect();
         assert!(rows.iter().all(|l| l.width() <= 40), "{rows:#?}");
         assert!(rows.iter().any(|l| l.contains(&"x".repeat(30))), "the command wraps, not cut: {rows:#?}");
-        assert!(rows.iter().any(|l| l.starts_with("   000") && l.ends_with('…')), "{rows:#?}");
+        assert!(rows.iter().any(|l| l.starts_with("      000") && l.ends_with('…')), "{rows:#?}");
         assert!(told.contains("ENDS"), "the model still gets all of it: {told}");
     }
 }

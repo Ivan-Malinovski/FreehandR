@@ -891,6 +891,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     let (hint, flash) = match input.flash_text(now) {
         _ if find_hint.is_some() => (find_hint.as_deref().unwrap(), false),
         Some(f) => (f, true),
+        None if input.text.starts_with('!') => ("! shell · the model sees the output · !! keeps it private", false),
         None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
     };
     // the footer first: the stage's bar travels from where the footer's bar is
@@ -909,9 +910,18 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     };
     rows.push(rule.clone());
     let top = rows.len();
-    let (lines, (crow, ccol)) = wrap(&input.text, input.at, width - 3);
-    let prompt = paint("36;1", "› ");
-    let mut cursor = (top + crow, 2 + ccol);
+    let shell = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
+    let start = shell.min(input.at);
+    let (lines, (crow, ccol)) = wrap(&input.text[shell..], input.at - start, width - 3);
+    let prompt = if shell == 0 { paint("36;1", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
+    let indent = if shell == 0 || crow > 0 {
+        2
+    } else if input.at < shell {
+        start
+    } else {
+        shell + 1
+    };
+    let mut cursor = (top + crow, indent + ccol);
     if let Some(find) = &input.find {
         let (line, col) = find.row(width);
         cursor = (top, col);
@@ -1764,25 +1774,70 @@ pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Run *f* with the terminal's own line discipline on the full screen, so that Ctrl-C stops a command it runs. The
-/// suspend keys are off meanwhile: Ctrl-Z would stop Freehand too and leave the shell on the full screen, and Python's
-/// screen stays raw while a command runs, so there the key does nothing. Both come back when *f* is done, also when it
-/// panics: by then raw mode is off, so the full screen's own guard has nothing to put back.
-pub fn cooked<T>(f: impl FnOnce() -> T) -> T {
-    struct Raw;
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            let _ = terminal::enable_raw_mode();
-            mouse(mouse_enabled());
-            drawn_over(); // what was typed meanwhile was echoed
+/// Wait on a shell command with the rest of the conversation still visible. Dropping a command before it
+/// completes stops just its process group. No lock on the renderer or the message queue spans this wait.
+pub fn wait_shell(
+    log: Option<&ScreenLog>,
+    label: &str,
+    command: &mut crate::inputs::Shell,
+) -> io::Result<Option<(i32, String)>> {
+    let mut screen = FullScreen::over();
+    let start = Instant::now();
+    let mut whole = false;
+    let mut paint_at = start;
+    loop {
+        if let Some(out) = command.poll()? {
+            return Ok(Some(out));
+        }
+        let Some(log) = log else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if Instant::now() >= paint_at {
+            let (width, height) = screen.size();
+            let frame = waiting(label, start.elapsed(), &command.tail(), whole, width, height);
+            log.reflow(width);
+            let mut view = compose(log, &frame, height);
+            view.cursor = (0, 0);
+            screen.draw(&view)?;
+            paint_at = Instant::now() + Duration::from_millis(110);
+        }
+        match screen.key(Some(Duration::from_millis(16)))? {
+            Some(Key::Esc | Key::CtrlC | Key::CtrlD) => return Ok(None),
+            Some(Key::Expand) => {
+                whole = !whole;
+                paint_at = Instant::now();
+            }
+            Some(Key::Redraw) => paint_at = Instant::now(),
+            _ => {}
         }
     }
-    let _ = terminal::disable_raw_mode();
-    let _ = io::stdout().write_all(MOUSE_OFF.as_bytes());
-    let _ = io::stdout().flush();
-    let _raw = Raw;
-    let _keys = NoSuspend::on(libc::STDIN_FILENO); // dropped first: the keys, then raw mode
-    f()
+}
+
+fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize, height: usize) -> Frame {
+    let icon = ['◜', '◠', '◝', '◞', '◡', '◟'][(elapsed.as_millis() as usize / 125) % 6];
+    let title = format!(" {} {label}", paint("36", &icon.to_string()));
+    let time = crate::render::duration(elapsed.as_secs_f64());
+    let hint = format!("  {time} · esc to stop waiting · ctrl+o all of it");
+    let mut rows = vec![title + &paint("2", &hint)];
+    let lines: Vec<_> = tail.trim_end_matches('\n').lines().collect();
+    let keep = if whole { height.saturating_sub(6).max(3) } else { 5 };
+    let start = if lines.len() > keep { lines.len() - keep + 1 } else { 0 };
+    if start > 0 {
+        rows.push(paint("2", &format!("   │ … +{start} lines")));
+    }
+    for line in &lines[start..] {
+        let text = crate::rich::expand_tabs(&[crate::rich::seg(crate::render::clean(line), "")], 4);
+        let body = fit(&crate::rich::plain(&text), width.saturating_sub(6).max(10));
+        rows.push(paint("2", &format!("   │ {body}")));
+    }
+    Frame { rows, cursor: (0, 0) }
+}
+
+/// An external editor has the terminal to itself. Suspending in this interval would leave the screen half-drawn.
+pub fn editor(command: &mut std::process::Command) -> io::Result<std::process::ExitStatus> {
+    let _keys = NoSuspend::on(libc::STDIN_FILENO);
+    command.status()
 }
 
 /// The terminal's suspend keys (Ctrl-Z, and Ctrl-Y where a suspend can wait for the next read), and the value that
