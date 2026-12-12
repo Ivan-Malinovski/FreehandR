@@ -35,7 +35,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("ctrl+c ctrl+c", "quit"),
     ("ctrl+d", "quit"),
 ];
-const PLACEHOLDER: &str = "Ask anything · / commands · ! shell command";
+const PLACEHOLDER: &str = "Ask anything · / commands · @ files";
 const AGAIN: &str = "Press Ctrl-C again to quit";
 const AGAIN_FOR: Duration = Duration::from_millis(1500);
 // while the model works (Python's InputArea)
@@ -163,6 +163,8 @@ pub struct Input {
     flash: Option<(String, Instant)>,
     /// The slash commands the menu offers: (name, what it does).
     pub commands: Vec<(String, String)>,
+    files: Option<crate::inputs::FileIndex>,
+    paths: Vec<(String, String)>,
     /// The marked row of the menu.
     pub menu_at: usize,
     /// Esc closed the menu; typing opens it again.
@@ -193,6 +195,8 @@ impl Input {
             last_ctrl_c: None,
             flash: None,
             commands: vec![],
+            files: None,
+            paths: vec![],
             menu_at: 0,
             menu_closed: false,
             busy: false,
@@ -216,6 +220,7 @@ impl Input {
         self.hist = None;
         self.menu_at = 0;
         self.menu_closed = false;
+        self.refresh_files();
     }
 
     /// Messages the model did not get, back in the input before what is being typed, the cursor after them
@@ -230,6 +235,7 @@ impl Input {
         self.hist = None;
         self.menu_at = 0;
         self.menu_closed = false;
+        self.refresh_files();
     }
 
     pub fn with_commands(mut self, commands: &[(&str, &str)]) -> Input {
@@ -237,9 +243,38 @@ impl Input {
         self
     }
 
+    pub fn with_files(mut self, root: &std::path::Path) -> Self {
+        self.files = Some(crate::inputs::FileIndex::new(root));
+        self
+    }
+
+    fn word(&self) -> &str {
+        self.text[..self.at].rsplit(char::is_whitespace).next().unwrap_or_default()
+    }
+
+    fn refresh_files(&mut self) {
+        self.paths.clear();
+        if let Some(query) = self.word().strip_prefix('@').map(str::to_string) {
+            if let Some(index) = &mut self.files {
+                self.paths = index.matches(&query);
+            }
+        }
+    }
+
+    fn entries(&self) -> &[(String, String)] {
+        if self.paths.is_empty() {
+            &self.commands
+        } else {
+            &self.paths
+        }
+    }
+
     /// The commands that match what is typed before the cursor, as indexes into `commands`: those that start with
     /// it, then those that have it inside (tui.py's _suggest).
     pub fn menu(&self) -> Vec<usize> {
+        if !self.paths.is_empty() {
+            return (0..self.paths.len()).collect();
+        }
         let before = &self.text[..self.at];
         if !before.starts_with('/') || before.contains(char::is_whitespace) {
             return vec![];
@@ -257,7 +292,18 @@ impl Input {
     /// The marked command in place of what was typed before the cursor.
     fn accept_menu(&mut self) -> String {
         let menu = self.menu();
-        let command = self.commands[menu[self.menu_at.min(menu.len() - 1)]].0.clone();
+        let command = self.entries()[menu[self.menu_at.min(menu.len() - 1)]].0.clone();
+        if !self.paths.is_empty() {
+            let dir = command.ends_with('/');
+            let start = self.at - self.word().len();
+            let insert = format!("@{command}{}", if dir { "" } else { " " });
+            self.text.replace_range(start..self.at, &insert);
+            self.at = start + insert.len();
+            self.menu_at = 0;
+            self.menu_closed = !dir;
+            self.refresh_files();
+            return insert;
+        }
         self.text = command.clone() + &self.text[self.at..];
         self.at = command.len();
         self.menu_closed = true;
@@ -359,6 +405,9 @@ impl Input {
                 }
                 Key::Enter => {
                     let command = self.accept_menu();
+                    if command.starts_with('@') {
+                        return Outcome::Edit;
+                    }
                     if NEEDS_ARG.contains(&command.as_str()) {
                         self.insert(" ");
                         return Outcome::Edit;
@@ -368,10 +417,14 @@ impl Input {
             }
         }
         let before = self.text.clone();
+        let at = self.at;
         let outcome = self.edit(key, now);
         if self.text != before {
             self.menu_at = 0;
             self.menu_closed = false;
+        }
+        if self.text != before || self.at != at {
+            self.refresh_files();
         }
         outcome
     }
@@ -753,7 +806,9 @@ fn help_rows(width: usize) -> Vec<String> {
 fn menu_rows(input: &Input, width: usize) -> Vec<String> {
     let menu = input.menu();
     let at = input.menu_at.min(menu.len().saturating_sub(1));
-    let label_w = menu.iter().map(|&i| width_of(&input.commands[i].0)).max().unwrap_or(0).min(40) + 3;
+    let entries = input.entries();
+    let longest = menu.iter().map(|&i| width_of(&entries[i].0)).max().unwrap_or(0);
+    let label_w = (longest + 3).min(40).min(width.saturating_sub(4).max(10));
     let start = at.saturating_sub(MENU_ROWS / 2).min(menu.len().saturating_sub(MENU_ROWS));
     let mut rows: Vec<String> = menu
         .iter()
@@ -761,8 +816,9 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
         .skip(start)
         .take(MENU_ROWS)
         .map(|(row, &i)| {
-            let (name, about) = &input.commands[i];
-            let label = format!("{name:<label_w$}");
+            let (name, about) = &entries[i];
+            let mut label = fit(&crate::render::clean(name), label_w - 1);
+            label.push_str(&" ".repeat(label_w.saturating_sub(width_of(&label))));
             let about = if width >= label_w + 16 { fit(about, width - label_w - 4) } else { String::new() };
             if row == at {
                 paint("36;1", " ❯ ") + &paint("36;1", &label) + &paint("2", &about)
@@ -2589,5 +2645,35 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn completing_a_directory_keeps_the_menu_open_and_a_file_finishes_only_its_word() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("src/main.rs"), "").unwrap();
+        let mut i = Input::new(vec![]).with_files(d.path());
+        let now = Instant::now();
+        i.put("look at @sr");
+        assert_eq!(i.paths[0], ("src/".into(), "folder".into()));
+        assert_eq!(i.handle(Key::Enter, now), Outcome::Edit);
+        assert_eq!(i.text, "look at @src/");
+        assert!(i.menu_visible());
+        i.handle(Key::Char('m'), now);
+        i.handle(Key::Tab, now);
+        assert_eq!(i.text, "look at @src/main.rs ");
+        assert!(!i.menu_visible());
+        i.put("read @mai after");
+        for _ in 0..6 {
+            i.handle(Key::Left, now);
+        }
+        i.handle(Key::Enter, now);
+        assert_eq!(i.text, "read @src/main.rs  after");
+        assert_eq!(i.at, "read @src/main.rs ".len());
     }
 }

@@ -96,6 +96,11 @@ SCENARIOS: dict[str, dict] = {
         ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "files": dict(size=(84, 20), key=True, replies=[], files=["src/main.rs", "src/lib.rs", "notes.md"], steps=[
+        ("wait", r"Ask anything"), ("type", "read @sr"), ("shot", "folder"),
+        ("key", "Tab"), ("shot", "inside"), ("type", "mai"), ("shot", "match"),
+        ("key", "Enter"), ("shot", "complete"), ("key", "C-u", "C-d"), ("exit", "exit"),
+    ]),
     "search": dict(size=(110, 18), key=True, replies=[[say("\n\n".join(
         f"Text {n} is something to find here." for n in range(14)))]], steps=[
         ("wait", r"Ask anything"), ("type", "read it"), ("key", "Enter"), ("wait", r"Worked for"),
@@ -242,6 +247,9 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
     home, freehand_home, work = base / "home", base / "freehand-home", base / "work"
     for d in (home, freehand_home, work):
         d.mkdir(parents=True)
+    for f in scenario.get("files", []):
+        (work / f).parent.mkdir(parents=True, exist_ok=True)
+        (work / f).touch()
     entered, release = threading.Event(), threading.Event()
 
     def held(output):

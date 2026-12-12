@@ -453,7 +453,7 @@ impl Repl {
         self.banner();
         let history = crate::runtime::auth::home().join("history.txt");
         let saved = tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default());
-        let mut input = tui::Input::new(saved).with_commands(HELP);
+        let mut input = tui::Input::new(saved).with_commands(HELP).with_files(&self.cwd);
         let mut pending = first;
         loop {
             let line = match pending.take() {
@@ -919,13 +919,14 @@ impl Live {
         repl.banner();
         let history = crate::runtime::auth::home().join("history.txt");
         let saved = tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default());
+        let input = tui::Input::new(saved).with_commands(HELP).with_files(&repl.cwd);
         let mut live = Live {
             renderer: repl.renderer.clone(),
             queued: repl.queued.clone(),
             stage: repl.stage.clone(),
             log,
             repl: Some(repl),
-            input: tui::Input::new(saved).with_commands(HELP),
+            input,
             turn: None,
         };
         if let Err(e) = live.keys(&mut screen, first) {

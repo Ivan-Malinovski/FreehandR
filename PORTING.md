@@ -80,6 +80,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
+| `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs) (project file completion) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
@@ -105,8 +106,8 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: the `@` file menu, rewind, the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
-| `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
+| The rest of the full-screen TUI: rewind, the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
+| Image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
@@ -126,7 +127,8 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit. It
    follows the shared `mouse` setting for wheel scrolling and drag-to-copy. `/mouse off` restores native selection.
-   PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log. A resize lays out the original prints again.
+   PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
+   The `@` menu suggests project files and folders, respecting Git ignores. A resize lays out the original prints again.
    Commands fold by kind and Ctrl+O shows their output. The footer follows every model response and context edit.
    /status and /usage still wait until the end of a turn. The `/resume` list and question,
    and the trust question that `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before;
