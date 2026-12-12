@@ -1178,6 +1178,11 @@ impl Live {
                 self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE))
             };
             let Some(key) = screen.key(Some(wait))? else { continue };
+            // The worker can finish between drawing the frame and receiving a key. Handle it with
+            // the returned session and draft, especially for Ctrl-D, Esc, and between-turn commands.
+            if !self.collect() {
+                return Ok(());
+            }
             if key == tui::Key::Redraw {
                 screen.invalidate();
             }
@@ -1559,6 +1564,9 @@ impl Live {
 
     fn finished(&mut self, ended: Turned) {
         self.turn = None;
+        self.input.busy = false;
+        self.input.queued.clear();
+        self.input.activity.clear();
         self.repl = Some(ended.repl);
         if !ended.unsent.is_empty() {
             self.input.give_back(&ended.unsent.join("\n\n"));
@@ -1614,6 +1622,29 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn returning_the_session_while_waiting_for_a_key_clears_busy_input_immediately() {
+        let d = tempfile::tempdir().unwrap();
+        let session = d.path().join("session");
+        std::fs::create_dir(&session).unwrap();
+        crate::util::write_json(&session.join("config.json"), &json!({"workdir":d.path(),"auth":"none"})).unwrap();
+        let repl = Repl::open(&session, d.path()).unwrap();
+        let mut live = Live {
+            log: Arc::default(),
+            renderer: repl.renderer.clone(),
+            queued: repl.queued.clone(),
+            stage: repl.stage.clone(),
+            repl: None,
+            input: tui::Input::new(vec![]),
+            turn: None,
+        };
+        live.input.busy = true;
+        live.input.queued.push("previously queued".into());
+        live.finished(Turned { repl, unsent: vec![] });
+        assert_eq!(live.input.handle(tui::Key::CtrlD, Instant::now()), tui::Outcome::Quit);
+        assert!(live.input.queued.is_empty());
     }
 
     #[test]

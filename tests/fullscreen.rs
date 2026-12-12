@@ -319,6 +319,7 @@ fn a_message_written_while_the_model_works_waits_for_its_next_step() {
     release.send(()).unwrap();
     // the model had no next step: the message is the next turn
     pty.wait_for("Worked for", 2);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
@@ -328,6 +329,23 @@ fn a_message_written_while_the_model_works_waits_for_its_next_step() {
     let order: Vec<usize> =
         ["› first", "first reply", "› second", "second reply"].iter().map(|t| after.find(t).unwrap()).collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{after}");
+}
+
+#[test]
+fn ctrl_d_warns_while_a_turn_runs_and_quits_as_soon_as_the_input_is_idle() {
+    let (first, release) = held("Done.");
+    let fake = serve(vec![first]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("first\r");
+    wait_until(|| !fake.requests.lock().unwrap().is_empty(), "request", &pty);
+    pty.send("\x04");
+    pty.wait_for("Ctrl-D again stops it and quits", 1);
+    release.send(()).unwrap();
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -349,6 +367,7 @@ fn esc_stops_the_model_and_what_it_did_not_get_goes_back_before_what_is_typed() 
     drop(release); // the server goes on to the next request
     pty.send("\r"); // what is in the input now
     pty.wait_for("Worked for", 1);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
@@ -374,6 +393,7 @@ fn up_on_an_empty_input_takes_back_a_queued_message_before_the_model_reads_it() 
     assert_eq!(fake.requests.lock().unwrap().len(), 1, "nothing was left queued to send after the turn");
     pty.send("\r"); // the message taken back, sent now
     pty.wait_for("Worked for", 2);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
@@ -401,6 +421,7 @@ fn a_queued_message_the_next_turn_does_not_take_goes_back_to_the_input() {
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     pty.send("\r"); // the message back in the input, sent now
     pty.wait_for("Worked for", 2);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
@@ -421,6 +442,7 @@ fn the_context_goes_with_the_first_message_the_session_takes() {
     drop(other);
     pty.send("\r");
     pty.wait_for("Worked for", 1);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
@@ -1210,6 +1232,7 @@ fn the_first_successful_terminal_turn_names_the_conversation_once() {
     wait_until(|| freehand::session::info(&dir).is_some_and(|i| i.title == "Greeting the model"), "the title", &pty);
     pty.send("and then?\r");
     pty.wait_for("Worked for", 2);
+    pty.wait_input("Worked for", "Ask anything");
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
     assert_eq!(fake.requests.lock().unwrap().len(), 3);
