@@ -972,7 +972,7 @@ pub fn create(
     overrides: &Map<String, Value>,
     project: bool,
 ) -> std::io::Result<PathBuf> {
-    create_for(cwd, interactive, overrides, project, false)
+    create_for(cwd, interactive, overrides, project, false, None)
 }
 
 pub(crate) fn create_for(
@@ -981,6 +981,7 @@ pub(crate) fn create_for(
     overrides: &Map<String, Value>,
     mut project: bool,
     web: bool,
+    worktree: Option<(&Path, &str, &str)>,
 ) -> std::io::Result<PathBuf> {
     let sid = format!("{}-{}", util::strftime_local("%Y%m%d-%H%M%S"), uuid_hex(6));
     let d = sessions_dir().join(&sid);
@@ -994,6 +995,7 @@ pub(crate) fn create_for(
             w.canonicalize()?
         }
     };
+    let trusted_in = worktree.map(|(p, _, _)| p).unwrap_or(&cwd);
     let display = if web { DISPLAY_NOTE } else { "" };
     std::fs::write(
         d.join("prompt.md"),
@@ -1003,16 +1005,20 @@ pub(crate) fn create_for(
     // Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     // project skills out of the context.
     if !config.contains_key("project_instructions") {
-        config.insert("project_instructions".into(), json!(project && trust(&cwd) == Some(true)));
+        config.insert("project_instructions".into(), json!(project && trust(trusted_in) == Some(true)));
     }
     if !project {
         config.insert("workdir".into(), json!(cwd.to_string_lossy()));
         config.insert("project_instructions".into(), json!(false));
     }
     util::write_json_ascii(&d.join("config.json"), &Value::Object(config))?;
-    let info = json!({"id": sid, "cwd": cwd.to_string_lossy(),
+    let mut info = json!({"id": sid, "cwd": cwd.to_string_lossy(),
         "project": if project { json!(cwd.to_string_lossy()) } else { Value::Null },
                       "created": util::strftime_local("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive});
+    if let Some((path, branch, base)) = worktree {
+        info["project"] = json!(path);
+        info["worktree"] = json!({"branch":branch,"base":base});
+    }
     util::write_json_ascii(&d.join("session.json"), &info)?;
     Ok(d)
 }

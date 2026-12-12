@@ -540,3 +540,131 @@ fn terminal_has_a_controlling_pty_is_private_and_blocks_workspace_removal() {
     assert_eq!(a.get("/api/ping")["busy"], false);
     a.ok(&delete, json!({}));
 }
+
+fn project_git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", cwd.parent().unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+fn init_repo(a: &App) {
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.name", "Project test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        project_git(&a.cwd, &args);
+    }
+    std::fs::write(a.cwd.join("data"), "base\n").unwrap();
+    project_git(&a.cwd, &["add", "data"]);
+    project_git(&a.cwd, &["commit", "-qm", "initial"]);
+}
+
+#[test]
+fn worktree_session_inherits_project_trust_and_merge_back_leaves_unrelated_edits_intact() {
+    let a = App::start(None);
+    init_repo(&a);
+    a.ok("/api/trust", json!({"trusted":true}));
+    let new = json!({"worktree":{"branch":"feature/test","base":"main"}});
+    let sid = a.ok("/api/sessions", new.clone())["id"].as_str().unwrap().to_owned();
+    let dir = a.home.join("sessions").join(&sid);
+    let info = session::info(&dir).unwrap();
+    let work = PathBuf::from(info.cwd().unwrap());
+    assert_ne!(work, a.cwd);
+    assert_eq!(info.project().unwrap(), a.cwd.to_str().unwrap());
+    assert_eq!(info.data["worktree"], new["worktree"]);
+    assert_eq!(util::read_json(&dir.join("config.json")).unwrap()["project_instructions"], true);
+    assert_eq!(a.post("/api/sessions", new).0, 409);
+    let git = "/api/workbench/git";
+    let merge = json!({"session":sid,"action":"merge-back","confirm":true});
+    let summary = format!("/api/workbench/git-summary?session={sid}&pr=0");
+    std::fs::write(work.join("data"), "new\n").unwrap();
+    assert_eq!(a.get(&summary)["quick"]["action"], "commit");
+    assert_eq!(a.post(git, merge.clone()).0, 409);
+    a.ok(git, json!({"session":sid,"action":"commit-all","message":"in the worktree"}));
+    std::fs::write(a.cwd.join("data"), "my edit\n").unwrap();
+    assert_eq!(a.post(git, merge.clone()).0, 409);
+    assert_eq!(std::fs::read_to_string(a.cwd.join("data")).unwrap(), "my edit\n");
+    std::fs::write(a.cwd.join("data"), "base\n").unwrap();
+    let result = a.ok(git, merge);
+    assert_eq!(result["into"], "main");
+    assert_eq!(std::fs::read_to_string(a.cwd.join("data")).unwrap(), "new\n");
+}
+
+#[test]
+fn git_actions_use_literal_paths_and_guard_destructive_and_remote_operations() {
+    let a = App::start(None);
+    init_repo(&a);
+    let sid = a.create();
+    let git = "/api/workbench/git";
+    for file in ["[ax]", "a", "x"] {
+        std::fs::write(a.cwd.join(file), "input\n").unwrap();
+    }
+    a.ok(git, json!({"session":sid,"action":"stage","paths":["[ax]"]}));
+    assert_eq!(project_git(&a.cwd, &["diff", "--cached", "--name-only"]), "[ax]");
+    let diff = a.get(&format!("/api/workbench/git-diff?session={sid}&path=%5Bax%5D&staged=1"));
+    assert!(diff["patch"].as_str().unwrap().contains("+input"));
+    for op in ["stage", "unstage", "discard"] {
+        assert_eq!(a.post(git, json!({"session":sid,"action":op,"paths":["../outside"],"confirm":true})).0, 403);
+    }
+    for op in ["fetch", "pull", "push", "commit-push", "create-pr", "discard"] {
+        assert_eq!(a.post(git, json!({"session":sid,"action":op,"paths":["data"]})).0, 400);
+    }
+    assert_eq!(
+        a.post(
+            git,
+            json!({"session":sid,"action":"remote-add","name":"origin",
+        "url":"ext::not-a-url","confirm":true})
+        )
+        .0,
+        400
+    );
+    assert_eq!(project_git(&a.cwd, &["remote"]), "");
+    let head = project_git(&a.cwd, &["rev-parse", "--short", "HEAD"]);
+    let commit = a.get(&format!("/api/workbench/git-commit?session={sid}&commit={head}"));
+    assert!(commit["patch"].as_str().unwrap().contains("+base"));
+}
+
+#[test]
+fn scripts_are_opt_in_stored_in_user_settings_and_limited_to_sidebar_projects() {
+    let a = App::start(None);
+    let sid = a.create();
+    let path = "/api/workbench/scripts";
+    let script = json!({"name":"Say hi","command":"echo ok","setup":true});
+    a.ok(path, json!({"folder":a.cwd,"items":[script]}));
+    assert_eq!(a.get(&format!("{path}?session={sid}"))["items"][0], script);
+    assert_eq!(a.post(path, json!({"folder":"/","items":[]})).0, 404);
+    assert_eq!(a.post(path, json!({"session":sid,"items":[{"name":"bad","command":"a\nb"}]})).0, 400);
+    assert_eq!(std::fs::read_dir(&a.cwd).unwrap().count(), 0);
+}
+
+#[test]
+fn a_conflicting_merge_back_is_aborted_without_changing_the_project() {
+    let a = App::start(None);
+    init_repo(&a);
+    a.ok("/api/trust", json!({"trusted":true}));
+    let new = a.ok("/api/sessions", json!({"worktree":{"branch":"alternative"}}));
+    let id = new["id"].as_str().unwrap();
+    let info = session::info(&a.home.join("sessions").join(id)).unwrap();
+    let work = PathBuf::from(info.cwd().unwrap());
+    for (p, content) in [(&a.cwd, "original"), (&work, "from worktree")] {
+        std::fs::write(p.join("data"), content).unwrap();
+        project_git(p, &["commit", "-qam", content]);
+    }
+    let head = project_git(&a.cwd, &["rev-parse", "HEAD"]);
+    let (status, error) = a.post("/api/workbench/git", json!({"action":"merge-back","session":id,"confirm":true}));
+    assert_eq!(status, 409);
+    assert!(error["error"].as_str().unwrap().contains("conflicts"));
+    assert_eq!(project_git(&a.cwd, &["rev-parse", "HEAD"]), head);
+    assert_eq!(project_git(&a.cwd, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_to_string(a.cwd.join("data")).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(work.join("data")).unwrap(), "from worktree");
+}

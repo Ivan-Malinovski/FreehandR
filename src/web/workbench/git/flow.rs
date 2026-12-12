@@ -1,0 +1,337 @@
+//! The Git header and worktree actions. Summary reads do not start a repository operation.
+use super::*;
+use crate::web::files;
+use std::{collections::HashMap, sync::Mutex, time::Instant};
+
+type Cache = HashMap<(PathBuf, String), (Instant, Value)>;
+#[derive(Default)]
+pub(in crate::web) struct PullRequests(Mutex<Cache>);
+
+impl PullRequests {
+    fn get(&self, root: &Path, branch: &str) -> Value {
+        let key = (root.to_owned(), branch.into());
+        if let Some((_, pr)) = self.0.lock().unwrap().get(&key).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+            return pr.clone();
+        }
+        let text = run(root, "gh", &["pr", "view", branch, "--json", "number,url,state,title"], 8).unwrap_or_default();
+        let data = serde_json::from_str::<Value>(&text).unwrap_or_default();
+        let pr = if s(&data, "url").starts_with("https://") {
+            json!({"number":data["number"],"url":data["url"],"state":data["state"],"title":data["title"]})
+        } else {
+            Value::Null
+        };
+        let mut cache = self.0.lock().unwrap();
+        cache.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
+        cache.insert(key, (Instant::now(), pr.clone()));
+        pr
+    }
+}
+
+fn web_url(remote: &str) -> Option<String> {
+    let re = regex::Regex::new(r"^(?:[\w.-]+@([\w.-]+):|(?:https|ssh)://(?:[^@/]+@)?([\w.-]+)(?::\d+)?/)([\w./-]+)$")
+        .unwrap();
+    let groups = re.captures(remote.trim())?;
+    let host = groups.get(1).or_else(|| groups.get(2))?.as_str();
+    let path = groups[3].trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if path.is_empty() || path.split('/').any(|p| p == ".." || p == ".") {
+        return None;
+    }
+    Some(format!("https://{host}/{path}"))
+}
+
+fn main_tree(root: &Path) -> Result<PathBuf> {
+    let trees = worktrees(root)?;
+    let path = trees.first().map(|t| s(t, "worktree")).unwrap_or_default();
+    if path.is_empty() {
+        return Err(problem(409, "The main Git worktree could not be found."));
+    }
+    Ok(Path::new(path).canonicalize()?)
+}
+
+fn quick(state: &Value) -> Value {
+    let hint = |label: &str, why: &str| json!({"label":label,"action":null,"hint":why});
+    let button = |label: &str, action: &str| json!({"label":label,"action":action});
+    let open = s(&state["pr"], "state").eq_ignore_ascii_case("open");
+    let default = state["branch"] == state["default"];
+    let no_remote = s(state, "remote").is_empty();
+    let behind = state["behind"] != 0;
+    let ahead = state["ahead"] != 0;
+    if state["repo"] != true {
+        return hint("Commit", "This folder is not a Git repository.");
+    }
+    if s(state, "branch").is_empty() {
+        return hint("Commit", "Switch to a branch first (the repository is on a detached HEAD).");
+    }
+    if state["changes"] != 0 {
+        if no_remote || behind {
+            button("Commit", "commit")
+        } else if open || default {
+            button("Commit & push", "commit-push")
+        } else {
+            button("Commit, push & PR", "commit-push-pr")
+        }
+    } else if no_remote {
+        hint("Commit", "Nothing to commit, and no remote to push to.")
+    } else if behind && ahead {
+        hint("Sync", "The branch and its upstream have diverged: pull or rebase in the terminal.")
+    } else if behind {
+        button("Pull", "pull")
+    } else if ahead && (default || open) {
+        button("Push", "push")
+    } else if ahead {
+        button("Push & create PR", "push-pr")
+    } else if open {
+        button("View PR", "view-pr")
+    } else if !default && !s(state, "upstream").is_empty() {
+        button("Create PR", "pr")
+    } else {
+        hint("Up to date", "Nothing to commit or push.")
+    }
+}
+
+fn pick_remote(text: &str) -> &str {
+    if text.lines().any(|s| s == "origin") {
+        "origin"
+    } else {
+        text.lines().next().unwrap_or_default()
+    }
+}
+
+pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> {
+    let Ok(dir) = root(cwd) else {
+        return Ok(json!({"repo":false}));
+    };
+    let root = &dir;
+    let branch = query(root, &["branch", "--show-current"]);
+    let files = porcelain(root)?;
+    let remotes = query(root, &["remote"]);
+    let (upstream, mut ahead, behind) = counts(root);
+    if upstream.is_empty() && !branch.is_empty() {
+        ahead = query(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0);
+    }
+    let remote = upstream.split_once('/').map(|(r, _)| r).unwrap_or_else(|| pick_remote(&remotes));
+    let branches = git(root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?;
+    let branches = branches.lines().collect::<Vec<_>>();
+    let head = if remote.is_empty() {
+        String::new()
+    } else {
+        query(root, &["symbolic-ref", "--quiet", "--short", &format!("refs/remotes/{remote}/HEAD")])
+    };
+    let base = head
+        .split_once('/')
+        .map(|(_, branch)| branch)
+        .unwrap_or_else(|| ["main", "master", "trunk"].into_iter().find(|b| branches.contains(b)).unwrap_or_default());
+    let main = main_tree(root)?;
+    let web = if remote.is_empty() { None } else { web_url(&query(root, &["remote", "get-url", remote])) };
+    let gh = util::which("gh").is_some();
+    let pr = if pr && gh && !remote.is_empty() && !branch.is_empty() && branch != base {
+        hub.pull_requests.get(root, &branch)
+    } else {
+        Value::Null
+    };
+    let changed = files.iter().take(20).map(|v| s(v, "path")).collect::<Vec<_>>();
+    let mut data = json!({"repo":true,"root":root,"branch":branch,"changes":files.len(),"upstream":upstream,
+        "changed":changed,"ahead":ahead,"behind":behind,"remote":remote,"default":base,"web":web,
+        "worktree":&main!=root,"main":main,"gh":gh,"branches":branches,"pr":pr});
+    data["quick"] = quick(&data);
+    Ok(data)
+}
+
+fn slug(text: &str) -> String {
+    text.chars().map(|ch| if ch.is_ascii_alphanumeric() || "_.-".contains(ch) { ch } else { '-' }).collect()
+}
+
+pub(in crate::web) fn new_worktree(cwd: &Path, raw: &str, base: &str, grouped: bool) -> Result<(PathBuf, String)> {
+    let root = &root(cwd)?;
+    let branch = branch_name(root, raw)?;
+    if git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines().any(|s| s == branch) {
+        return Err(problem(409, &format!("A branch named {branch} already exists. Choose another name.")));
+    }
+    if !base.is_empty() {
+        if base.starts_with('-') {
+            return Err(problem(400, "Invalid base branch."));
+        }
+        git(root, &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])?;
+    }
+    let mut parent = auth::home().join("worktrees");
+    if grouped {
+        parent.push(slug(root.file_name().and_then(|s| s.to_str()).unwrap_or("repository")));
+    }
+    fs::create_dir_all(&parent)?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let path = parent.join(format!("{}-{}", util::clip(&slug(&branch), 60), &suffix[..6]));
+    let path = path.to_string_lossy();
+    let mut args = vec!["worktree", "add", "-b", &branch, &path];
+    if !base.is_empty() {
+        args.push(base);
+    }
+    let out = long(root, &args)?;
+    Ok((Path::new(path.as_ref()).canonicalize()?, out))
+}
+
+fn push(root: &Path) -> Result<String> {
+    let branch = query(root, &["branch", "--show-current"]);
+    if branch.is_empty() {
+        return Err(problem(400, "Switch to a branch before pushing."));
+    }
+    if !query(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
+        return long(root, &["push"]);
+    }
+    let remotes = git(root, &["remote"])?;
+    let remote = pick_remote(&remotes);
+    if remote.is_empty() || remote.starts_with('-') {
+        return Err(problem(400, "Add a remote in the Git panel before pushing."));
+    }
+    long(root, &["push", "--set-upstream", remote, &branch])
+}
+
+fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
+    let state = summary(hub, root, false)?;
+    let (branch, base) = (s(&state, "branch"), s(&state, "default"));
+    if branch.is_empty() || base == branch {
+        return Err(problem(
+            400,
+            &format!(
+                "Create a branch for this work first: pull requests go into {}.",
+                if base.is_empty() { "the default branch" } else { base }
+            ),
+        ));
+    }
+    if s(&state, "upstream").is_empty() || state["ahead"] != 0 {
+        push(root)?;
+    }
+    hub.pull_requests.0.lock().unwrap().remove(&(root.into(), branch.into()));
+    if state["gh"] == true {
+        let mut args = vec!["pr", "create", "--head", branch];
+        if !base.is_empty() {
+            args.extend(["--base", base]);
+        }
+        let (title, body) = (util::clip(s(d, "title"), 300), util::clip(s(d, "body"), 20000));
+        if title.trim().is_empty() {
+            args.push("--fill");
+        } else {
+            args.extend(["--title", &title, "--body", &body]);
+        }
+        let out = run(root, "gh", &args, 120)?;
+        let url = out.split_whitespace().rev().find(|v| v.starts_with("https://")).unwrap_or_default();
+        return Ok(json!({"url":url,"output":out,"created":true}));
+    }
+    let web = state["web"].as_str().ok_or_else(|| {
+        problem(400, "Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.")
+    })?;
+    let head = files::encoded(branch);
+    let base = files::encoded(if base.is_empty() { "main" } else { base });
+    Ok(json!({"url":format!("{web}/compare/{base}...{head}?expand=1"),"created":false}))
+}
+
+fn merge_back(hub: &Hub, root: &Path) -> Result<Value> {
+    let main = &main_tree(root)?;
+    if main == root {
+        return Err(problem(400, "This conversation is not in a linked worktree."));
+    }
+    hub.idle_folder(main)?;
+    let branch = query(root, &["branch", "--show-current"]);
+    if branch.is_empty() {
+        return Err(problem(400, "The worktree is not on a branch."));
+    }
+    let status = ["status", "--porcelain=v1", "--untracked-files=no"];
+    if !git(root, &status)?.trim().is_empty() {
+        return Err(problem(409, "Commit the worktree's changes first: only commits are merged."));
+    }
+    let target = query(main, &["branch", "--show-current"]);
+    if target.is_empty() {
+        return Err(problem(409, "The main folder is not on a branch."));
+    }
+    if branch == target {
+        return Err(problem(409, "The main folder has this branch checked out already."));
+    }
+    if !git(main, &status)?.trim().is_empty() {
+        return Err(problem(
+            409,
+            &format!(
+                "The main folder ({}) has uncommitted changes. \
+            Commit or stash them, then merge again.",
+                main.display()
+            ),
+        ));
+    }
+    let merging = || git(main, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
+    if merging() {
+        return Err(problem(409, "Finish the merge in the main folder first."));
+    }
+    match long(main, &["merge", "--no-ff", "--no-edit", &branch]) {
+        Ok(out) => Ok(json!({"output":out,"into":target,"main":main,"branch":branch})),
+        Err(e) if merging() => {
+            git(main, &["merge", "--abort"])?;
+            Err(problem(
+                409,
+                &format!(
+                    "The merge into {target} conflicts, so it was undone; nothing changed in {}. \
+                Merge in a terminal to resolve it.\n\n{}",
+                    main.display(),
+                    s(&e.data, "error")
+                ),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl Hub {
+    pub(super) fn git_flow(&self, root: &Path, op: &str, d: &Value) -> Result<Value> {
+        if op != "commit-all" {
+            confirm(d, "Confirm the push.")?;
+        }
+        if op == "merge-back" {
+            return merge_back(self, root);
+        }
+        let mut out = String::new();
+        if matches!(op, "commit-all" | "commit-push") || op == "create-pr" && !s(d, "message").trim().is_empty() {
+            out = commit(root, d, true)?;
+        }
+        if matches!(op, "commit-push" | "push-auto") {
+            out += &push(root)?;
+        }
+        if op == "create-pr" {
+            let mut pr = create_pr(self, root, d)?;
+            pr["commit"] = json!(out);
+            return Ok(pr);
+        }
+        Ok(json!({"output":out}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remote_address_drops_user_and_port_and_encodes_only_web_remotes() {
+        for address in
+            ["git@github.com:me/proj.git", "ssh://git@github.com:22/me/proj", "https://github.com/me/proj.git/"]
+        {
+            assert_eq!(web_url(address).as_deref(), Some("https://github.com/me/proj"));
+        }
+        assert_eq!(web_url("/some/local/path"), None);
+    }
+
+    #[test]
+    fn the_git_header_follows_the_current_branch_and_never_auto_pushes() {
+        let mut v = json!({"repo":true,"branch":"main","default":"main","remote":"origin",
+            "upstream":"origin/main","changes":0,"ahead":0,"behind":0});
+        assert!(quick(&v)["action"].is_null());
+        v["ahead"] = json!(1);
+        assert_eq!(quick(&v)["action"], "push");
+        v["behind"] = json!(1);
+        assert!(quick(&v)["action"].is_null());
+        v["ahead"] = json!(0);
+        assert_eq!(quick(&v)["action"], "pull");
+        v["branch"] = json!("feature");
+        v["changes"] = json!(3);
+        assert_eq!(quick(&v)["action"], "commit");
+        v["behind"] = json!(0);
+        assert_eq!(quick(&v)["action"], "commit-push-pr");
+        v["pr"] = json!({"state":"OPEN"});
+        assert_eq!(quick(&v)["action"], "commit-push");
+    }
+}

@@ -1,5 +1,7 @@
 //! Local workbench requests. Resolve a folder from a conversation or the sidebar before touching its files.
 mod folders;
+pub(super) mod git;
+mod scripts;
 use super::{
     live::{self, Conversation},
     sidebar, storage, Error, Hub, Result,
@@ -19,6 +21,25 @@ use std::{
 
 pub(super) fn problem(status: u16, msg: &str) -> Error {
     Error::new(status, msg).code("workbench")
+}
+
+pub(super) fn endpoint(raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw).map_err(|_| problem(400, "Invalid endpoint URL."))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('\\')
+    {
+        return Err(problem(400, "Use an http(s) endpoint without credentials, query parameters or fragments."));
+    }
+    if parsed.scheme() == "http" && !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return Err(problem(400, "Remote endpoints must use HTTPS. HTTP is allowed only on loopback."));
+    }
+    Ok(raw.trim_end_matches('/').to_owned())
 }
 
 fn free_space() -> u64 {
@@ -117,6 +138,8 @@ impl Hub {
 
     pub(super) fn workbench(&self, action: &str, d: &Value) -> Result<Value> {
         match action {
+            "git-summary" => git::summary(self, &self.place(d)?.0, d["pr"] != "0"),
+            "scripts" => self.scripts(d, false),
             "health" => Ok(self.health()),
             "trash" => Ok(folders::trash()),
             "workspaces" => folders::workspaces(),
@@ -131,6 +154,7 @@ impl Hub {
             _ => {
                 let (c, cwd) = self.context(d)?;
                 match action {
+                    "git" | "git-diff" | "git-commit" => git::read(&cwd, action, d),
                     "terminals" => Ok(self.terminals.list(s(d, "session"), d)),
                     "files" => folders::listing(if d["root"] == "session" { &c.dir } else { &cwd }, s(d, "path")),
                     "csv" => folders::csv(&cwd, s(d, "path")),
@@ -143,12 +167,14 @@ impl Hub {
     pub(super) fn workbench_post(&self, action: &str, d: &Value) -> Result<Value> {
         let _lock = self.workbench_lock.lock().unwrap();
         match action {
+            "scripts" => self.scripts(d, true),
             "repair-config" => repair(d["confirm"] == true),
             "restore" | "purge" => folders::trash_action(action, d),
             "cleanup" => self.cleanup_workspace(d),
             _ => {
                 let (c, cwd) = self.context(d)?;
                 match action {
+                    "git" => self.git_action(&cwd, d),
                     "terminal" => self.terminals.action(&cwd, s(d, "session"), d),
                     "promote" | "save-as" => self.save_copy(&c, &cwd, d, action == "promote"),
                     "open-folder" | "editor" => folders::editor(&cwd, d, action == "editor"),

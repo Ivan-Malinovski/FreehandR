@@ -71,7 +71,7 @@ fn name(path: &Path) -> &str {
     path.file_name().and_then(|s| s.to_str()).unwrap_or("")
 }
 
-fn records(trash: bool) -> Vec<session::Info> {
+pub(super) fn records(trash: bool) -> Vec<session::Info> {
     dirs(if trash { "trash" } else { "sessions" })
         .iter()
         .filter_map(|p| {

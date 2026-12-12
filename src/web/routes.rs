@@ -74,7 +74,17 @@ impl Hub {
                 return Err(e);
             }
         }
-        let dir = session::create_for(cwd.as_deref(), true, &Obj::new(), true, true)?;
+        let dir = if let Some(path) = cwd.as_deref().filter(|_| util::truthy(d.get("worktree"))) {
+            let spec = &d["worktree"];
+            if !spec.is_object() {
+                return Err(Error::bad("Invalid worktree."));
+            }
+            let (branch, base) = (s(spec, "branch").trim(), s(spec, "base"));
+            let (target, _) = super::workbench::git::new_worktree(path, branch, base, true)?;
+            session::create_for(Some(&target), true, &Obj::new(), true, true, Some((path, branch, base)))?
+        } else {
+            session::create_for(cwd.as_deref(), true, &Obj::new(), true, true, None)?
+        };
         if let Some(path) =
             cwd.filter(|p| projects::Settings::load().projects.hidden.contains(&p.display().to_string()))
         {
