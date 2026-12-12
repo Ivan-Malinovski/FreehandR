@@ -175,7 +175,26 @@ impl Reader {
         }
     }
 
+    /// Read only through the reply, leaving any subsequent input for the shell.
+    pub(super) fn background(&mut self, wait: Duration) -> io::Result<()> {
+        let end = Instant::now() + wait;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            if !self.read(left, &mut [0])? {
+                break;
+            }
+            if let Some(Input::Background(value)) = self.next() {
+                theme::report(&value);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn fill(&mut self, wait: Duration) -> io::Result<bool> {
+        self.read(wait, &mut [0; 8192])
+    }
+
+    fn read(&mut self, wait: Duration, buf: &mut [u8]) -> io::Result<bool> {
         let stdin = io::stdin();
         let mut set = FdSet::new();
         set.insert(stdin.as_fd());
@@ -183,8 +202,7 @@ impl Reader {
         if select(None, &mut set, None, None, &mut timeout)? == 0 {
             return Ok(false);
         }
-        let mut buf = [0; 8192];
-        let n = nix::unistd::read(stdin, &mut buf)?;
+        let n = nix::unistd::read(stdin, &mut *buf)?;
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }

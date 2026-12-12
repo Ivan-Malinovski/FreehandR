@@ -61,6 +61,11 @@ home, and names every session whose output differs.
 `scripts/tui_parity.py` does the same for the terminal: it runs both programs in tmux with a fake model server,
 types the same keys into both and compares the screens. Its docstring says how to run it.
 
+`scripts/provider_parity.py` compares service requests and conversions between transcript formats using
+synthetic inputs. It covers streaming options, model families, reasoning efforts, tools and images.
+With `FREEHAND_PY` set to the upstream checkout and its dependencies installed, run
+`"$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py`. Neither program contacts a service.
+
 ## File map
 
 | Python (`Upstream` branch) | Rust (`main` branch) |
@@ -116,7 +121,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | GitHub Copilot | [Setup and sign-in](docs/copilot.md). The optional official Python SDK runs out of process. The Rust loop owns Bash, cancellation, the editable history and call trace. |
 | Vertex AI and Vertex AI Claude | [Application Default Credentials](src/runtime/auth/google.rs) uses Google’s Rust SDK for refresh. `login vertex` and `login vertex-claude` save the project and route only. The existing Google sign-in stays outside Freehand. |
-| Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
+| Headless mode `-p` and `--json` (schema 1) | The activity line and final status use the terminal palette on stderr. Auto checks OSC 11 once with terminal input and output. JSON and pipes skip the query. |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
 | ACP v1 (`freehand acp`) | Concurrent editor sessions over stdio, streaming and cancellation, load and replay, embedded context, images, private stdio and HTTP MCP brokers. Only names and the socket location persist. |
 | MCP add/list/remove, paginated tools and calls, media results, stdio and Streamable HTTP, opt-in persistent process | ported. The model is told only the server names and how to reach the CLI through Bash. |
@@ -186,12 +191,7 @@ will not start.
    When the model gets a `!command`'s output, the queued messages on screen stay as they are; Python's
    `Session.observe` drops the oldest one, so a message typed at that moment can vanish from sight while still
    waiting to be sent.
-6. The theme of a headless run's activity line comes from the `theme` setting, or for `auto` from `COLORFGBG`;
-   Python first asks the terminal for its background (OSC 11) when stdin and stdout are terminals. Its other lines
-   use the palette for styled blocks and ANSI for simple status lines. Python also leaves a
-   blank line before the status line that ends a headless run (`Renderer.gap`), also when stderr is not a
-   terminal; this port does not.
-7. A bash call that a stop cuts off (or a turn that breaks off) is over: the next turn's activity line says what
+6. A bash call that a stop cuts off (or a turn that breaks off) is over: the next turn's activity line says what
    that turn does. Python's `Renderer.interrupted` keeps the call, so its activity line says "Running" through the
    next turn until another command ends. Quitting while a turn's end waits for the context bar's slam cuts the
    slam short and prints its line at once; Python waits for the slam to play out first.

@@ -41,13 +41,17 @@ impl Pty {
 
     /// The program run with *args*.
     fn start_args(api_base: &str, piped: bool, args: &[&str]) -> Pty {
+        Self::start_theme(api_base, piped, args, "dark")
+    }
+
+    fn start_theme(api_base: &str, piped: bool, args: &[&str], theme: &str) -> Pty {
         let dirs = tempfile::tempdir().unwrap();
         let (home, freehand_home, work) =
             (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
         for d in [&home, &freehand_home, &work] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let settings = json!({"api_base": api_base, "theme": "dark", "session_titles": "off",
+        let settings = json!({"api_base": api_base, "theme": theme, "session_titles": "off",
             "projects": {freehand::session::project_key(&work): "trusted"}});
         std::fs::write(freehand_home.join("config.json"), settings.to_string()).unwrap();
         let mut size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
@@ -503,8 +507,58 @@ fn a_headless_run_on_a_terminal_shows_what_the_model_does_on_stderr_until_it_rep
     // cleared before the reply; then once more before the status line, as the item's end starts it again
     let cleared = raw.find("\r\x1b[K").unwrap();
     assert!(raw.find("Done.").unwrap() > cleared, "the line is cleared before the reply: {raw:?}");
-    assert!(raw.contains("\r\x1b[K\x1b[2mgpt-6.1-sol · high"), "{raw:?}");
+    assert!(raw.contains("\x1b[38;5;240m ├─ \x1b[0mDone."), "{raw:?}");
+    assert!(raw.contains("\r\x1b[K\r\n\x1b[38;5;247mgpt-6.1-sol · high"), "{raw:?}");
     assert_eq!(pty.stdout(), "Done.\n");
+}
+
+#[test]
+fn headless_auto_detects_light_once_and_restores_the_terminal_before_work() {
+    let (reply, release) = held("Done with `code`.");
+    let fake = serve(vec![reply]);
+    let mut p = Pty::start_theme(&fake.base, false, &["-p", "test"], "auto");
+    let query = "\x1b]11;?\x1b\\";
+    wait_until(|| p.raw().contains(query) || !fake.requests.lock().unwrap().is_empty(), "OSC 11 or model call", &p);
+    assert_eq!(p.raw().matches(query).count(), 1);
+    p.send("\x1b]11;rgb:ff/ff/ff\x1b\\");
+    p.wait_for("thinking…", 1);
+    // macOS marks pending input for reprocessing when ICANON is restored, until the next read.
+    let mut actual = p.termios();
+    actual.c_lflag &= !libc::PENDIN;
+    assert_eq!(settings(&actual), settings(&p.initial));
+    release.send(()).unwrap();
+    assert_eq!(p.wait_exit(), 0);
+    let raw = p.raw();
+    assert_eq!(raw.matches(query).count(), 1);
+    assert!(!raw.contains("?2031"), "headless never subscribes to appearance changes");
+    assert!(raw.contains("\x1b[38;5;63m◜"), "{raw:?}");
+    assert!(raw.contains("\x1b[38;5;248m ├─ \x1b[0mDone with \x1b[38;5;26mcode\x1b[0m."), "{raw:?}");
+    assert!(raw.contains("\r\n\x1b[38;5;241mgpt-6.1-sol"), "{raw:?}");
+}
+
+#[test]
+fn headless_leaves_pipes_and_json_free_of_terminal_queries() {
+    let fake = serve(vec![responses_text("Done."), responses_text("Done."), responses_text("Done.")]);
+    let mut p = Pty::start_theme(&fake.base, true, &["-p", "test"], "auto");
+    assert_eq!(p.wait_exit(), 0);
+    assert_eq!(p.stdout(), "Done.\n");
+    assert!(!p.raw().contains("\x1b]11;"));
+    for json in [true, false] {
+        let args: &[&str] = if json { &["-p", "test", "--json"] } else { &["-p", "test"] };
+        let mut p = Pty::start_theme(&fake.base, false, args, "auto");
+        assert_eq!(p.wait_exit(), 0);
+        assert_eq!(settings(&p.termios()), settings(&p.initial));
+        let raw = p.raw();
+        if json {
+            assert!(!raw.contains('\x1b'));
+            for line in raw.lines() {
+                assert!(serde_json::from_str::<serde_json::Value>(line).is_ok());
+            }
+        } else {
+            assert!(raw.contains("\x1b]11;?\x1b\\"));
+            assert!(raw.contains("\x1b[38;5;247mgpt-6.1-sol"), "fall back to dark when no report comes");
+        }
+    }
 }
 
 #[test]

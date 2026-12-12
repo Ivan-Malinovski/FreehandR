@@ -552,8 +552,13 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
     agent.log_to_stderr = false;
     let events: Option<Arc<Mutex<JsonEvents<std::io::Stdout>>>> =
         as_json.then(|| Arc::new(Mutex::new(JsonEvents { out: std::io::stdout() })));
-    let settings = crate::session::load_settings();
-    let renderer = Arc::new(Mutex::new(Renderer::stderr(settings.get("theme").and_then(Value::as_str))));
+    watch_interrupts(&agent.shared);
+    let renderer = Arc::new(Mutex::new(if as_json {
+        Renderer::new(Box::new(std::io::sink()), false)
+    } else {
+        let settings = crate::session::load_settings();
+        Renderer::stderr(settings.get("theme").and_then(Value::as_str))
+    }));
     match &events {
         Some(ev) => {
             let ev2 = ev.clone();
@@ -568,7 +573,6 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
         }
     }
-    watch_interrupts(&agent.shared);
     let stopped = |agent: &mut Agent| {
         renderer.lock().unwrap().close_line();
         agent.interrupted();
@@ -625,7 +629,6 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         }
         Err(e) => return (1, e.to_string()),
     };
-    renderer.lock().unwrap().close_line();
     if let Some(ev) = &events {
         let m = &agent.meta;
         let usage: Map<String, Value> = [
@@ -647,7 +650,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         return (rc, String::new());
     }
     let line = format!("{} · {status} · session {}", render::status_text(&agent), d.display());
-    renderer.lock().unwrap().dim(&line);
+    renderer.lock().unwrap().headless_status(&line);
     (rc, summary)
 }
 

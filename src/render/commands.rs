@@ -35,7 +35,10 @@ impl Group {
                 false,
                 Box::new(move |width, expanded| {
                     let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
-                    render(&calls, width, expanded).iter().map(|l| Renderer::draw(l, true) + "\n").collect()
+                    render(&calls, width, expanded)
+                        .iter()
+                        .map(|l| Renderer::draw(l, Some(rich::ColorSystem::TrueColor)) + "\n")
+                        .collect()
                 }),
             ));
         }

@@ -3,7 +3,7 @@
 use super::{reader::Reader, Key};
 use crate::theme;
 use std::cell::RefCell;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
 thread_local! {
@@ -57,12 +57,38 @@ impl Monitor {
     }
 }
 
+const BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\";
+
+/// A non-interactive turn has no keyboard loop. Ask once before it starts, without subscribing to reports.
+pub(crate) fn headless() -> io::Result<()> {
+    use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
+    if !theme::auto() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(());
+    }
+    struct Restore(Termios);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = tcsetattr(io::stdin(), SetArg::TCSADRAIN, &self.0);
+        }
+    }
+    let old = Restore(tcgetattr(io::stdin())?);
+    let mut mode = old.0.clone();
+    mode.local_flags.remove(LocalFlags::ECHO | LocalFlags::ICANON);
+    mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    tcsetattr(io::stdin(), SetArg::TCSANOW, &mode)?;
+    let mut out = io::stdout().lock();
+    out.write_all(BACKGROUND)?;
+    out.flush()?;
+    Reader::default().background(Duration::from_millis(200))
+}
+
 pub fn refresh() {
     let mut out = io::stdout().lock();
     let auto = theme::auto();
     let _ = MONITOR.with_borrow_mut(|m| m.configure(auto, &mut out));
     if auto {
-        let _ = out.write_all(b"\x1b]11;?\x1b\\");
+        let _ = out.write_all(BACKGROUND);
     }
     let _ = out.flush();
 }

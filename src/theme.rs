@@ -54,9 +54,20 @@ pub(crate) fn scheme(light: bool) -> bool {
 }
 
 pub fn sgr(style: &str) -> Option<String> {
+    sgr_for(style, ColorSystem::TrueColor)
+}
+
+pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
     let p = current();
-    let fg = |hex| rich::fg_codes(hex, ColorSystem::TrueColor);
-    let bg = |hex| fg(hex).replacen("38;", "48;", 1);
+    let fg = |hex| rich::fg_codes(hex, system);
+    let bg = |hex| {
+        let code = fg(hex);
+        if let Ok(n) = code.parse::<u8>() {
+            (n + 10).to_string()
+        } else {
+            code.replacen("38;", "48;", 1)
+        }
+    };
     let on = |face, paper| format!("{};{}", fg(face), bg(paper));
     Some(match style {
         "dim" | "markdown.link_url" => fg(p.dim),

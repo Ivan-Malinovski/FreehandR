@@ -408,7 +408,7 @@ fn tail_lines(path: &str, size: u64, args: Option<&Value>) -> std::io::Result<Ve
 /// thread down the left side, and the reply is laid out as Markdown a block at a time.
 pub struct Renderer {
     out: Box<dyn Write + Send>,
-    color: bool,
+    color: Option<rich::ColorSystem>,
     /// The full screen keeps a layout for each print. A pipe and the plain terminal render once.
     log: Option<Arc<crate::tui::ScreenLog>>,
     group: Option<commands::Group>,
@@ -470,7 +470,7 @@ impl Renderer {
     pub fn new(out: Box<dyn Write + Send>, color: bool) -> Self {
         Renderer {
             out,
-            color,
+            color: color.then_some(rich::ColorSystem::TrueColor),
             log: None,
             group: None,
             attempt: vec![],
@@ -621,12 +621,14 @@ impl Renderer {
     /// The headless renderer, on stderr: on a terminal it also draws the activity line, in the colours of the theme
     /// *theme* (a setting: "dark", "light" or "auto").
     pub fn stderr(theme: Option<&str>) -> Self {
-        let mut r = Renderer::new(Box::new(std::io::stderr()), is_tty(2));
+        let tty = is_tty(2);
+        let mut r = Renderer::new(Box::new(std::io::stderr()), tty);
         let env = |k: &str| std::env::var(k).ok();
         crate::theme::select(theme.unwrap_or("auto"));
-        let palette = crate::theme::current();
-        let paint = paint_spinner(palette, rich::color_system(env));
-        r.spinner = Spinner::new(Box::new(std::io::stderr()), is_tty(2), paint);
+        let _ = crate::tui::appearance::headless();
+        r.color = tty.then(|| rich::color_system(env)).flatten();
+        let paint = paint_spinner(crate::theme::current(), r.color);
+        r.spinner = Spinner::new(Box::new(std::io::stderr()), tty, paint);
         r
     }
 
@@ -643,7 +645,7 @@ impl Renderer {
     }
 
     fn paint(&self, code: &str, text: &str) -> String {
-        if self.color {
+        if self.color.is_some() {
             format!("\x1b[{code}m{text}\x1b[0m")
         } else {
             text.to_string()
@@ -658,13 +660,11 @@ impl Renderer {
             .unwrap_or(80)
     }
 
-    fn draw(line: &[Seg], color: bool) -> String {
+    fn draw(line: &[Seg], color: Option<rich::ColorSystem>) -> String {
         line.iter()
             .map(|s| {
-                if !color {
-                    return s.text.clone();
-                }
-                let codes: Vec<_> = s.style.split(' ').filter_map(crate::theme::sgr).collect();
+                let Some(system) = color else { return s.text.clone() };
+                let codes: Vec<_> = s.style.split(' ').filter_map(|s| crate::theme::sgr_for(s, system)).collect();
                 if codes.is_empty() {
                     s.text.clone()
                 } else {
@@ -693,7 +693,10 @@ impl Renderer {
             log.print(
                 user,
                 Box::new(move |w, expanded| {
-                    draw(w, expanded).iter().map(|line| Self::draw(line, true) + "\n").collect()
+                    draw(w, expanded)
+                        .iter()
+                        .map(|line| Self::draw(line, Some(rich::ColorSystem::TrueColor)) + "\n")
+                        .collect()
                 }),
             );
         } else {
@@ -830,6 +833,14 @@ impl Renderer {
             self.print(&[line]);
         }
         self.printed = true;
+    }
+
+    /// Let the terminal wrap the status naturally, even when the session path is wider than the screen.
+    pub fn headless_status(&mut self, text: &str) {
+        self.settle();
+        self.close_line();
+        self.gap("done");
+        self.print(&[vec![seg(clean(text), "dim")]]);
     }
 
     /// End the thread with its closing branch: the turn's receipt, or what went wrong.

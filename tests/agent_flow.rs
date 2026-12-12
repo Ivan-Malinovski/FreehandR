@@ -923,6 +923,26 @@ fn a_turn_stopped_before_it_began_keeps_what_another_window_did() {
 }
 
 #[test]
+fn headless_separates_its_final_status_from_the_reply_even_with_pipes() {
+    let fake = serve(vec![responses_text("Done.")]);
+    let dirs = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["-p", "hello", "--api-base", &fake.base, "--api-key-env", KEY_ENV])
+        .current_dir(dirs.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dirs.path())
+        .env("FREEHAND_HOME", dirs.path().join("freehand"))
+        .env(KEY_ENV, KEY)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"Done.\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with(" ├─ Done.\n\ngpt-6.1-sol · high · context "), "{stderr:?}");
+}
+
+#[test]
 fn a_message_stopped_on_the_command_line_is_tidied_once() {
     let home = setup();
     let fake = serve(vec![responses_text("first"), responses_call("call_1", "sleep 30")]);
