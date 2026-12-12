@@ -153,6 +153,7 @@ impl Conversation {
         loop {
             let streamed = Arc::downgrade(&self);
             let begin = Instant::now();
+            let mut suggestion = Value::Null;
             let result = session.turn(
                 &text,
                 images,
@@ -161,6 +162,7 @@ impl Conversation {
                         conversation.receive(e);
                     }
                 }),
+                |dir, result| suggestion = control::record_outcome(dir, result),
             );
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
@@ -185,10 +187,7 @@ impl Conversation {
                 Err(TurnError::Io(message)) => json!({"type":"turn_end","status":"error","summary":message}),
             };
             let ok = matches!(s(&event, "status"), "replied" | "done");
-            v.suggestion = if ok { json!(uuid::Uuid::new_v4().simple().to_string()) } else { Value::Null };
-            let marker = json!({"outcome":event["status"],"time":util::float(util::now()),
-                "turn_id":v.suggestion,"summary":util::clip(s(&event,"summary"),300)});
-            let _ = util::write_json(&self.dir.join(".state/workbench.json"), &marker);
+            v.suggestion = suggestion;
             if ok && !v.stopping {
                 if let Some(next) = v.next(&self.shared) {
                     self.emit(&mut v, event);

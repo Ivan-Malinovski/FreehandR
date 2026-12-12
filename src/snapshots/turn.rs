@@ -37,7 +37,22 @@ impl Checkpoint {
         self.finish_with(agent, |_, _, _| {});
     }
 
-    pub(crate) fn finish_with(self, agent: &mut Agent, report: impl FnOnce(&mut Agent, &str, &str)) {
+    /// Save the same per-turn changes for a live listener and for a conversation reopened later.
+    pub(crate) fn record(self, agent: &mut Agent, emit: impl FnOnce(Value)) {
+        let snaps = self.snapshots.clone();
+        self.finish_with(agent, |agent, id, end| {
+            if let Ok(diff) = snaps.diff(id, Some(end), 0, &[]) {
+                if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
+                    let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
+                    agent.journal("changes", record.clone());
+                    record["type"] = json!("changes");
+                    emit(record);
+                }
+            }
+        });
+    }
+
+    fn finish_with(self, agent: &mut Agent, report: impl FnOnce(&mut Agent, &str, &str)) {
         agent.tools_gate = None;
         if let Ok(Some(id)) = self.ready.join() {
             match self.snapshots.finish(&id) {

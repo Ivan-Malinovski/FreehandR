@@ -124,3 +124,64 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
     tx.commit().map_err(db_error)?;
     Ok(json!({"ok":true}))
 }
+
+/// Activity shares the browser's review times. Reading just this key avoids loading all the saved drafts.
+fn seen(db: &Connection) -> Result<serde_json::Map<String, Value>> {
+    let text: Option<String> = db
+        .query_row("SELECT value FROM ui WHERE key='freehand.seen'", [], |r| r.get(0))
+        .optional()
+        .map_err(db_error)?;
+    Ok(text.and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default())
+}
+
+pub(super) fn read_seen() -> Result<serde_json::Map<String, Value>> {
+    seen(&connect()?)
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn update_seen(
+    update: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> std::result::Result<serde_json::Map<String, Value>, String> {
+    let run = || -> Result<_> { update_seen_in(&mut connect()?, update) };
+    run().map_err(|_| "Could not save conversation review times.".into())
+}
+
+#[cfg(feature = "gui")]
+fn update_seen_in(
+    db: &mut Connection,
+    update: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> Result<serde_json::Map<String, Value>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+    let mut values = seen(&tx)?;
+    let old = values.clone();
+    update(&mut values);
+    if values != old {
+        let text = pyjson::to_string(&Value::Object(values.clone()), pyjson::UNICODE);
+        tx.execute("INSERT OR REPLACE INTO ui VALUES('freehand.seen',?)", [text]).map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(values)
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reviews_merge_without_reading_or_replacing_drafts_and_other_sessions() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE ui (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO ui VALUES('freehand.drafts','private draft');
+            INSERT INTO ui VALUES('freehand.seen','{\"a\":13}');",
+        )
+        .unwrap();
+        update_seen_in(&mut db, |map| {
+            map.insert("b".into(), json!(15));
+        })
+        .unwrap();
+        assert_eq!(Value::Object(seen(&db).unwrap()), json!({"a":13,"b":15}));
+        let text: String = db.query_row("SELECT value FROM ui WHERE key='freehand.drafts'", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "private draft");
+    }
+}

@@ -2198,6 +2198,19 @@ because waiting does not start a server"),
         begin: impl FnOnce(&mut Agent) -> Result<T, TurnError>,
         end: impl FnOnce(T, &mut Agent),
     ) -> Result<(String, String), TurnError> {
+        self.submit_recorded(text, images, clear_cancel, on_cancel, begin, |guard, agent, _| end(guard, agent))
+    }
+
+    /// Record the outcome inside the same session lock as the accepted user message.
+    pub(crate) fn submit_recorded<T>(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+        on_cancel: impl FnOnce(&mut Agent),
+        begin: impl FnOnce(&mut Agent) -> Result<T, TurnError>,
+        end: impl FnOnce(T, &mut Agent, &Result<(String, String), TurnError>),
+    ) -> Result<(String, String), TurnError> {
         self.submitted = false;
         self.partial = None;
         let _lock = self.session_lock()?;
@@ -2217,7 +2230,7 @@ because waiting does not start a server"),
         }
         self.partial = None;
         if let Some(guard) = guard {
-            end(guard, self);
+            end(guard, self, &result);
         }
         result
     }

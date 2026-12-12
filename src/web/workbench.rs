@@ -65,6 +65,44 @@ fn repair(confirm: bool) -> Result<Value> {
     Ok(json!({"backup":backup}))
 }
 
+pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value) -> Value {
+    let mut row = sidebar::row(info, busy);
+    let ended = util::read_json(&info.path.join(".state/workbench.json")).unwrap_or_default();
+    let meta = &info.meta;
+    let outcome = s(&ended, "outcome");
+    let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
+    let status = if !busy && status == "running" {
+        "interrupted"
+    } else if outcome.is_empty() {
+        status
+    } else {
+        outcome
+    };
+    let cfg = util::read_json(&info.path.join("config.json")).unwrap_or_default();
+    let service = sidebar::service(
+        cfg.as_object().unwrap_or(&Obj::new()),
+        meta.get("auth").and_then(Value::as_str).unwrap_or(""),
+    );
+    let count = |k| meta.get(k).cloned().unwrap_or(json!(0));
+    row["cost"] = count("cost_usd");
+    row["cost_known"] = meta.get("cost_known").cloned().unwrap_or(json!(true));
+    row["model"] = json!(s(&cfg, "model"));
+    row["plan"] = json!(matches!(service.as_str(), "ChatGPT plan" | "GitHub Copilot"));
+    row["service"] = json!(service);
+    row["input"] = count("input_tokens");
+    row["output"] = count("output_tokens");
+    row["status"] = json!(status);
+    row["seen"] = seen;
+    row["summary"] = json!(if outcome == status { s(&ended, "summary") } else { "" });
+    if busy {
+        row["since"] = json!(if info.asked > 0. { info.asked } else { info.updated });
+        row["doing"] = Value::Null;
+        row["steps"] = count("model_calls");
+        row["commands"] = count("bash_calls");
+    }
+    row
+}
+
 impl Hub {
     fn context(&self, d: &Value) -> Result<(Arc<Conversation>, PathBuf)> {
         let sid = s(d, "session");
@@ -79,47 +117,15 @@ impl Hub {
     }
 
     fn activity(&self) -> Result<Value> {
-        let ui = storage::read()?;
-        let seen = serde_json::from_str::<Value>(s(&ui, "freehand.seen")).unwrap_or_default();
+        let seen = storage::read_seen()?;
         let sessions = self.sessions.lock().unwrap().clone();
         let mut items = vec![];
         for info in self.listed() {
             let id = info.id();
             let c = sessions.get(&id);
             let busy = c.is_some_and(|c| c.busy()) || live::locked(&info.path);
-            let mut row = sidebar::row(&info, busy);
-            let ended = util::read_json(&info.path.join(".state/workbench.json")).unwrap_or_default();
-            let meta = &info.meta;
-            let outcome = s(&ended, "outcome");
-            let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
-            let status = if !busy && status == "running" {
-                "interrupted"
-            } else if outcome.is_empty() {
-                status
-            } else {
-                outcome
-            };
-            let cfg = util::read_json(&info.path.join("config.json")).unwrap_or_default();
-            let service = sidebar::service(
-                cfg.as_object().unwrap_or(&Obj::new()),
-                meta.get("auth").and_then(Value::as_str).unwrap_or(""),
-            );
-            let count = |k| meta.get(k).cloned().unwrap_or(json!(0));
-            row["cost"] = count("cost_usd");
-            row["cost_known"] = meta.get("cost_known").cloned().unwrap_or(json!(true));
-            row["model"] = json!(s(&cfg, "model"));
-            row["plan"] = json!(matches!(service.as_str(), "ChatGPT plan" | "GitHub Copilot"));
-            row["service"] = json!(service);
-            row["input"] = count("input_tokens");
-            row["output"] = count("output_tokens");
-            row["status"] = json!(status);
-            row["seen"] = seen.get(&id).cloned().unwrap_or(json!(0));
-            row["summary"] = json!(if outcome == status { s(&ended, "summary") } else { "" });
+            let mut row = activity_row(&info, busy, seen.get(&id).cloned().unwrap_or(json!(0)));
             if busy {
-                row["since"] = json!(if info.asked > 0. { info.asked } else { info.updated });
-                row["doing"] = Value::Null;
-                row["steps"] = count("model_calls");
-                row["commands"] = count("bash_calls");
                 if let Some(c) = c {
                     c.activity(&mut row);
                 }

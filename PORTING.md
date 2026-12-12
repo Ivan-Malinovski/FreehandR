@@ -136,13 +136,15 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Desktop attachments and local images | [Drafts](src/chat/draft.rs) and [native viewer](src/gui/media.rs). Select files, drop, Shift-drop paths or paste an image. New desktop sessions include the upstream display note. Queued images are saved on delivery and replay follows rewinds. |
 | Desktop equations | [Native TeX](src/gui/math.rs) follows the browser's delimiter rules, including tables and multi-line displays. The app renders locally with STIX Two Math. Click an equation to copy its source. Unsupported or unusually large formulas stay readable as TeX. The browser uses upstream MathML, so spacing and command coverage can differ. |
 | Desktop search and export | [Search](src/gui/find.rs) with Ctrl or Cmd+K finds sessions, projects, actions and archived conversations. Both UIs search the same active messages and replies, excluding tool output. The session menu restores archives and exports HTML or Markdown. |
+| Desktop activity | [Activity](src/gui/activity.rs) shows running sessions, failures, sessions that need review and past activity, including other processes. Review times share the browser's SQLite store. Only turns started by this window can be stopped here. |
+| Desktop details | [Changes and Context](src/gui/details.rs) compare the last message with the current folder or a completed turn with its saved end. Select one file, copy a patch, wrap long lines or inspect token estimates and transcript previews. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| In `freehand app`: Activity and the drawer (diffs, context) | `server.py`, `control.py`, `web/`, `desktop/` | available in `freehand web` |
+| All workbench panels in the native window | `web/`, `desktop/` | `freehand web` has the complete upstream workspace, including integrated terminals, Git worktrees, project scripts, documents, previews and advanced settings. The native desktop app uses egui and has its own set of views. |
 
 ## Known differences
 

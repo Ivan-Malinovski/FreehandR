@@ -17,6 +17,23 @@ pub(crate) type Listener = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) type Images = Vec<(String, Vec<u8>)>;
 pub(crate) const IMAGES_MAX: usize = 8;
 
+pub(crate) type Outcome = Result<(String, String), TurnError>;
+
+pub(crate) fn record_outcome(dir: &Path, result: &Outcome) -> Value {
+    let (status, summary) = match result {
+        Ok((status, summary)) => (status.as_str(), if status == "replied" { "" } else { summary.as_str() }),
+        Err(TurnError::Cancelled) => ("interrupted", ""),
+        Err(TurnError::Io(msg)) => ("error", msg.as_str()),
+        Err(TurnError::SessionBusy(_)) => return Value::Null,
+    };
+    let ok = matches!(status, "replied" | "done");
+    let id = if ok { json!(uuid::Uuid::new_v4().simple().to_string()) } else { Value::Null };
+    let marker = json!({"outcome":status,"time":util::float(util::now()),
+        "turn_id":id,"summary":util::clip(summary,300)});
+    let _ = util::write_json(&dir.join(".state/workbench.json"), &marker);
+    id
+}
+
 pub(crate) struct Session {
     pub agent: Agent,
     pub cwd: PathBuf,
@@ -60,14 +77,14 @@ impl Session {
         String::new()
     }
 
-    pub fn turn(&mut self, asked: &str, images: Images, emit: Listener) -> Result<(String, String), TurnError> {
+    pub fn turn(&mut self, asked: &str, images: Images, emit: Listener, end: impl FnOnce(&Path, &Outcome)) -> Outcome {
         self.agent.sync();
         let asked = if asked.trim().is_empty() { "(see the image)" } else { asked.trim() };
         let text = self.context() + asked;
         let parts = images.iter().filter_map(|(_, bytes)| image_part(bytes)).collect();
         let begin = Instant::now();
         self.agent.observer = Some(events::observer(self.agent.h.clone(), emit.clone()));
-        let result = self.agent.submit_guarded(
+        let result = self.agent.submit_recorded(
             &text,
             parts,
             false,
@@ -78,17 +95,9 @@ impl Session {
                 }
                 Checkpoint::begin(agent, self.snaps.clone(), asked)
             },
-            |checkpoint, agent| {
-                checkpoint.finish_with(agent, |agent, id, end| {
-                    if let Ok(diff) = self.snaps.diff(id, Some(end), 0, &[]) {
-                        if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
-                            let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
-                            agent.journal("changes", record.clone());
-                            record["type"] = json!("changes");
-                            emit(record);
-                        }
-                    }
-                });
+            |checkpoint, agent, result| {
+                checkpoint.record(agent, |record| emit(record));
+                end(&agent.h, result);
             },
         );
         self.agent.observer = None;

@@ -4,7 +4,7 @@ mod access;
 mod daemon;
 mod files;
 #[cfg(feature = "gui")]
-pub(crate) use files::local_image;
+pub(crate) use {files::local_image, live::saved_context, storage::update_seen, workbench::activity_row};
 mod http;
 mod live;
 mod preview;

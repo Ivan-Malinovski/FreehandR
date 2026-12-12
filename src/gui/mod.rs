@@ -3,7 +3,9 @@
 //! No browser and no web page: the window runs the same agent runtime as the command line, on the same session
 //! files and the same settings (config.json's `web_theme`, `show_thinking` and `web_projects`).
 
+mod activity;
 mod copilot;
+mod details;
 mod find;
 mod icons;
 mod jobs;
@@ -77,6 +79,7 @@ impl Open {
 }
 
 enum Dialog {
+    Activity,
     Search(find::Search),
     Settings,
     Rename { dir: PathBuf, text: String },
@@ -117,8 +120,8 @@ struct App {
     key_default: bool,
     notify: Notify,
     sidebar: bool,
-    /// Conversations that finished while another one was shown.
-    unread: HashSet<PathBuf>,
+    inbox: activity::Inbox,
+    drawer: details::Drawer,
     /// Projects showing all their conversations, not only the first MAX_LISTED.
     unfolded: HashSet<String>,
 }
@@ -160,14 +163,16 @@ impl App {
             saved_keys: auth::Store::default().api_keys().keys().cloned().collect(),
             key_text: String::new(),
             key_default: true,
+            inbox: activity::Inbox::new(notify.clone()),
+            drawer: Default::default(),
             notify,
             sidebar: true,
-            unread: HashSet::new(),
             unfolded: HashSet::new(),
         };
         if let Some(dir) = session {
             app.show_session(&dir);
         }
+        app.refresh_inbox();
         app
     }
 
@@ -179,6 +184,7 @@ impl App {
         self.open[self.current].chat.refresh();
         self.sessions = session::all_sessions();
         self.refreshed = util::now();
+        self.refresh_inbox();
     }
 
     fn chat(&self) -> &Chat {
@@ -205,7 +211,7 @@ impl App {
 
     /// Show a session, opening it unless it is open already.
     fn show_session(&mut self, dir: &Path) {
-        self.unread.remove(dir);
+        self.inbox.open(dir);
         if let Some(i) = self.open.iter().position(|o| o.chat.dir.as_deref() == Some(dir)) {
             self.current = i;
             self.open[i].chat.refresh();
@@ -285,6 +291,9 @@ impl App {
     /// Collect finished background work.
     fn poll(&mut self) {
         self.poll_copilot();
+        if let Some(error) = self.inbox.poll() {
+            self.say(error, true);
+        }
         let mut ended = false;
         let mut attachment_error = None;
         let shown = self.current;
@@ -300,7 +309,7 @@ impl App {
                 ended = true;
                 if i != shown {
                     if let Some(d) = &o.chat.dir {
-                        self.unread.insert(d.clone());
+                        self.inbox.finished(d);
                     }
                 }
             }
@@ -457,6 +466,11 @@ impl App {
                 }
             }
         }
+        ui.add_space(3.);
+        let badge = self.inbox.badge();
+        if nav_row(ui, "activity", "Activity", &badge, NavLook::Plain, p).clicked() {
+            self.open_activity();
+        }
         ui.add_space(16.0);
         // the projects
         let query = self.search.clone().unwrap_or_default();
@@ -531,7 +545,7 @@ impl App {
                             let state = RowState {
                                 current: current.as_deref() == Some(r.dir.as_path()),
                                 busy: busy.contains(&r.dir),
-                                unread: self.unread.contains(&r.dir),
+                                unread: self.inbox.unread(&r.dir),
                                 draft: drafts.contains(&r.dir),
                             };
                             if let Some(c) = session_row(ui, r, state, now, p) {
@@ -659,11 +673,15 @@ impl App {
                     view::menu(&r, p).width(220.0).show(|ui| {
                         chosen = session_menu(ui, pinned, archived);
                     });
+                    let tint = if self.drawer.open { p.violet } else { p.muted };
+                    if view::icon_button(ui, "panel", 16., 28., tint, "Changes and context").clicked() {
+                        self.drawer.toggle();
+                    }
                 });
             }
         });
         // the project over the title, both centred on the header's middle (`.head-context`)
-        let width = (rect.right() - left - 48.0).max(80.0);
+        let width = (rect.right() - left - 82.0).max(60.0);
         let title_g = ui.fonts_mut(|f| {
             f.layout_job(egui::text::LayoutJob {
                 wrap: egui::text::TextWrapping::truncate_at_width(width),
@@ -674,7 +692,7 @@ impl App {
             })
         });
         let crumb = (started && !project.is_empty())
-            .then(|| ui.fonts_mut(|f| f.layout_no_wrap(project.clone(), theme::font(11.0), p.muted)));
+            .then(|| ui.fonts_mut(|f| f.layout_job(view::line(&project, theme::font(11.0), p.muted, width))));
         let height = title_g.size().y + crumb.as_ref().map_or(0.0, |c| c.size().y + 2.0);
         let mut y = rect.center().y - height / 2.0;
         if let Some(c) = crumb {
@@ -921,6 +939,11 @@ impl App {
                     }
                 }
                 Dialog::Trust { cwd }
+            }
+            Dialog::Activity => {
+                let r = modal.show(&ctx, |ui| self.activity(ui, p));
+                keep = !r.should_close() && !r.inner;
+                Dialog::Activity
             }
             Dialog::Search(mut search) => {
                 let r = modal.show(&ctx, |ui| self.find(&mut search, ui, p));
@@ -1605,7 +1628,8 @@ impl eframe::App for App {
         self.poll();
         let ctx = ui.ctx().clone();
         let p = theme::pal(ui);
-        let modal = self.dialog.is_some() || media::showing(&ctx);
+        let room = ui.available_width() - if self.sidebar { SIDEBAR } else { 0. };
+        let modal = self.dialog.is_some() || media::showing(&ctx) || self.drawer.overlay(room);
         if !modal {
             let o = &mut self.open[self.current];
             media::input(&ctx, &mut o.draft, &mut o.imports, self.notify.clone());
@@ -1635,6 +1659,7 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 10)))
             .show(ui, |ui| self.header(ui, &p));
+        self.drawer.show(ui, &self.open[self.current].chat, self.notify.clone(), &p);
         if fresh {
             egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
                 self.welcome(ui, &models, &mut actions, &p);

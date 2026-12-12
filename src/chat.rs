@@ -352,7 +352,7 @@ impl Chat {
         self.rx = Some(rx);
         let draft = draft.clone();
         std::thread::spawn(move || {
-            let result = agent.submit_guarded(
+            let result = agent.submit_recorded(
                 &body,
                 parts,
                 false,
@@ -375,7 +375,10 @@ impl Chat {
                     }
                     Checkpoint::begin(a, snapshots, &asked)
                 },
-                Checkpoint::finish,
+                |checkpoint, agent, result| {
+                    checkpoint.record(agent, |_| {});
+                    crate::control::record_outcome(&agent.h, result);
+                },
             );
             if let Ok((status, _)) = &result {
                 crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)

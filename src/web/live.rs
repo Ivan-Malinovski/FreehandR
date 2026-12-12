@@ -1,6 +1,8 @@
 //! One controller per open session. Only the worker owns the agent during a turn. The state lock covers
 //! its queue, display and replay sequence, and is always released before model calls or network writes.
 mod context;
+#[cfg(feature = "gui")]
+pub(crate) use context::saved_context;
 mod queue;
 mod recovery;
 mod settings;

@@ -60,20 +60,37 @@ impl Conversation {
         let tokens = v.meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or_default();
         let window = v.cfg.get("context_window").cloned();
         let path = self.dir.join("transcript.json");
-        let mut rows: Vec<Value> = if let Some(session) = &v.session {
+        let rows = if let Some(session) = &v.session {
             session.agent.items.iter().map(item_summary).collect()
         } else {
-            let data = util::read_json(&path).unwrap_or_default();
-            data.get("items").unwrap_or(&data).as_array().into_iter().flatten().map(item_summary).collect()
+            read_items(&path)
         };
         drop(v);
-        let total = rows.iter().filter_map(|v| v["chars"].as_f64()).sum::<f64>().max(1.);
-        let per = if tokens == 0 { 0.25 } else { tokens as f64 / total };
-        for row in &mut rows {
-            row["tokens"] = json!((row["chars"].as_f64().unwrap_or_default() * per).round_ties_even() as u64);
-        }
-        json!({"items":rows,"tokens":tokens,"window":window,"path":path})
+        summarize(&path, rows, tokens, window)
     }
+}
+
+fn read_items(path: &Path) -> Vec<Value> {
+    let data = util::read_json(path).unwrap_or_default();
+    data.get("items").unwrap_or(&data).as_array().into_iter().flatten().map(item_summary).collect()
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn saved_context(dir: &Path) -> Value {
+    let meta = util::read_json(&dir.join(".state/meta.json")).unwrap_or_default();
+    let cfg = util::read_json(&dir.join("config.json")).unwrap_or_default();
+    let tokens = meta["last_context_tokens"].as_u64().unwrap_or_default();
+    let path = dir.join("transcript.json");
+    summarize(&path, read_items(&path), tokens, cfg.get("context_window").cloned())
+}
+
+fn summarize(path: &Path, mut rows: Vec<Value>, tokens: u64, window: Option<Value>) -> Value {
+    let total = rows.iter().filter_map(|v| v["chars"].as_f64()).sum::<f64>().max(1.);
+    let per = if tokens == 0 { 0.25 } else { tokens as f64 / total };
+    for row in &mut rows {
+        row["tokens"] = json!((row["chars"].as_f64().unwrap_or_default() * per).round_ties_even() as u64);
+    }
+    json!({"items":rows,"tokens":tokens,"window":window,"path":path})
 }
 
 #[cfg(test)]

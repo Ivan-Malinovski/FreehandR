@@ -118,7 +118,7 @@ impl Conversation {
         let updates = self.updates.clone();
         let stream = updates.clone();
         self.task = Some(thread::spawn(move || {
-            let result = session.turn(&text, images, Arc::new(move |ev| stream.lock().unwrap().event(ev)));
+            let result = session.turn(&text, images, Arc::new(move |ev| stream.lock().unwrap().event(ev)), |_, _| {});
             let mut idle = slot.lock().unwrap();
             let reply = stop_reason(result, session.agent.shared.is_cancelled(), &mut updates.lock().unwrap());
             *idle = Some(session);

@@ -142,6 +142,9 @@ fn stop_ends_the_turn_and_the_conversation_goes_on() {
     assert!(matches!(&w.steps[0], Step::Command { status: Some(s), .. } if s == "stopped" || s.contains("exit")));
     assert!(matches!(e.last(), Some(Entry::Note { text, error: false }) if text.starts_with("Interrupted")));
 
+    let marker = freehand::util::read_json(&chat.dir.as_ref().unwrap().join(".state/workbench.json")).unwrap();
+    assert_eq!(marker["outcome"], "interrupted");
+    assert!(marker["turn_id"].is_null());
     assert_eq!(chat.unsent, ["never forward this"]);
     chat.send("never mind", nothing()).unwrap();
     wait(&mut chat);
@@ -377,4 +380,29 @@ fn continuing_after_another_window_adds_a_turn_refreshes_the_display_and_the_mod
     let input = requests[2].body["input"].as_array().unwrap();
     assert!(input.iter().any(|item| item["content"][0]["text"] == "from another window"));
     assert_eq!(untimed(&chat.conv.entries), untimed(&Chat::open(&dir).unwrap().conv.entries));
+}
+
+#[test]
+fn desktop_turns_leave_browser_activity_and_checkpoint_metadata_and_rejection_keeps_it() {
+    use freehand::util;
+    let fake = serve(vec![responses_call("cmd", "echo one > note.md"), responses_text("done")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("write a note", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.as_ref().unwrap().clone();
+    let path = dir.join(".state/workbench.json");
+    let marker = util::read_json(&path).unwrap();
+    assert_eq!(marker["outcome"], "replied");
+    assert_eq!(marker["summary"], "");
+    assert_eq!(marker["turn_id"].as_str().unwrap().len(), 32);
+    let history = freehand::export::timeline(&dir);
+    let change = history.iter().find(|item| item["kind"] == "changes").unwrap();
+    assert_eq!(change["files"][0]["path"], "note.md");
+    let snapshots = util::read_json(&dir.join("snapshots.json")).unwrap();
+    assert_eq!(snapshots[0]["commit"], change["commit"]);
+    assert_eq!(snapshots[0]["end"], change["to"]);
+    let _lock = util::FileLock::exclusive(&dir.join(".state/session.lock")).unwrap();
+    chat.send("do more", nothing()).unwrap();
+    wait(&mut chat);
+    assert_eq!(util::read_json(&path).unwrap(), marker);
 }

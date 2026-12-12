@@ -12,6 +12,9 @@ pub(super) enum Target {
     New,
     Filter,
     Settings,
+    Activity,
+    Changes,
+    Context,
     Add,
     Archived,
 }
@@ -146,9 +149,15 @@ impl Search {
                 (Target::Filter, "Filter sessions", "Search in the sidebar"),
                 (Target::Archived, "Archived conversations", "View and restore"),
                 (Target::New, "New conversation", "Start without a project"),
+                (Target::Changes, "Changes", "View changes since the last message"),
+                (Target::Context, "Context", "Inspect the model's transcript"),
+                (Target::Activity, "Activity", "Running, failed and unread conversations"),
                 (Target::Add, "Add a project", "Choose a folder"),
                 (Target::Settings, "Settings", "Appearance and sign-in"),
             ] {
+                if !data.started && matches!(target, Target::Changes | Target::Context) {
+                    continue;
+                }
                 if format!("{name} {detail}").to_lowercase().contains(&q) {
                     self.results.push(Hit { target, label: name.into(), detail: detail.into(), line: String::new() });
                 }
@@ -243,6 +252,7 @@ struct Sources<'a> {
     projects: &'a store::WebProjects,
     cwd: Option<PathBuf>,
     notify: &'a Notify,
+    started: bool,
 }
 
 impl App {
@@ -252,6 +262,7 @@ impl App {
             projects: &self.settings.projects,
             cwd: self.here(),
             notify: &self.notify,
+            started: self.chat().dir.is_some(),
         };
         search.show(&data, ui, p)
     }
@@ -267,6 +278,9 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
             }
             Target::Settings => self.open_settings(),
+            Target::Activity => self.open_activity(),
+            Target::Changes => self.drawer.select(details::Tab::Changes),
+            Target::Context => self.drawer.select(details::Tab::Context),
             Target::Add => self.add_folder(ctx),
             Target::Archived => {}
         }
@@ -326,7 +340,8 @@ mod tests {
         let notify: Notify = Arc::new(move || {
             let _ = send.send(());
         });
-        let data = Sources { sessions: &sessions, projects: &Default::default(), cwd: None, notify: &notify };
+        let data =
+            Sources { sessions: &sessions, projects: &Default::default(), cwd: None, notify: &notify, started: true };
         let mut search = Search { input: "world".into(), ..Default::default() };
         search.update(&data, &ctx);
         search.due = Some(Instant::now());
