@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -224,7 +224,18 @@ pub enum PostError {
 #[derive(Debug)]
 pub enum ReadError {
     Net(NetError),
+    /// The connection stayed alive on keep-alives, but no part of the reply came within this limit (StreamStalled).
+    Stalled(Duration),
     Cancelled,
+}
+
+/// Whether a line of an SSE body belongs to the reply: the `data:` lines of everything but a ping or keepalive event.
+fn is_reply_data(line: &[u8]) -> bool {
+    static KEEPALIVE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let keepalive = KEEPALIVE.get_or_init(|| {
+        regex::bytes::Regex::new(r#"^data:\s*\{\s*"type"\s*:\s*"(?:ping|keepalive)""#).expect("valid regex")
+    });
+    line.starts_with(b"data:") && !keepalive.is_match(line)
 }
 
 enum Msg {
@@ -235,63 +246,59 @@ enum Msg {
     ReadFail(NetError),
 }
 
-/// What a read with a deadline gave (see Streamed::next_line_until).
-#[derive(Debug)]
-pub enum Next {
-    Line(Vec<u8>),
-    End,
-    /// The deadline passed first.
-    Late,
-}
-
 /// A response being read line by line, as it arrives.
 pub struct Streamed {
     pub content_type: String,
     pub retry_after: Option<f64>,
-    /// How long the service may stay silent: the socket read timeout (the stream_idle_timeout_ms setting).
-    pub idle: Duration,
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     done: bool,
+    /// When the last reply data came, and how long keep-alives may go on without any.
+    watch: Option<(Instant, Duration)>,
 }
 
 impl Streamed {
-    /// The next line with its line ending, or None at the end of the body.
-    pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
-        loop {
-            match self.next_line_until(Instant::now() + TICK)? {
-                Next::Line(l) => return Ok(Some(l)),
-                Next::End => return Ok(None),
-                Next::Late => continue,
-            }
+    /// Count the idle limit of this stream in reply data too, not only in bytes. The read timeout is reset by anything
+    /// that arrives, and a service (or a proxy in front of it) that has stopped producing a reply can go on sending
+    /// keep-alives for hours. Dropping the stream after the error closes its connection.
+    pub fn stall_after(&mut self, limit: Duration) {
+        self.watch = Some((Instant::now(), limit));
+    }
+
+    fn check_stall(&self) -> Result<(), ReadError> {
+        match self.watch {
+            Some((seen, limit)) if seen.elapsed() >= limit => Err(ReadError::Stalled(limit)),
+            _ => Ok(()),
         }
     }
 
-    /// The next line with its line ending, the end of the body, or Late when `deadline` passes before either.
-    pub fn next_line_until(&mut self, deadline: Instant) -> Result<Next, ReadError> {
+    /// The next line with its line ending, or None at the end of the body.
+    pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
         if self.done {
-            return Ok(Next::End);
+            return Ok(None);
         }
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(ReadError::Cancelled);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(Next::Late);
-            }
-            match self.rx.recv_timeout(left.min(TICK)) {
-                Ok(Msg::Line(l)) => return Ok(Next::Line(l)),
+            match self.rx.recv_timeout(TICK) {
+                Ok(Msg::Line(l)) => {
+                    match &mut self.watch {
+                        Some((seen, _)) if is_reply_data(&l) => *seen = Instant::now(),
+                        _ => self.check_stall()?,
+                    }
+                    return Ok(Some(l));
+                }
                 Ok(Msg::End) => {
                     self.done = true;
-                    return Ok(Next::End);
+                    return Ok(None);
                 }
                 Ok(Msg::ReadFail(n)) => {
                     self.done = true;
                     return Err(ReadError::Net(n));
                 }
                 Ok(_) => continue,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => self.check_stall()?,
                 Err(RecvTimeoutError::Disconnected) => {
                     self.done = true;
                     return Err(ReadError::Net(NetError::Other { connection: true, msg: "reader stopped".into() }));
@@ -375,7 +382,7 @@ pub fn post_streamed(
         }
         match rx.recv_timeout(TICK) {
             Ok(Msg::Head { content_type, retry_after }) => {
-                return Ok(Streamed { content_type, retry_after, idle, rx, cancel, done: false });
+                return Ok(Streamed { content_type, retry_after, rx, cancel, done: false, watch: None });
             }
             Ok(Msg::Fail(e)) => return Err(e),
             Ok(_) => continue,
@@ -398,6 +405,24 @@ mod tests {
         assert_eq!(retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")), Some(0.0));
         assert_eq!(retry_after(Some("soon")), None);
         assert_eq!(retry_after(None), None);
+    }
+
+    #[test]
+    fn only_reply_data_resets_the_stall_watch() {
+        for line in ["data: {\"type\": \"response.created\"}\n", "data: [DONE]\n", "data: {\"type\": \"pinged\"}\n"] {
+            assert!(is_reply_data(line.as_bytes()), "{line}");
+        }
+        let keepalives = [
+            ": keep-alive\n",
+            "\n",
+            "event: message\n",
+            "retry: 5\n",
+            "data: {\"type\": \"ping\"}\n",
+            "data:{ \"type\" : \"keepalive\", \"sequence_number\": 1}\n",
+        ];
+        for line in keepalives {
+            assert!(!is_reply_data(line.as_bytes()), "{line}");
+        }
     }
 
     #[test]

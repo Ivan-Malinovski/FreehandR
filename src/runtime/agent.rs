@@ -789,8 +789,13 @@ impl Agent {
         })();
         match parsed {
             Ok(data) => {
+                let names_a_key = truthy(data.get("api_key_env"));
                 let mut cfg = default_config();
                 cfg.extend(data);
+                if !names_a_key {
+                    // Not the default OPENAI_API_KEY for a config that names none: key_env decides, by the address.
+                    cfg.insert("api_key_env".into(), Value::Null);
+                }
                 self.cfg = cfg;
             }
             Err(e) => self
@@ -1079,12 +1084,8 @@ each got an error result. Re-run them if still needed."
             return auth::Store::default().access_token(force_refresh).map(|t| (Some(t), "chatgpt"));
         }
         if mode == "auto" || mode == "api_key" {
-            let env = cfg
-                .get("api_key_env")
-                .and_then(Value::as_str)
-                .filter(|e| !e.is_empty())
-                .unwrap_or(self.provider.api_key_env());
-            if let Some(key) = providers::api_key(env) {
+            let env = providers::key_env(cfg, self.provider.name());
+            if let Some(key) = env.and_then(|e| providers::api_key(&e)) {
                 return Ok((Some(key), "api_key"));
             }
         }
@@ -1364,14 +1365,7 @@ because waiting does not start a server"),
             detail.push('.');
         }
         let chatgpt = self.meta.get("auth").and_then(Value::as_str) == Some("chatgpt");
-        let env = {
-            let e = self.cfg_str("api_key_env");
-            if e.is_empty() {
-                self.provider.api_key_env().to_string()
-            } else {
-                e
-            }
-        };
+        let env = providers::key_env(&self.cfg, self.provider.name());
         let retried = if exc.retried_s > 0.0 {
             format!(", still after retrying for {:.0}s", exc.retried_s)
         } else {
@@ -1381,10 +1375,16 @@ because waiting does not start a server"),
         match s {
             0 => format!("No answer from {host}{retried}: {detail}"),
             401 => {
-                let fix = if chatgpt {
-                    format!("Run {} to sign in again.", self.login_hint)
-                } else {
-                    format!("Check the key in ${env}, or save a new one with {}.", self.login_hint)
+                let fix = match env {
+                    _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
+                    Some(env) => format!("Check the key in ${env}, or save a new one with {}.", self.login_hint),
+                    // nothing was sent to refuse: the provider's own key stays with the provider's own address
+                    None => {
+                        return format!(
+                            "{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that \
+                             holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+                        )
+                    }
                 };
                 format!(
                     "{host} did not accept the {} (HTTP 401): {detail} {fix}",
@@ -2021,28 +2021,60 @@ because waiting does not start a server"),
         Ok(if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 })
     }
 
-    /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
-    pub fn add_user_context(&mut self, text: &str) {
+    /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`). Fails with
+    /// SessionBusy while another Freehand process runs a turn of this session.
+    pub fn add_user_context(&mut self, text: &str) -> Result<(), TurnError> {
+        // Unlocked, this save could land inside another process's turn and replace what that turn had written.
+        let _lock = self.session_lock()?;
+        self.sync();
         self.load_transcript_if_edited("between turns");
         self.items.push(self.provider.user(&[json!({"type": "input_text", "text": text})]));
         self.journal("user", json!({"text": text, "context_only": true}));
-        let _ = self.save_transcript(true);
+        self.save_transcript(true)?;
+        Ok(())
     }
 
     /// Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply).
+    /// A turn the person stops is tidied here, by `interrupted`, before the Cancelled goes on to the caller.
     pub fn submit(
         &mut self,
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
     ) -> Result<(String, String), TurnError> {
+        self.submit_with(text, images, clear_cancel, Agent::interrupted)
+    }
+
+    /// `submit` with a cleanup of the caller's own for a stopped turn.
+    pub fn submit_with(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+        on_cancel: impl FnOnce(&mut Agent),
+    ) -> Result<(String, String), TurnError> {
         self.submitted = false;
         let _lock = self.session_lock()?;
+        self.sync(); // first, so that a stop before the turn began tidies the session as it is
+        let result = self.submitted_turn(text, images, clear_cancel);
+        if matches!(result, Err(TurnError::Cancelled)) {
+            // Saved while the lock is still held: once it is free another process may start a turn, and a save from
+            // here after that would put this process's older transcript over that turn's.
+            on_cancel(self);
+        }
+        result
+    }
+
+    fn submitted_turn(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+    ) -> Result<(String, String), TurnError> {
         if clear_cancel {
             self.reset_cancel();
         }
         self.check_cancel()?;
-        self.sync();
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
         let n_images = images.len();
@@ -2064,7 +2096,8 @@ because waiting does not start a server"),
         Ok((status, summary))
     }
 
-    /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+    /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid. `submit`
+    /// calls this itself, under the session lock; call it only for a turn that did not go through it.
     pub fn interrupted(&mut self) {
         for call_id in self.provider.open_calls(&self.items) {
             let r = self.provider.tool_result(&call_id, "[interrupted by the user before this finished]");
@@ -2216,7 +2249,8 @@ because waiting does not start a server"),
                         continue;
                     }
                     let image_rejected = ((exc.status == 400 || exc.status == 422)
-                        && regex(&IMG, r"(?i)\b(?:image|vision|multimodal)\b").is_match(&exc.body))
+                        && (regex(&IMG, r"(?i)\b(?:image|vision|multimodal)\b").is_match(&exc.body)
+                            || image_input_error(&exc.body)))
                         || (exc.status == 200 && image_input_error(&exc.body));
                     if image_rejected && self.provider.strip_images(&mut self.items) > 0 {
                         // A rejected image part poisons every later request: drop the attachments and keep going.
@@ -2522,6 +2556,19 @@ mod tests {
         let m = ModelError::new(422, r#"{"detail": "messages[3].content: missing field `text`"}"#);
         assert!(m.rejects_transcript_edit());
         assert!(!ModelError::new(422, r#"{"detail": "tools[0]: missing field"}"#).rejects_transcript_edit());
+        // Upstream #239: the message itself is named, not its content
+        for (message, rejected) in [
+            ("messages[121]: missing field `tool_call_id` at line 1 column 153954", true),
+            ("messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`", true),
+            ("input.3: invalid type", true),
+            ("reasoning_effort: invalid value", false),
+            ("messages[1].content: exceeds the service size limit", false),
+            ("messages[1].name: unknown field", false),
+            ("missing field `url`", false),
+        ] {
+            let m = ModelError::new(422, json!({"error": {"message": message}}).to_string());
+            assert_eq!(m.rejects_transcript_edit(), rejected, "{message}");
+        }
         let s = ModelError::new(
             200,
             r#"{"error": {"code": "invalid_request_error", "message": "No tool output found for function call c1"}}"#,

@@ -667,6 +667,19 @@ fn a_schema_error_naming_image_url_is_not_an_image_rejection() {
     assert!(!journal_kinds(&root).contains(&"image_strip".to_string()));
 }
 
+#[test]
+fn a_rejected_image_is_removed_before_retrying() {
+    let invalid = json!({"error": {"message": "Invalid image: cannot be decoded"}}).to_string();
+    let fake = serve(vec![Reply::Status(400, invalid), chat_text("went on")]);
+    let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items.push(json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE_URL}}]}));
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "went on".to_string()));
+    assert!(journal_kinds(&root).contains(&"image_strip".to_string()));
+}
+
 // A stream that carries only keep-alives is as stalled as a silent one (Python's tests/test_stream_stall.py, upstream
 // 036da27). The socket timeout counts bytes, and a service, or a proxy in front of it, that has stopped producing a
 // reply can go on sending SSE comments or ping events for hours. Each one used to reset the timeout, so the call
@@ -803,4 +816,245 @@ fn a_slow_reply_between_keepalives_is_not_cut() {
     assert!(took > Duration::from_millis(1200), "the reply has to outlast the limit for this to show anything");
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     assert!(Value::Array(transcript(&root)).to_string().contains("there"));
+}
+
+/// A second Agent on the same session folder stands for another process: each takes the session's lock on a file
+/// descriptor of its own.
+fn free(root: &Path) -> bool {
+    freehand::util::FileLock::try_exclusive(&root.join(".state/session.lock")).unwrap().is_some()
+}
+
+/// The last line of every message of the person.
+fn said_by_the_person(root: &Path) -> Vec<String> {
+    transcript(root)
+        .iter()
+        .filter(|i| i["role"] == "user")
+        .map(|i| i["content"][0]["text"].as_str().unwrap().lines().last().unwrap().to_string())
+        .collect()
+}
+
+/// Stop the turn as its first command starts.
+fn stop_at_the_first_command(a: &mut Agent) {
+    let shared = a.shared.clone();
+    a.observer = Some(Box::new(move |kind, _| {
+        if kind == "tool_start" {
+            shared.cancel();
+        }
+    }));
+}
+
+#[test]
+fn submit_tidies_a_stopped_turn_itself() {
+    // Upstream #497: the caller saved the stopped turn after the session lock was free again.
+    let fake = serve(vec![responses_call("call_1", "sleep 30")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    stop_at_the_first_command(&mut a);
+    assert!(matches!(a.submit("run a command", vec![], true), Err(TurnError::Cancelled)));
+    assert_eq!(journal_kinds(&root).iter().filter(|k| *k == "interrupt").count(), 1);
+    let items = transcript(&root);
+    let outputs: Vec<&Value> =
+        items.iter().filter(|i| i["type"] == "function_call_output").map(|i| &i["output"]).collect();
+    assert_eq!(outputs, ["[interrupted by the user before this finished]"]);
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".state/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["status"], "idle");
+    assert!(free(&root));
+}
+
+#[test]
+fn output_shared_between_turns_goes_after_what_another_window_did() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let (mut here, mut there) = (agent(&root), agent(&root));
+    here.start().unwrap();
+    there.start().unwrap();
+    assert_eq!(there.submit("hello from the other window", vec![], true).unwrap().1, "hi");
+    here.add_user_context("I ran this command myself:\n$ true").unwrap();
+    assert_eq!(said_by_the_person(&root), ["hello from the other window", "$ true"]);
+    assert!(!journal_kinds(&root).contains(&"transcript_edit".to_string()), "their turn is not an edit by hand");
+}
+
+#[test]
+fn the_cleanup_of_a_stopped_turn_runs_under_the_session_lock() {
+    let fake = serve(vec![responses_call("call_1", "sleep 30")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    stop_at_the_first_command(&mut a);
+    let mut was_free = vec![];
+    let result = a.submit_with("run a command", vec![], true, |a| {
+        was_free.push(free(&a.h));
+        a.interrupted();
+    });
+    assert!(matches!(result, Err(TurnError::Cancelled)));
+    assert_eq!(was_free, [false]);
+    assert!(free(&root));
+}
+
+#[test]
+fn output_is_not_shared_into_a_turn_another_window_is_running() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.submit("hello", vec![], true).unwrap();
+    let before = transcript(&root);
+    let lock = freehand::util::FileLock::try_exclusive(&root.join(".state/session.lock")).unwrap().unwrap();
+    assert!(matches!(a.add_user_context("not now"), Err(TurnError::SessionBusy(_))));
+    assert_eq!(transcript(&root), before);
+    drop(lock);
+    a.add_user_context("now").unwrap();
+    assert_eq!(said_by_the_person(&root), ["hello", "now"]);
+}
+
+#[test]
+fn a_turn_stopped_before_it_began_keeps_what_another_window_did() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let (mut here, mut there) = (agent(&root), agent(&root));
+    here.start().unwrap();
+    there.start().unwrap();
+    there.submit("hello from the other window", vec![], true).unwrap();
+    here.shared.cancel(); // in the moment before the turn takes the lock
+    assert!(matches!(here.submit("never sent", vec![], false), Err(TurnError::Cancelled)));
+    assert_eq!(said_by_the_person(&root), ["hello from the other window"]);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_stopped_on_the_command_line_is_tidied_once() {
+    let home = setup();
+    let fake = serve(vec![responses_text("first"), responses_call("call_1", "sleep 30")]);
+    let config = json!({"api_base": format!("{}/v1", fake.base), "api_key_env": KEY_ENV, "model": "gpt-6.1-sol"});
+    let work = tempfile::tempdir().unwrap();
+    let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    a.submit("say first", vec![], true).unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["-p", "run a command", "--resume", &d.file_name().unwrap().to_string_lossy()])
+        .current_dir(work.path())
+        .env("FREEHAND_HOME", home)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    while !journal_kinds(&d).contains(&"tool_call".to_string()) && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: a signal to the child this test started and has not waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    let kinds = journal_kinds(&d);
+    assert_eq!(kinds.iter().filter(|k| *k == "interrupt").count(), 1);
+    assert_eq!(kinds.last().unwrap(), "finish");
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(d.join(".state/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["status"], "interrupted");
+}
+
+const OPENAI: &str = "sk-openai-made-up";
+
+/// A session as the command line creates it, and its first turn.
+fn first_turn(config: Value) -> (PathBuf, (String, String)) {
+    setup();
+    freehand::runtime::auth::Store::default().set_api_key("OPENAI_API_KEY", Some(OPENAI)).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    let said = a.submit("hi", vec![], true).unwrap();
+    (d, said)
+}
+
+fn saved_config(d: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(d.join("config.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn another_address_is_not_sent_the_openai_key() {
+    // Upstream #498: an api_base without a key variable got OPENAI_API_KEY, a key of another service.
+    for (provider, reply) in [("openai-chat", chat_text("ok")), ("openai-responses", responses_text("ok"))] {
+        let fake = serve(vec![reply]);
+        let base = format!("{}/v1", fake.base);
+        let (d, said) = first_turn(json!({"provider": provider, "api_base": base, "model": "some-model"}));
+        assert_eq!(said, ("replied".to_string(), "ok".to_string()), "a local server that needs no key still answers");
+        assert_eq!(fake.requests.lock().unwrap()[0].header("authorization"), None, "{provider}");
+        assert_eq!(saved_config(&d)["api_key_env"], Value::Null);
+    }
+}
+
+#[test]
+fn another_address_is_sent_the_key_that_is_named_for_it() {
+    for (env, key) in [(KEY_ENV, KEY), ("OPENAI_API_KEY", OPENAI)] {
+        let fake = serve(vec![chat_text("ok")]);
+        let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model",
+            "api_key_env": env});
+        first_turn(config);
+        let sent = fake.requests.lock().unwrap()[0].header("authorization").unwrap().to_string();
+        let real = std::env::var(env).unwrap_or(key.to_string());
+        assert!(sent == format!("Bearer {real}"), "{env} signs the request");
+    }
+}
+
+#[test]
+fn a_saved_session_without_a_key_name_does_not_fall_back_to_the_openai_key() {
+    let fake = serve(vec![chat_text("first"), chat_text("second")]);
+    let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
+    let (d, _) = first_turn(config);
+    let mut cfg = saved_config(&d);
+    cfg.as_object_mut().unwrap().shift_remove("api_key_env"); // the runtime's default used to stand in for it
+    std::fs::write(d.join("config.json"), cfg.to_string()).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    a.submit("again", vec![], true).unwrap();
+    assert_eq!(a.cfg["api_key_env"], Value::Null);
+    assert_eq!(fake.requests.lock().unwrap()[1].header("authorization"), None);
+}
+
+#[test]
+fn a_rejected_request_that_carried_no_key_says_how_to_name_one() {
+    let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "missing bearer token"}}"#.into())]);
+    let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
+    let (_, (status, said)) = first_turn(config);
+    assert_eq!(status, "error");
+    assert_eq!(
+        said,
+        "127.0.0.1 asked for an API key and none was sent (HTTP 401): missing bearer token. Name the variable that \
+         holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+    );
+
+    // the Messages provider stops before it sends anything
+    let fake = serve(vec![]);
+    let (_, (_, said)) =
+        first_turn(json!({"provider": "anthropic", "api_base": fake.base.clone(), "model": "claude-opus-5-5"}));
+    assert!(said.contains("name the variable that holds the key for this address (\"api_key_env\")"), "{said}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn listing_models_at_another_address_does_not_send_the_openai_key() {
+    let list = || Reply::Status(200, r#"{"data": [{"id": "m1"}]}"#.into());
+    let fake = serve(vec![list(), list()]);
+    let home = tempfile::tempdir().unwrap();
+    let models = |settings: Value| {
+        std::fs::write(home.path().join("config.json"), settings.to_string()).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .arg("models")
+            .env("FREEHAND_HOME", home.path())
+            .env("OPENAI_API_KEY", OPENAI)
+            .env(KEY_ENV, KEY)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "m1\n");
+    };
+    let base = format!("{}/v1", fake.base);
+    models(json!({"provider": "openai-chat", "api_base": base}));
+    models(json!({"provider": "openai-chat", "api_base": base, "api_key_env": KEY_ENV}));
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent: Vec<Option<&str>> = reqs.iter().map(|r| r.header("authorization")).collect();
+    assert_eq!(sent, [None, Some(&*format!("Bearer {KEY}"))]);
 }

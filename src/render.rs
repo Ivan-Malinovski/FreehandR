@@ -1169,8 +1169,12 @@ pub fn plan_text(agent: &Agent) -> String {
         String::new()
     };
     let key = key_text(&env);
+    // At another service the provider's default key is never used. Name the option that actually works there.
+    let unnamed = !via.is_empty() && env.is_empty();
     if provider == providers::ANTHROPIC {
-        return if key.is_empty() {
+        return if unnamed {
+            format!("Anthropic API · no API key{via}: --api-key-env names one")
+        } else if key.is_empty() {
             "Anthropic API · no key: freehand login anthropic".into()
         } else {
             format!("Anthropic API{via} · {key}")
@@ -1190,6 +1194,8 @@ pub fn plan_text(agent: &Agent) -> String {
         format!("Using {key}{via}")
     } else if kind == "api_key" {
         format!("Using an API key{via}")
+    } else if unnamed {
+        format!("No API key{via}: --api-key-env names one")
     } else {
         "Not signed in: /login, or set OPENAI_API_KEY".into()
     }

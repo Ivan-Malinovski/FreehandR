@@ -81,3 +81,15 @@ fn the_sign_in_is_named_as_python_names_it() {
         assert_eq!(plan_text(&a), want, "{config}");
     }
 }
+
+#[test]
+fn a_gateway_without_a_key_name_explains_how_to_name_one() {
+    for (provider, expected) in [
+        ("openai-responses", "No API key via gateway.test: --api-key-env names one"),
+        ("anthropic", "Anthropic API · no API key via gateway.test: --api-key-env names one"),
+    ] {
+        let cfg = json!({"provider": provider, "api_key_env": null, "api_base": "https://gateway.test/v1"});
+        let (_tmp, a) = agent_with(cfg, json!({}));
+        assert_eq!(plan_text(&a), expected);
+    }
+}

@@ -294,10 +294,10 @@ pub fn normalize_parts(items: &[Value]) -> Vec<Value> {
         if let Some(c) = block.get("cache_control") {
             cache.insert("cache_control".into(), c.clone());
         }
-        if let ("input_text" | "output_text", Some(text)) = (kind, block.get("text").filter(|t| t.is_string())) {
+        if let (true, Some(Value::String(text))) = (matches!(kind, "input_text" | "output_text"), block.get("text")) {
             let mut out = Map::new();
             out.insert("type".into(), json!("text"));
-            out.insert("text".into(), text.clone());
+            out.insert("text".into(), json!(text));
             out.extend(cache);
             return Value::Object(out);
         }
@@ -990,5 +990,25 @@ mod tests {
                 "detail": "low"}}}]})];
         let out = normalize_parts(&items);
         assert_eq!(out[0]["content"][0], json!({"type": "image_url", "image_url": {"url": "data:x", "detail": "low"}}));
+    }
+
+    #[test]
+    fn responses_text_parts_become_plain_text_parts() {
+        // Upstream #239: a model that edits its transcript may write the text parts of the Responses API.
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "data:x"}]}),
+            json!({"role": "assistant", "content": [{"type": "output_text", "text": "seen", "annotations": []}]}),
+            json!({"role": "user", "content": [{"type": "input_text", "text": 1}, {"type": "text", "text": "t"}]}),
+        ];
+        let out = normalize_parts(&items);
+        assert_eq!(
+            out[0]["content"],
+            json!([{"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "data:x"}}])
+        );
+        assert_eq!(out[1]["content"], json!([{"type": "text", "text": "seen"}]));
+        assert_eq!(out[2]["content"], items[2]["content"], "not a known wrapper: sent as it is");
     }
 }

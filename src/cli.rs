@@ -424,6 +424,11 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         }
     }
     watch_interrupts(&agent.shared);
+    let stopped = |agent: &mut Agent| {
+        renderer.lock().unwrap().close_line();
+        agent.interrupted();
+        agent.finish("interrupted", "interrupted by the user");
+    };
     let result: Result<(String, String, i32), TurnError> = match message {
         None => agent.run().map(|rc| {
             let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
@@ -444,7 +449,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
                 return (2, problem);
             }
             record_message(d, agent.items.len(), text);
-            agent.submit(text, vec![], false).map(|(status, summary)| {
+            // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
+            // turn another process started on this session after the lock was let go.
+            agent.submit_with(text, vec![], false, stopped).map(|(status, summary)| {
                 let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
                 (status, summary, rc)
             })
@@ -453,9 +460,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
     let (status, summary, rc) = match result {
         Ok(r) => r,
         Err(TurnError::Cancelled) => {
-            renderer.lock().unwrap().close_line();
-            agent.interrupted();
-            agent.finish("interrupted", "interrupted by the user");
+            if message.is_none() {
+                stopped(&mut agent);
+            }
             return (130, String::new());
         }
         Err(e) => return (1, e.to_string()),
@@ -852,12 +859,11 @@ pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, 
     let int = |m: &Value, keys: &[&str]| keys.iter().find_map(|k| m.get(*k).and_then(Value::as_i64));
     let models: Vec<(String, String, Option<i64>)> = if name == ANTHROPIC {
         let url = format!("{}/v1/models?limit=1000", base.trim_end_matches('/'));
-        let data = http::get_json_with(
-            &url,
-            &[("x-api-key", token), ("anthropic-version", providers::anthropic::API_VERSION)],
-            timeout,
-        )
-        .map_err(|e| format!("{e:?}"))?;
+        let mut headers = vec![("anthropic-version", providers::anthropic::API_VERSION)];
+        if !token.is_empty() {
+            headers.push(("x-api-key", token));
+        }
+        let data = http::get_json_with(&url, &headers, timeout).map_err(|e| format!("{e:?}"))?;
         data.get("data")
             .and_then(Value::as_array)
             .map(|a| {
@@ -871,12 +877,16 @@ pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, 
             })
             .unwrap_or_default()
     } else {
-        let data = http::get_json(&format!("{}/models", base.trim_end_matches('/')), Some(token), timeout).map_err(
-            |e| match e {
-                http::HttpError::Status { status, body } => format!("HTTP {status}: {}", agent::error_detail(&body)),
-                other => format!("{other:?}"),
-            },
-        )?;
+        let signed = Some(token).filter(|t| !t.is_empty());
+        let data =
+            http::get_json(&format!("{}/models", base.trim_end_matches('/')), signed, timeout).map_err(
+                |e| match e {
+                    http::HttpError::Status { status, body } => {
+                        format!("HTTP {status}: {}", agent::error_detail(&body))
+                    }
+                    other => format!("{other:?}"),
+                },
+            )?;
         if let Some(list) = data.get("models").and_then(Value::as_array) {
             list.iter()
                 .filter(|m| m.get("visibility").and_then(Value::as_str).unwrap_or("list") == "list")
@@ -922,7 +932,7 @@ fn cmd_models(provider: Option<String>) -> i32 {
         .clone()
         .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| RESPONSES.into());
-    let (default_base, default_env) = providers::defaults(&name);
+    let default_base = providers::defaults(&name).0;
     let mine = settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name;
     let pick = |k: &str| -> Option<String> {
         gw.as_ref()
@@ -933,7 +943,8 @@ fn cmd_models(provider: Option<String>) -> i32 {
             .map(str::to_string)
     };
     let base = pick("api_base").unwrap_or_else(|| default_base.to_string());
-    let env = pick("api_key_env").unwrap_or_else(|| default_env.to_string());
+    let signs = json!({"api_base": base, "api_key_env": pick("api_key_env")});
+    let env = providers::key_env(signs.as_object().unwrap(), &name).unwrap_or_default();
     if base.is_empty() {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;

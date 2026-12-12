@@ -568,7 +568,6 @@ impl Repl {
                 replied
             }
             Err(TurnError::Cancelled) => {
-                self.agent.interrupted();
                 self.renderer.lock().unwrap().interrupted();
                 false
             }
@@ -590,7 +589,18 @@ impl Repl {
             return;
         }
         let shared = run_shell(&self.renderer, command, &self.workdir(), self.log.is_some());
-        self.agent.add_user_context(&shared);
+        self.share_output(&shared);
+    }
+
+    fn share_output(&mut self, shared: &str) {
+        match self.agent.add_user_context(shared) {
+            Ok(()) => {}
+            Err(TurnError::SessionBusy(_)) => self.renderer.lock().unwrap().warn(
+                "The model is working on this session in another Freehand window or terminal; this output was not \
+                shared.",
+            ),
+            Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
+        }
     }
 
     /// Go on in the session in *d*, on the same screen: what was printed stays, the new session's welcome follows.
@@ -1033,7 +1043,7 @@ impl Live {
                         self.finished(ended);
                     }
                     if let Some(repl) = self.repl.as_mut() {
-                        repl.agent.add_user_context(&told);
+                        repl.share_output(&told);
                     }
                 }
                 _ => {}
