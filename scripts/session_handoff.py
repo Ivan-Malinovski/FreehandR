@@ -8,6 +8,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ sys.path[:0] = [str(UPSTREAM / "tests"), str(UPSTREAM / "src")]
 from fake_providers import FakeAnthropic, FakeChat, text, thinking, tool_use  # noqa: E402
 from fakes import FakeResponses, call, say  # noqa: E402
 from freehand import mcp, session  # noqa: E402
+from test_mcp import STDIO_SERVER  # noqa: E402
 
 PYTHON = Path(os.environ.get("FREEHAND_PY_BIN") or UPSTREAM / ".venv/bin/freehand").absolute()
 RUST = Path(os.environ.get("FREEHAND_RS_BIN") or ROOT / "target/release/freehand").absolute()
@@ -94,6 +96,44 @@ def exercise(root: Path, first: Path, second: Path, server, provider: str, model
             assert "stream" not in saved
             saved["stream"] = True
         assert saved == original, f"unexpected wire body for {provider} request {n}"
+
+
+def mcp_commands(root: Path):
+    """Follow all three instructions with Python first on PATH, as when running an app bundle."""
+    home, project = root / ".freehand", root / "shared project"
+    home.mkdir(mode=0o700)
+    project.mkdir()
+    stdio = root / "example server.py"
+    stdio.write_text(STDIO_SERVER)
+    command = shlex.quote(str(RUST.resolve())) + " mcp"
+    note = mcp.note(["files", "notes"], command)
+    arguments = shlex.quote(json.dumps({"text": "hello"}))
+    commands = ["tools files", "tools files echo", f"call files echo {arguments}"]
+    script = [[call("bash", i, command=f"{command} {args}")] for i, args in enumerate(commands, 1)]
+    with closing(FakeResponses([*script, [say("finished")]])) as server:
+        settings = {
+            "projects": {session.project_key(project): "trusted"},
+            "api_base": server.url, "auth": "none", "session_titles": "off",
+            "mcp_servers": {
+                "files": {"command": sys.executable, "args": [str(stdio)]},
+                "notes": {"url": server.url + "/unused"},
+            },
+        }
+        (home / "config.json").write_text(json.dumps(settings), encoding="utf-8")
+        env = dict(HOME=str(root), FREEHAND_HOME=str(home), PATH=f"{PYTHON.parent}:/usr/bin:/bin",
+                   LANG="en_US.UTF-8", NO_COLOR="1", TERM="dumb")
+        result = subprocess.run([RUST, "-p", "Use the echo tool"], env=env, cwd=project, capture_output=True,
+                                stdin=subprocess.DEVNULL, text=True, timeout=30, check=True)
+        assert "finished" in result.stdout
+        assert len(server.requests) == 4
+        first = server.requests[0]
+        context = first["input"][0]["content"][0]["text"]
+        assert context.count(note) == 1 and str(stdio) not in context and "/unused" not in context
+        assert [tool["name"] for tool in first["tools"]] == ["bash"]
+        expected = ["echo  Say it back.", "Input schema:", "hello | roots: -32601"]
+        for body, text in zip(server.requests[1:], expected, strict=True):
+            output = [e["output"] for e in body["input"] if e["type"] == "function_call_output"][-1]
+            assert text in output and "[exit 0" in output, f"missing MCP result for {text}"
 
 
 def drafts(root: Path):
@@ -183,6 +223,9 @@ def main():
             with tempfile.TemporaryDirectory() as tmp, closing(serve(script)) as server:
                 exercise(Path(tmp).resolve(), first, second, server, provider, model)
             print(provider, "Python → Rust → Python" if first == PYTHON else "Rust → Python → Rust", "passed")
+    with tempfile.TemporaryDirectory() as tmp:
+        mcp_commands(Path(tmp).resolve())
+    print("MCP instructions and Bash calls passed with Python first on PATH")
     with tempfile.TemporaryDirectory() as tmp:
         drafts(Path(tmp).resolve())
     print("Workbench draft handoff passed")

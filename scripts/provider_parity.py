@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,8 +84,64 @@ def cases():
             yield a, p.Chat().body(a)
 
 
-def main():
-    rows = list(cases())
+def edited_transcripts(workdir):
+    """Requests after an edit mixes provider-specific text, tool results and attachments."""
+    data = "iVBORw0KGgo="
+    url = "data:image/png;base64," + data
+    native = {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+    sources = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+        {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}},
+        {"type": "image", "source": {}},
+    ]
+    attachments = [
+        native,
+        {"type": "image_url", "image_url": url, "detail": "low"},
+        {"type": "image_url", "image_url": {"image_url": native}},
+        {"type": "input_image", "image_url": url, "detail": "auto"},
+        *sources,
+        {"type": "image_url", "image_url": {"url": ""}},
+        {"type": "image_url", "image_url": {"image_url": []}},
+        {"type": "image_url"},
+    ]
+    for image, (host, model) in itertools.product(attachments, [
+        ("api.deepseek.com", "deepseek-v4-pro"), ("openrouter.ai", "anthropic/claude-opus-5-5"),
+        ("api.mistral.ai", "mistral-large-4"), ("gateway.invalid", "example"),
+    ]):
+        items = [
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [
+                {"type": "output_text", "text": "第一行"}, {"type": "text", "text": "\nsecond line"}, image]},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "check the attachment"},
+                {**image, "cache_control": {"type": "ephemeral"}},
+            ]},
+        ]
+        a = case("chat", model, items, host)
+        yield a, p.Chat().body(a)
+
+    # Look at file signatures, including paths in tool results. The tests only read this disposable folder.
+    images = [*sources, {"type": "image", "path": "missing.png"}, {"type": "image", "path": "a\0b"}]
+    for i, header in enumerate([b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff\xe0", b"GIF89a", b"RIFF....WEBP", b"text"]):
+        path = workdir / f"attachment {i}.txt"
+        path.write_bytes(header + b"synthetic data")
+        images.append({"type": "image", "path": path.name})
+        images.append({"type": "image", "path": str(path)})
+    for image, nested in itertools.product(images, (False, True)):
+        parts = [{"type": "text", "text": "see image"}, {**image, "cache_control": {"type": "ephemeral"}}]
+        items = [{"role": "user", "content": parts}]
+        if nested:
+            items = [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": parts}]},
+            ]
+        a = case("anthropic", "claude-opus-5-5", items, workdir=str(workdir))
+        yield a, p.Anthropic().params(a)
+
+
+def compare(workdir):
+    rows = [*cases(), *edited_transcripts(workdir)]
     result = subprocess.run(["cargo", "run", "--quiet", "--locked", "--example", "provider_cases"],
                             input="".join(json.dumps(vars(row)) + "\n" for row, _ in rows),
                             cwd=ROOT, text=True, stdout=subprocess.PIPE, check=True)
@@ -100,4 +157,5 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with tempfile.TemporaryDirectory() as directory:
+        raise SystemExit(compare(Path(directory).resolve()))

@@ -61,6 +61,8 @@ python3 -B -m unittest tests/test_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/service_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/session_handoff.py
 "$FREEHAND_PY/.venv/bin/python" scripts/tui_parity.py
+"$FREEHAND_PY/.venv/bin/python" scripts/renderer_cases.py | cmp - tests/data/renderer.json
+"$FREEHAND_PY/.venv/bin/python" scripts/syntax_cases.py | cmp - tests/data/syntax.json
 scripts/parity.sh "$HOME/.freehand"
 ```
 
@@ -74,15 +76,20 @@ scripts/parity.sh "$HOME/.freehand"
   from each implementation. It uses upstream's local Responses, Chat Completions and Anthropic test servers.
   It resumes from a different directory, exercises Bash in the saved project and checks the conversation,
   MCP instructions, Markdown and HTML exports, request bodies and trace hashes. Install the upstream Anthropic
-  dependency to run the Messages cases. A separate test alternates the two local workbench services on a
-  disposable profile and checks that delayed saves cannot overwrite a new draft or restore a deleted one.
+  dependency to run the Messages cases. With Python first on `PATH`, the script checks the Rust command
+  in the MCP instructions against upstream and uses it to list tools, inspect a schema and run a local tool.
+  Set `FREEHAND_RS_BIN` to the absolute path of the bundled executable to repeat the checks on an app.
+  A separate test alternates the two local workbench services on a disposable profile and checks that
+  delayed saves cannot overwrite a new draft or restore a deleted one.
 - [Terminal comparison](scripts/tui_parity.py) sends the same keys to both programs in a private tmux server
   with a fake model. It compares visible text, foreground and background colors, emphasis, cursor position
   and terminal modes. It masks timestamps, identifiers, ports, versions and animation phases.
   [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output
-  excerpts, summaries, retries, images, context edits and interrupted or redirected turns.
+  excerpts, summaries, retries, images, context edits, interrupted or redirected turns, CJK text and narrow
+  tables. [Syntax fixtures](scripts/syntax_cases.py) record the theme colors and emphasis of visible code.
 - [Provider comparison](scripts/provider_parity.py) checks synthetic requests and transcript conversions
   across model families, streaming options, reasoning efforts, tools and images without contacting a provider.
+  Edited transcripts mix image formats, missing files, cache markers and attachments inside tool results.
 - [Service comparison](scripts/service_parity.py) uses temporary homes and generated values. It signs in
   with one program, checks status and signs out with the other, then repeats in reverse. It checks file
   permissions, configuration and invalid inputs. A loopback server compares model requests, error messages
@@ -103,7 +110,8 @@ Live account sign-in, subscription limits and billing remain untested.
 - On Apple Silicon, the default debug and release builds each passed 559 tests. All 50 full-screen tests
   passed in three additional release runs. The CLI-only build passed 520 tests on both macOS and ARM64
   Alpine Linux. Both macOS feature sets passed Clippy with warnings treated as errors.
-- All 1,128 provider cases, 52 service setup cases, 32 model-list cases and 104 terminal captures matched.
+- All 1,198 provider cases, 52 service setup cases, 32 model-list cases and 121 terminal captures matched.
+  The renderer matched 20 plain text fixtures and 16 samples of syntax highlighting or plain code.
   The base prompt, root tool definitions, default configuration, 25 web assets, model catalog and icons
   matched upstream.
 - Session handoff passed in both directions for all three providers with the standalone CLI and the
@@ -146,6 +154,7 @@ Live account sign-in, subscription limits and billing remain untested.
 | `src/freehand/terminals.py`, `terminal_child.py` | [PTYs and shell processes](src/web/terminals.rs) |
 | `src/freehand/html_preview.py` | [isolated preview service](src/web/preview.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
+| `src/freehand/ui.py` (`Md`), `style.py` | [Markdown](src/markdown.rs), [syntax colors](src/markdown/syntax.rs), [line wrapping](src/rich.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`) with the current palette |
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
@@ -261,3 +270,6 @@ HTML and omits images reached through symbolic links or viewed outside the proje
    slam short and prints its line at once; Python waits for the slam to play out first.
 7. The Rust CLI uses Clap. Invalid invocations such as a missing option value can produce different usage
    text on stderr. Both programs exit with status 2 in these cases.
+8. The terminal uses syntect and the two-face syntax definitions. Python uses Pygments, so the colors
+   of individual tokens can differ. Unrecognized languages and very large or deeply nested code blocks
+   fall back to plain text. Resizing the terminal reuses the parsed reply.
