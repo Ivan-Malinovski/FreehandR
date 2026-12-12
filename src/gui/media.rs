@@ -147,6 +147,7 @@ pub fn input(ctx: &Context, draft: &mut Draft, imports: &mut Imports, wake: Noti
 }
 
 enum Source {
+    Formula { body: String, display: bool, color: egui::Color32 },
     Memory(Arc<[u8]>),
     File { cwd: PathBuf, dir: PathBuf, path: String },
 }
@@ -154,6 +155,7 @@ enum Source {
 impl Source {
     fn load(&self) -> Option<ColorImage> {
         match self {
+            Self::Formula { body, display, color } => super::math::render(body, *display, *color),
             Self::Memory(bytes) => decode(bytes),
             Self::File { cwd, dir, path } => decode(&crate::web::local_image(cwd, dir, path)?),
         }
@@ -180,9 +182,10 @@ impl Cache {
     fn new() -> Self {
         let (sender, requests) = mpsc::sync_channel::<Job>(8);
         let (images, done) = mpsc::sync_channel(3);
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
             while let Ok(job) = requests.recv() {
-                if images.send((job.key, job.src.load())).is_err() {
+                let loaded = std::panic::catch_unwind(|| job.src.load()).unwrap_or(None);
+                if images.send((job.key, loaded)).is_err() {
                     break;
                 }
             }
@@ -208,8 +211,14 @@ impl Cache {
             entry.seen = self.clock;
             return Some(entry.image.clone());
         }
-        if !self.loading.contains(&key) && self.sender.try_send(Job { key, src: src() }).is_ok() {
-            self.loading.insert(key);
+        if !self.loading.contains(&key) {
+            match self.sender.try_send(Job { key, src: src() }) {
+                Ok(()) => {
+                    self.loading.insert(key);
+                }
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => return Some(None),
+            }
         }
         None
     }
@@ -244,6 +253,39 @@ pub fn modal(ctx: &Context) -> bool {
     true
 }
 
+fn cache(ui: &Ui) -> Arc<Mutex<Cache>> {
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_insert_with(Id::unique("local-pictures"), || Arc::new(Mutex::new(Cache::new()))).clone()
+    })
+}
+
+pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
+    let (body, display) = super::math::parts(source);
+    let key = Id::unique(("formula", body, display, color));
+    let remembered = key.with(("layout", width.to_bits()));
+    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(remembered)).unwrap_or(egui::vec2(width.min(40.), 24.));
+    let place = egui::Rect::from_min_size(ui.next_widget_position(), size);
+    if !ui.is_rect_visible(place.expand(180.)) {
+        ui.allocate_exact_size(size, Sense::hover());
+        return;
+    }
+    let stored = cache(ui).lock().unwrap().get(ui.ctx(), key, || Source::Formula { body: body.into(), display, color });
+    if let Some(Some(tex)) = &stored {
+        let size = tex.resolution_vec2() / 2.;
+        let scale = (width.max(1.) / size.x).min(1.);
+        ui.ctx().data_mut(|d| d.insert_temp(remembered, size * scale));
+        let r = ui.add(egui::Image::new(tex).fit_to_exact_size(size * scale).sense(Sense::click()));
+        if r.on_hover_text(format!("{source}\nClick to copy TeX")).clicked() {
+            ui.ctx().copy_text(source.into());
+        }
+    } else {
+        if stored.is_none() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        ui.add(egui::Label::new(egui::RichText::new(source).monospace().color(color)).wrap().selectable(true));
+    }
+}
+
 fn show(ui: &mut Ui, key: Id, src: impl FnOnce() -> Source, label: &str, max: Vec2) {
     // Offscreen entries keep their layout, without endlessly reloading evicted large textures while scrolling.
     let remembered = key.with("size");
@@ -253,9 +295,7 @@ fn show(ui: &mut Ui, key: Id, src: impl FnOnce() -> Source, label: &str, max: Ve
         ui.allocate_exact_size(size, Sense::hover());
         return;
     }
-    let cache = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(Id::unique("local-pictures"), || Arc::new(Mutex::new(Cache::new()))).clone()
-    });
+    let cache = cache(ui);
     let stored = cache.lock().unwrap().get(ui.ctx(), key, src);
     match stored {
         Some(Some(tex)) => {
@@ -374,6 +414,38 @@ mod tests {
         }
         fn bytes(&self) -> Result<Vec<u8>, String> {
             panic!("read the file with the native limit")
+        }
+    }
+
+    #[test]
+    fn markdown_formulas_wrap_and_share_the_async_texture_cache_per_color() {
+        use super::super::md;
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let b = md::parse(r"See [$5](https://example.org) then $x$ and $x$ or \[\frac{x}{y}\] and $\badCommand$.");
+        let md::Block::Paragraph(spans) = &b[0] else { panic!() };
+        let start = std::time::Instant::now();
+        for (color, expected) in [(egui::Color32::WHITE, 3), (egui::Color32::BLACK, 6)] {
+            loop {
+                let mut loaded = false;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(205.);
+                    md::text(ui, spans, md::Look { size: md::SIZE, color, weight: 400 });
+                    let c = cache(ui);
+                    let state = c.lock().unwrap();
+                    loaded = state.stored.len() == expected && state.loading.is_empty();
+                    if loaded {
+                        let images = state.stored.values().filter(|entry| entry.image.is_some()).count();
+                        assert_eq!(images, expected / 3 * 2);
+                    }
+                });
+                out.textures_delta.clear();
+                if loaded {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(6));
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 

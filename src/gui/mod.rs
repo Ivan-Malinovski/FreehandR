@@ -6,6 +6,7 @@
 mod copilot;
 mod icons;
 mod jobs;
+mod math;
 mod md;
 mod media;
 use crate::modelicons as models;

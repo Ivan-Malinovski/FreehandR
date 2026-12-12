@@ -59,6 +59,7 @@ if [[ ! -f "$icon_cache" || "$ROOT/assets/icon-mac.png" -nt "$icon_cache" ]]; th
     rm -rf "$tmp"
 fi
 cp "$icon_cache" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/assets/licenses/latex-rust.txt" "$APP/Contents/Resources/latex-rust.txt"
 
 fh_say "Signing ($([[ "$identity" == "-" ]] && echo ad-hoc || echo "Developer ID"))"
 if [[ "$identity" == "-" ]]; then

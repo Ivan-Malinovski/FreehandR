@@ -2,8 +2,8 @@
 //! of 1.68, code in a sentence on a tint, code blocks in a frame with the language and a copy button, tables with a
 //! line under each row. `parse` turns the text into blocks; `show` draws them.
 
-use super::icons;
 use super::theme::{self, Palette};
+use super::{icons, math, media};
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, CornerRadius, FontId, Frame, Margin, Sense, Stroke, Ui};
@@ -15,6 +15,8 @@ pub struct Style {
     pub emphasis: bool,
     pub strike: bool,
     pub code: bool,
+    /// Some(true) for display math, Some(false) for inline math.
+    pub math: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +55,8 @@ enum Container {
 type TableParts = (Vec<Vec<Span>>, Vec<Vec<Vec<Span>>>, Vec<Vec<Span>>);
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    formulas: Vec<&'a str>,
     stack: Vec<Container>,
     spans: Option<Vec<Span>>,
     heading: Option<u8>,
@@ -64,7 +67,11 @@ struct Builder {
     image: Option<(String, String, usize)>,
 }
 
-impl Builder {
+fn external_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+}
+
+impl Builder<'_> {
     fn push(&mut self, block: Block) {
         match self.stack.last_mut() {
             Some(Container::Blocks(b)) | Some(Container::Item(_, b)) => b.push(block),
@@ -92,6 +99,25 @@ impl Builder {
         }
     }
 
+    fn marked(&mut self, t: &str) {
+        let mut start = 0;
+        if !self.formulas.is_empty() {
+            for (pos, marker) in t.match_indices(math::marker) {
+                let Some(&source) = self.formulas.get(math::index(marker.chars().next().unwrap())) else { continue };
+                if start < pos {
+                    self.text(&t[start..pos], false);
+                }
+                let style = Style { math: Some(math::parts(source).1), ..self.style };
+                let span = Span { text: source.into(), style, link: None };
+                self.spans.get_or_insert_with(Vec::new).push(span);
+                start = pos + marker.len();
+            }
+        }
+        if start < t.len() {
+            self.text(&t[start..], false);
+        }
+    }
+
     fn event(&mut self, ev: Event) {
         if let Some((_, alt, depth)) = &mut self.image {
             match ev {
@@ -100,7 +126,14 @@ impl Builder {
                 Event::End(TagEnd::Image) if *depth > 0 => *depth -= 1,
                 Event::End(TagEnd::Image) => {
                     let (path, alt, _) = self.image.take().unwrap();
-                    self.push(Block::Image { path, alt });
+                    if external_url(&path) {
+                        let label = if alt.is_empty() { &path } else { &alt };
+                        self.link = Some(path.clone());
+                        self.text(label, false);
+                        self.link = None;
+                    } else {
+                        self.push(Block::Image { path, alt });
+                    }
                 }
                 _ => {}
             }
@@ -123,7 +156,9 @@ impl Builder {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Image { dest_url, .. } if self.heading.is_none() && self.table.is_none() => {
-                    self.flush();
+                    if !external_url(&dest_url) {
+                        self.flush();
+                    }
                     self.image = Some((dest_url.to_string(), String::new(), 0));
                 }
                 Tag::Paragraph => {
@@ -166,7 +201,7 @@ impl Builder {
                 Tag::Strong => self.style.strong = true,
                 Tag::Emphasis => self.style.emphasis = true,
                 Tag::Strikethrough => self.style.strike = true,
-                Tag::Link { dest_url, .. } => self.link = Some(dest_url.to_string()),
+                Tag::Link { dest_url, .. } if external_url(&dest_url) => self.link = Some(dest_url.to_string()),
                 _ => {}
             },
             Event::End(tag) => match tag {
@@ -222,7 +257,8 @@ impl Builder {
                 TagEnd::Link => self.link = None,
                 _ => {}
             },
-            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => self.text(&t, false),
+            Event::Text(t) => self.marked(&t),
+            Event::Html(t) | Event::InlineHtml(t) => self.text(&t, false),
             Event::Code(t) => self.text(&t, true),
             Event::SoftBreak => self.text(" ", false),
             Event::HardBreak => self.text("\n", false),
@@ -241,9 +277,16 @@ impl Builder {
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
-    let mut b = Builder { stack: vec![Container::Blocks(vec![])], ..Default::default() };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(text, opts) {
+    let (text, formulas) = math::protect(text, opts);
+    let mut b = Builder { stack: vec![Container::Blocks(vec![])], formulas, ..Default::default() };
+    for (ev, range) in Parser::new_ext(&text, opts).into_offset_iter() {
+        if let Event::Text(t) = &ev {
+            if !b.formulas.is_empty() && t.contains(math::marker) && !text[range].contains(math::marker) {
+                b.text(t, false);
+                continue;
+            }
+        }
         b.event(ev);
     }
     b.flush();
@@ -317,10 +360,46 @@ fn job(spans: &[Span], look: Look, p: &Palette, width: f32) -> LayoutJob {
     job
 }
 
+fn typeset(ui: &mut Ui, mut spans: &[Span], look: Look, p: &Palette, width: f32) {
+    while !spans.is_empty() {
+        let n = spans.iter().position(|s| s.style.math == Some(true)).unwrap_or(spans.len());
+        let (line, rest) = spans.split_at(n);
+        if !line.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                for span in line {
+                    if span.style.math.is_some() {
+                        media::formula(ui, &span.text, width, look.color);
+                    } else {
+                        let layout = job(std::slice::from_ref(span), look, p, width);
+                        let label = egui::Label::new(layout).wrap().selectable(true);
+                        if let Some(url) = &span.link {
+                            let r = ui.add(label.sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if r.on_hover_text(url).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        } else {
+                            ui.add(label);
+                        }
+                    }
+                }
+            });
+        }
+        let Some((display, remaining)) = rest.split_first() else { break };
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| media::formula(ui, &display.text, width, look.color));
+        ui.add_space(8.0);
+        spans = remaining;
+    }
+}
+
 /// A run of text that wraps, with its links clickable.
 pub fn text(ui: &mut Ui, spans: &[Span], look: Look) {
     let p = theme::pal(ui);
     let width = ui.available_width();
+    if spans.iter().any(|s| s.style.math.is_some()) {
+        return typeset(ui, spans, look, &p, width);
+    }
     let galley = ui.fonts_mut(|f| f.layout_job(job(spans, look, &p, width)));
     let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
     if !spans.iter().any(|s| s.link.is_some()) {
@@ -662,6 +741,32 @@ mod tests {
 
     fn plain(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn math_precedes_markdown_emphasis_and_table_pipes_and_keeps_source() {
+        let b = parse(r"**Use $x_i^2$** and \(\alpha\), `$x$`, then $$\frac{x}{y}$$ &#xe000;.");
+        let Block::Paragraph(spans) = &b[0] else { panic!("{b:?}") };
+        let math: Vec<_> = spans.iter().filter(|s| s.style.math.is_some()).collect();
+        assert_eq!(math.len(), 3);
+        assert!(math[0].style.strong && math[0].text == "$x_i^2$");
+        assert_eq!(math[1].style.math, Some(false));
+        assert_eq!(math[2].style.math, Some(true));
+        assert!(plain(spans).ends_with(" \u{e000}."));
+        let b = parse("| a | b |\n|---|---|\n| $|x|$ | $P(A | B)$ |\n");
+        let Block::Table { rows, .. } = &b[0] else { panic!("{b:?}") };
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(plain(&rows[0][0]), "$|x|$");
+        assert_eq!(plain(&rows[0][1]), "$P(A | B)$");
+    }
+
+    #[test]
+    fn web_images_stay_links_and_only_web_or_mail_destinations_can_open_externally() {
+        let b = parse("![plot](https://example.org/image.png) [bad](file:///outside) [mail](mailto:a@example.org)");
+        let Block::Paragraph(spans) = &b[0] else { panic!("{b:?}") };
+        assert_eq!(plain(spans), "plot bad mail");
+        let links: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(links, ["https://example.org/image.png", "mailto:a@example.org"]);
     }
 
     #[test]

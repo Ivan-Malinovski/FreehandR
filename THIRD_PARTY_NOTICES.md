@@ -6,6 +6,8 @@ are reproduced below. Runtime dependencies installed separately via PyPI or npm 
 In this Rust port, Section 1 covers `assets/model-icons.json` (notice also in `assets/model-icons.LICENSE`), the copy
 of the Python `src/freehand/model-icons.json`. The upstream `src/freehand/web/` files are bundled in
 `assets/web/`, including the file icon license, with shared logos and the welcome tagline in `assets/`.
+The native app embeds STIX Two Math through `latex-rust`. Its [notices](assets/licenses/latex-rust.txt) are also
+included in the macOS bundle.
 The remaining paths refer to the Python Freehand (`Upstream` branch). Rust crates are governed by their own licenses (`Cargo.lock` lists them).
 
 ---
