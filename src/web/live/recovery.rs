@@ -167,7 +167,6 @@ impl Conversation {
             }
             let agent = &mut session.agent;
             t.rewind(agent, n, talk.then_some(cut), code, &changes)?;
-            session.fresh |= talk && cut == 0;
             Ok(json!({"text":if talk {s(user,"text")}else{""},"conversation":talk,
                 "files":if code{changes.len()}else{0},"overwritten":overwritten,
                 "pictures":if talk{user["pictures"].clone()}else{json!([])},"history":control::history(&self.dir)}))

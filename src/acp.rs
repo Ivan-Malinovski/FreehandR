@@ -273,7 +273,7 @@ impl Server {
         let mut known = mcp::servers(&session::load_settings());
         mcp::bound_servers(&mut known, &dir).map_err(|_| invalid())?;
         session.names = Some(known.into_iter().filter(|(_, v)| v["_acp_removed"] != true).map(|(n, _)| n).collect());
-        session.refresh = load && !session.fresh;
+        session.refresh = load && !session.agent.items.is_empty();
         let shared = session.agent.shared.clone();
         let mut updates = Updates::new(sid.clone(), self.replies.wire.clone());
         if load {

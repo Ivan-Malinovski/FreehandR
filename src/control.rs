@@ -20,6 +20,17 @@ pub(crate) const IMAGES_MAX: usize = 8;
 
 pub(crate) type Outcome = Result<(String, String), TurnError>;
 
+/// CLI turns and rewinds advance the journal without publishing a workbench outcome. A stale
+/// marker must not resurrect its suggestion or report the previous turn's error in the inbox.
+pub(crate) fn outcome(dir: &Path) -> Value {
+    let path = dir.join(".state/workbench.json");
+    let Ok(written) = path.metadata().and_then(|m| m.modified()) else { return Value::Null };
+    if dir.join("log/journal.jsonl").metadata().and_then(|m| m.modified()).is_ok_and(|time| time > written) {
+        return Value::Null;
+    }
+    util::read_json(&path).unwrap_or_default()
+}
+
 pub(crate) fn record_outcome(dir: &Path, result: &Outcome) -> Value {
     let (status, summary) = match result {
         Ok((status, summary)) => (status.as_str(), if status == "replied" { "" } else { summary.as_str() }),
@@ -55,7 +66,6 @@ pub(crate) struct Session {
     pub agent: Agent,
     pub cwd: PathBuf,
     pub snaps: Snapshots,
-    pub fresh: bool,
     pub names: Option<Vec<String>>,
     pub refresh: bool,
     pub titling: crate::background::Titling,
@@ -67,14 +77,15 @@ impl Session {
         agent.log_to_stderr = false;
         agent.steerable = true;
         hooks::attach(&mut agent, cwd);
-        let fresh = !agent.start()? || agent.items.is_empty();
+        agent.start()?;
         let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);
         let snaps = Snapshots::new(dir, work);
-        Ok(Self { agent, cwd: cwd.into(), snaps, fresh, names: None, refresh: false, titling: Default::default() })
+        Ok(Self { agent, cwd: cwd.into(), snaps, names: None, refresh: false, titling: Default::default() })
     }
 
     fn context(&self) -> String {
-        if self.fresh && self.agent.items.is_empty() {
+        // Another process can rewind all the way to an empty transcript while this session stays open.
+        if self.agent.items.is_empty() {
             let project = self.agent.cfg.get("project_instructions") != Some(&Value::Bool(false));
             return match &self.names {
                 Some(names) => session::context_with_servers(&self.cwd, 40000, project, names),
@@ -119,7 +130,6 @@ impl Session {
         );
         self.agent.observer = None;
         if self.agent.submitted {
-            self.fresh = false;
             self.refresh = false;
         }
         if let Ok((status, _)) = &result {

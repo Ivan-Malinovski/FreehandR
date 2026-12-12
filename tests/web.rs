@@ -1186,3 +1186,56 @@ fn a_refused_shutdown_never_starts_a_second_service() {
         assert_eq!(routes, ["/api/ping", "/api/shutdown"]);
     }
 }
+
+#[test]
+fn a_rewind_from_another_window_restores_first_message_context() {
+    let model = serve(vec![responses_text("first reply"), responses_text("fresh reply")]);
+    let app = App::start(Some(&model));
+    let path = format!("/api/sessions/{}", app.create());
+    let message = format!("{path}/message");
+    app.ok(&message, json!({"text":"original request"}));
+    app.wait_idle(&path);
+    let (tmp, _, _, mut cmd) = sandbox();
+    cmd.current_dir(&app.cwd).env("HOME", app.home.parent().unwrap()).env("FREEHAND_HOME", &app.home);
+    let other = App::launch(tmp, app.cwd.clone(), app.home.clone(), cmd);
+    let back = other.ok(&format!("{path}/rewind"), json!({"n":0,"what":"conversation"}));
+    assert_eq!(back["history"], json!([]));
+    assert_eq!(app.get(&path)["state"]["items"], 0);
+    std::fs::write(app.cwd.join("AGENTS.md"), "after the rewind").unwrap();
+    app.ok(&message, json!({"text":"ask anew"}));
+    app.wait_idle(&path);
+    let input = model.requests.lock().unwrap()[1].body["input"].to_string();
+    assert!(!input.contains("original request"));
+    assert!(input.contains("ask anew"));
+    assert_eq!(input.matches("<context>").count(), 1);
+    assert!(input.contains("after the rewind"));
+}
+
+#[test]
+fn a_cli_turn_cannot_reopen_a_previous_workbench_suggestion() {
+    let model = serve(vec![responses_text("browser reply"), responses_text("terminal reply")]);
+    let app = App::start(Some(&model));
+    let sid = app.create();
+    let path = format!("/api/sessions/{sid}");
+    app.ok(&format!("{path}/config"), json!({"key":"next_question","value":true}));
+    app.ok(&format!("{path}/message"), json!({"text":"first"}));
+    let previous = app.wait_idle(&path)["state"]["suggestion_turn"].clone();
+    assert!(previous.is_string());
+    let cli = Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .env_clear()
+        .env("HOME", app.home.parent().unwrap())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("FREEHAND_HOME", &app.home)
+        .current_dir(&app.cwd)
+        .args(["--resume", &sid, "-p", "another message"])
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    let app = app.restart();
+    let current = app.get(&path);
+    assert_eq!(current["state"]["model_calls"], 2);
+    assert!(current["state"]["suggestion_turn"].is_null());
+    let result = app.ok(&format!("{path}/suggestion"), json!({"turn":previous}));
+    assert_eq!(result["status"], "stale");
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+}

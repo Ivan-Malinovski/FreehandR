@@ -276,7 +276,7 @@ impl Conversation {
         if !now {
             let mut session = v.session.take().unwrap();
             session.agent.sync();
-            session.fresh &= session.agent.items.is_empty();
+            v.suggestion = turn_id(&self.dir);
             v.refresh(&session);
             v.session = Some(session);
         }

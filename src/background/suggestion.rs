@@ -19,7 +19,7 @@ pub(crate) fn result(turn: &str, status: &str, text: &str) -> Value {
 }
 
 pub(crate) fn turn_id(dir: &Path) -> Value {
-    let marker = util::read_json(&dir.join(".state/workbench.json")).unwrap_or_default();
+    let marker = control::outcome(dir);
     if matches!(s(&marker, "outcome"), "replied" | "done") {
         marker["turn_id"].clone()
     } else {

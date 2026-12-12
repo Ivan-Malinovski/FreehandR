@@ -67,7 +67,7 @@ fn repair(confirm: bool) -> Result<Value> {
 
 pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value) -> Value {
     let mut row = sidebar::row(info, busy);
-    let ended = util::read_json(&info.path.join(".state/workbench.json")).unwrap_or_default();
+    let ended = crate::control::outcome(&info.path);
     let meta = &info.meta;
     let outcome = s(&ended, "outcome");
     let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
