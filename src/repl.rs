@@ -671,7 +671,7 @@ impl Repl {
             &body,
             parts,
             clear_cancel,
-            Agent::interrupted,
+            Agent::interrupted_with_reply,
             |agent| {
                 for bytes in &m.images {
                     store_image(&agent.h, bytes)?;

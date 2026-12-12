@@ -35,6 +35,18 @@ fn wait(chat: &mut Chat) {
     chat.poll();
 }
 
+fn wait_for_command(chat: &mut Chat) {
+    let start = Instant::now();
+    loop {
+        chat.poll();
+        if chat.conv.entries.iter().any(|e| matches!(e, Entry::Work(w) if w.commands() > 0)) {
+            return;
+        }
+        assert!(chat.busy() && start.elapsed() < Duration::from_secs(20), "command did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn nothing() -> freehand::chat::Notify {
     Arc::new(|| {})
 }
@@ -92,8 +104,7 @@ fn a_message_sent_while_the_model_works_is_delivered_to_it() {
     let fake = serve(vec![responses_call("c1", "sleep 1"), responses_text("Saw both.")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("start", nothing()).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    chat.poll();
+    wait_for_command(&mut chat);
     chat.send("also this", nothing()).unwrap();
     assert_eq!(chat.queued, vec!["also this".to_string()]);
     wait(&mut chat);
@@ -112,7 +123,8 @@ fn stop_ends_the_turn_and_the_conversation_goes_on() {
     let fake = serve(vec![responses_call("c1", "sleep 30"), responses_text("Fine.")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("wait long", nothing()).unwrap();
-    std::thread::sleep(Duration::from_millis(700));
+    wait_for_command(&mut chat);
+    chat.send("never forward this", nothing()).unwrap();
     let t0 = Instant::now();
     chat.stop();
     wait(&mut chat);
@@ -122,9 +134,11 @@ fn stop_ends_the_turn_and_the_conversation_goes_on() {
     assert!(matches!(&w.steps[0], Step::Command { status: Some(s), .. } if s == "stopped" || s.contains("exit")));
     assert!(matches!(e.last(), Some(Entry::Note { text, error: false }) if text.starts_with("Interrupted")));
 
+    assert_eq!(chat.unsent, ["never forward this"]);
     chat.send("never mind", nothing()).unwrap();
     wait(&mut chat);
     assert_eq!(chat.conv.entries.last(), Some(&Entry::Reply("Fine.".into())));
+    assert!(!fake.requests.lock().unwrap()[1].body["input"].to_string().contains("never forward this"));
 }
 
 #[test]
@@ -158,4 +172,62 @@ fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
     assert_eq!(info["cwd"].as_str().unwrap(), workspace.canonicalize().unwrap().to_string_lossy());
     assert_eq!(chat.cwd, workspace.canonicalize().unwrap());
     assert_eq!(info["interactive"], json!(true));
+}
+
+#[test]
+fn messages_after_the_last_model_call_start_the_next_turn_in_order() {
+    let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("one", nothing()).unwrap();
+    let start = Instant::now();
+    while fake.requests.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    chat.send("two", nothing()).unwrap();
+    chat.send("three", nothing()).unwrap();
+    wait(&mut chat);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let items = requests[1].body["input"].as_array().unwrap();
+    assert_eq!(items[items.len() - 2]["content"][0]["text"], "two");
+    assert_eq!(items.last().unwrap()["content"][0]["text"], "three");
+    assert_eq!(chat.conv.entries.last(), Some(&Entry::Reply("second reply".into())));
+}
+
+#[test]
+fn fork_keeps_regular_command_output_and_skips_symbolic_links() {
+    let fake = serve(vec![responses_call("c1", "echo result"), responses_text("done")]);
+    let (work, mut chat) = new_chat(&fake);
+    chat.send("one", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.as_ref().unwrap();
+    std::fs::create_dir_all(dir.join("images")).unwrap();
+    let private = work.path().join("outside");
+    std::fs::write(&private, "unrelated").unwrap();
+    std::os::unix::fs::symlink(&private, dir.join("images/unrelated")).unwrap();
+    let other = freehand::session::fork(dir).unwrap();
+    let branch = Chat::open(&other).unwrap();
+    assert_eq!(untimed(&branch.conv.entries), untimed(&chat.conv.entries));
+    assert!(!other.join("images/unrelated").exists());
+}
+
+#[test]
+fn a_fork_at_a_past_message_uses_the_same_cut_in_the_journal_and_the_transcript() {
+    let fake = serve(vec![responses_text("one"), responses_text("two")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("first", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.clone().unwrap();
+    let kept = freehand::session::transcript_items(&dir);
+    chat.send("second", nothing()).unwrap();
+    wait(&mut chat);
+    let messages = [json!({"text":"first","index":0})];
+    let other = freehand::session::fork_at(&dir, kept.clone(), Some(&messages), Some(1)).unwrap();
+    let branch = Chat::open(&other).unwrap();
+    assert_eq!(branch.conv.last_reply(), Some("one"));
+    assert_eq!(freehand::session::transcript_items(&other), kept);
+    assert_eq!(freehand::util::read_json(&other.join("messages.json")).unwrap(), json!(messages));
+    assert_eq!(Chat::open(&dir).unwrap().conv.last_reply(), Some("two"));
+    assert!(freehand::session::transcript_items(&dir).len() > kept.len());
 }

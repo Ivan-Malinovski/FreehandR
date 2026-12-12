@@ -137,6 +137,9 @@ types the same keys into both and compares the screens. Its docstring says how t
    Commands fold by kind and Ctrl+O shows their output. The footer follows every model response and context edit.
    /status, /usage, /copy and /diff also work while a turn runs. The full-screen /resume picker can rename or
    trash a session, or switch to a different folder. A new session keeps the trust decision and command-line options.
+   An interruption saves the streamed part of a reply under the session lock. The desktop window also returns
+   undelivered messages to the draft on Stop. After a normal reply, remaining messages start the next turn.
+   Branches keep a local copy of regular command output files so replay survives moving the original to trash.
    The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
    A command prefixed with !! stays local. A panic in the program
    is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.

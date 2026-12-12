@@ -264,6 +264,13 @@ impl App {
         let shown = self.current;
         for (i, o) in self.open.iter_mut().enumerate() {
             o.chat.poll();
+            if !o.chat.unsent.is_empty() {
+                let mut back = std::mem::take(&mut o.chat.unsent);
+                if !o.draft.is_empty() {
+                    back.push(std::mem::take(&mut o.draft));
+                }
+                o.draft = back.join("\n\n");
+            }
             if o.was_busy && !o.chat.busy() {
                 ended = true;
                 if i != shown {

@@ -1162,7 +1162,7 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         let to = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &to)?;
-        } else {
+        } else if entry.file_type()?.is_file() {
             std::fs::copy(entry.path(), to)?;
         }
     }
@@ -1171,29 +1171,48 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// A new session in *d*'s folder holding its conversation, titled "… (branch)". *d* is left as it is.
 pub fn fork(d: &Path) -> Result<PathBuf, String> {
-    let items = transcript_items(d);
+    fork_at(d, transcript_items(d), None, None)
+}
+
+/// Fork at a message boundary. Keep the original journal and mark the cut so timeline and transcript agree.
+pub fn fork_at(
+    d: &Path,
+    items: Vec<Value>,
+    messages: Option<&[Value]>,
+    rewind_users: Option<usize>,
+) -> Result<PathBuf, String> {
     let src = info(d).ok_or_else(|| format!("{} is not a session", d.display()))?;
     let cwd = src.cwd().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let new = create(Some(&cwd), src.interactive(), &Map::new(), src.project().is_some()).map_err(|e| e.to_string())?;
     let io = |e: std::io::Error| e.to_string();
-    for name in ["config.json", "prompt.md", "snapshots.json"] {
-        if d.join(name).exists() {
+    let mut meta = src.meta.clone();
+    let ordinary = |name: &str| d.join(name).symlink_metadata().ok();
+    let log = ordinary("log").is_some_and(|m| m.is_dir());
+    std::fs::create_dir_all(new.join("log")).map_err(io)?;
+    for name in ["config.json", "prompt.md", "snapshots.json", "log/journal.jsonl"] {
+        if (log || !name.starts_with("log/")) && ordinary(name).is_some_and(|m| m.is_file()) {
             std::fs::copy(d.join(name), new.join(name)).map_err(io)?;
         }
     }
-    for name in ["images", "snapshots.git"] {
-        if d.join(name).is_dir() {
+    // The journal names the old paths. Replay uses the basename inside the branch's own output directory.
+    for name in ["images", "snapshots.git", "log/outputs"] {
+        if (log || !name.starts_with("log/")) && ordinary(name).is_some_and(|m| m.is_dir()) {
             copy_dir(&d.join(name), &new.join(name)).map_err(io)?;
         }
     }
-    std::fs::create_dir_all(new.join("log")).map_err(io)?;
-    if d.join("log/journal.jsonl").exists() {
-        std::fs::copy(d.join("log/journal.jsonl"), new.join("log/journal.jsonl")).map_err(io)?;
+    if let Some(users) = rewind_users {
+        let turn = meta.get("turn").and_then(Value::as_i64).unwrap_or_default();
+        let event = json!({"ts":util::float(util::round(util::now(),3)),"turn":turn,"kind":"rewind","users":users});
+        util::append_line(&new.join("log/journal.jsonl"), &pyjson::to_string(&event, pyjson::UNICODE)).map_err(io)?;
     }
-    let messages = util::read_json(&d.join("messages.json")).unwrap_or(json!([]));
+    let messages = messages.map(|entries| Value::Array(entries.to_vec())).unwrap_or_else(|| {
+        ordinary("messages.json")
+            .filter(|m| m.is_file())
+            .and_then(|_| util::read_json(&d.join("messages.json")).ok())
+            .unwrap_or(json!([]))
+    });
     util::write_json(&new.join("messages.json"), &messages).map_err(io)?;
     std::fs::create_dir_all(new.join(".state")).map_err(io)?;
-    let mut meta = src.meta.clone();
     meta.insert("status".into(), json!("idle"));
     meta.insert("finish_summary".into(), Value::Null);
     util::write_json(&new.join(".state/meta.json"), &Value::Object(meta)).map_err(io)?;

@@ -140,7 +140,7 @@ impl Repl {
             return self.report("Nothing to fork yet: send a message first.", "dim");
         }
         let before = self.name();
-        let dir = match session::fork(&self.dir) {
+        let dir = match session::fork_at(&self.dir, self.agent.items.clone(), None, None) {
             Ok(dir) => dir,
             Err(e) => return self.report(&e, "err"),
         };

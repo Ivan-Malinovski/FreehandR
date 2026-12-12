@@ -539,6 +539,7 @@ pub struct Agent {
     pub trace: Trace,
     pub request_ends: Vec<usize>,
     pub observer: Option<Observer>,
+    partial: Option<(usize, String)>,
     pub pre_bash_hook: Option<PreBash>,
     pub post_bash_hook: Option<PostBash>,
     pub log_to_stderr: bool,
@@ -599,6 +600,7 @@ pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
 struct CallHooks<'a> {
     trace: &'a mut Trace,
     observer: &'a mut Option<Observer>,
+    partial: &'a mut Option<(usize, String)>,
     req: &'a mut Option<i64>,
     summary: &'a mut String,
     pending: &'a mut Vec<String>,
@@ -621,7 +623,11 @@ impl Hooks for CallHooks<'_> {
         if self.compacting {
             return Ok(());
         }
-        if kind == "response.reasoning_summary_text.delta" {
+        if kind == "response.output_text.delta" {
+            if let Some((_, text)) = self.partial {
+                text.push_str(data["delta"].as_str().unwrap_or_default());
+            }
+        } else if kind == "response.reasoning_summary_text.delta" {
             self.summary.push_str(data.get("delta").and_then(Value::as_str).unwrap_or(""));
         } else if kind == "response.reasoning_summary_part.done" && !self.summary.is_empty() {
             let mut f = Map::new();
@@ -690,6 +696,7 @@ impl Agent {
             trace: Trace::new(&trace_dir(root)),
             request_ends: vec![],
             observer: None,
+            partial: None,
             pre_bash_hook: None,
             post_bash_hook: None,
             log_to_stderr: true,
@@ -734,6 +741,16 @@ impl Agent {
 
     pub fn observe(&mut self, kind: &str, data: Value) {
         if let Some(obs) = self.observer.as_mut() {
+            match kind {
+                "model_call" => self.partial = Some((self.items.len(), String::new())),
+                "retry" | "transport_fallback" => {
+                    if let Some((_, text)) = &mut self.partial {
+                        text.clear();
+                    }
+                }
+                "compaction_start" | "compaction" | "compaction_failed" => self.partial = None,
+                _ => {}
+            }
             obs(kind, &data);
         }
     }
@@ -1179,6 +1196,7 @@ each got an error result. Re-run them if still needed."
                 items,
                 trace,
                 observer,
+                partial,
                 req,
                 summary,
                 pending_summaries,
@@ -1193,6 +1211,7 @@ each got an error result. Re-run them if still needed."
             let mut hooks = CallHooks {
                 trace,
                 observer,
+                partial,
                 req,
                 summary,
                 pending: pending_summaries,
@@ -2089,6 +2108,7 @@ because waiting does not start a server"),
         end: impl FnOnce(T, &mut Agent),
     ) -> Result<(String, String), TurnError> {
         self.submitted = false;
+        self.partial = None;
         let _lock = self.session_lock()?;
         self.sync();
         if clear_cancel {
@@ -2104,6 +2124,7 @@ because waiting does not start a server"),
         if matches!(result, Err(TurnError::Cancelled)) {
             on_cancel(self);
         }
+        self.partial = None;
         if let Some(guard) = guard {
             end(guard, self);
         }
@@ -2135,12 +2156,37 @@ because waiting does not start a server"),
     /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid. `submit`
     /// calls this itself, under the session lock; call it only for a turn that did not go through it.
     pub fn interrupted(&mut self) {
+        self.finish_interrupt(None);
+    }
+
+    /// Keep only the unfinished reply this interface streamed. A completed call already contributed its items.
+    pub fn interrupted_with_reply(&mut self) {
+        let partial = self.partial.take().and_then(|(at, text)| {
+            let text = text.trim();
+            if text.is_empty() || at != self.items.len() {
+                return None;
+            }
+            let item = match self.provider.name() {
+                providers::RESPONSES => json!({"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":text}]}),
+                providers::CHAT => json!({"role":"assistant","content":text}),
+                providers::ANTHROPIC => json!({"role":"assistant","content":[{"type":"text","text":text}]}),
+                _ => return None,
+            };
+            self.journal("assistant", json!({"text":text}));
+            Some(item)
+        });
+        self.finish_interrupt(partial);
+    }
+
+    fn finish_interrupt(&mut self, partial: Option<Value>) {
         for call_id in self.provider.open_calls(&self.items) {
             let r = self.provider.tool_result(&call_id, "[interrupted by the user before this finished]");
             self.items.push(r);
         }
         self.notes.push("[harness] the user interrupted your previous turn.".into());
         self.journal("interrupt", json!({}));
+        self.items.extend(partial);
         self.meta.insert("status".into(), json!("idle"));
         self.reset_cancel();
         let _ = self.save_transcript(true);

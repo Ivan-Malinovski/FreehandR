@@ -24,7 +24,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 enum Msg {
     Event(String, Value),
-    Done(Box<Agent>, Result<(String, String), TurnError>),
+    Done(Box<Agent>, Result<(String, String), TurnError>, String, Notify),
 }
 
 /// Write keys of the agent's config to the session's config.json, so a resumed session keeps them.
@@ -112,6 +112,8 @@ pub struct Chat {
     pub title: String,
     /// Messages queued while the model works, until the runtime delivers them.
     pub queued: Vec<String>,
+    /// Put messages that a stop or error left unsent back in the composer.
+    pub unsent: Vec<String>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
     agent: Option<Agent>,
@@ -142,6 +144,7 @@ impl Chat {
             status: String::new(),
             title: String::new(),
             queued: vec![],
+            unsent: vec![],
             started: None,
             agent: None,
             shared: None,
@@ -188,6 +191,7 @@ impl Chat {
             status,
             title,
             queued: vec![],
+            unsent: vec![],
             started: None,
             shared: Some(agent.shared.clone()),
             agent: Some(agent),
@@ -243,10 +247,12 @@ impl Chat {
         let dir = self.dir.clone().unwrap();
         let mut agent = self.agent.take().ok_or("the session is not open")?;
         let mut body = text.to_string();
+        if agent.sync() {
+            self.fresh = agent.items.is_empty();
+        }
         if self.fresh {
             let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
             body = session::context_block(&self.cwd, 40000, trusted) + &body;
-            self.fresh = false;
         }
         let snapshots = Snapshots::new(
             &dir,
@@ -273,14 +279,15 @@ impl Chat {
             let _ = events.send(Msg::Event(kind.to_string(), data.clone()));
             wake();
         }));
+        agent.reset_cancel();
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let result = agent.submit_guarded(
                 &body,
                 vec![],
-                true,
-                Agent::interrupted,
+                false,
+                Agent::interrupted_with_reply,
                 |a| Checkpoint::begin(a, snapshots, &asked),
                 Checkpoint::finish,
             );
@@ -288,7 +295,7 @@ impl Chat {
                 crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)
             }
             agent.observer = None;
-            let _ = tx.send(Msg::Done(Box::new(agent), result));
+            let _ = tx.send(Msg::Done(Box::new(agent), result, asked, notify.clone()));
             notify();
         });
         Ok(())
@@ -326,7 +333,13 @@ impl Chat {
                     }
                     self.conv.apply(&kind, &data, util::now());
                 }
-                Msg::Done(agent, result) => {
+                Msg::Done(agent, result, asked, notify) => {
+                    let replied = matches!(&result, Ok((st, _)) if st == "replied" || st == "done")
+                        && !agent.shared.is_cancelled();
+                    self.fresh = agent.items.is_empty();
+                    if !agent.submitted {
+                        self.unsent.push(asked);
+                    }
                     self.rx = None;
                     self.started = None;
                     let now = util::now();
@@ -337,11 +350,17 @@ impl Chat {
                         }
                         Err(e) => self.conv.finished("error", &e.to_string(), now),
                     }
-                    // messages the runtime did not deliver before the turn ended are sent as the next turn
+                    // The last call can already have started when more messages arrive.
+                    let pending = agent.shared.take_pending();
                     self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
                     self.agent = Some(*agent);
+                    for (text, _) in pending {
+                        if !replied || self.send(&text, notify.clone()).is_err() {
+                            self.unsent.push(text);
+                        }
+                    }
                 }
             }
         }

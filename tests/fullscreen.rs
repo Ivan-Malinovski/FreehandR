@@ -999,3 +999,38 @@ fn project_command_expands_for_the_model_and_preserves_what_was_typed_in_the_log
     assert!(last_user_text(&calls[0]).ends_with("Hello my friend"));
     assert!(last_user_text(&calls[1]).ends_with("/greet literal"));
 }
+
+#[test]
+fn a_reply_interrupted_in_mid_sentence_is_saved_once_for_the_next_turn() {
+    let (release, wait) = mpsc::channel::<()>();
+    let fake = serve(vec![
+        Reply::Raw(Box::new(move |stream| {
+            let body = sse(&[
+                json!({"type": "response.output_text.delta", "delta": "  This is "}),
+                json!({"type": "response.output_text.delta", "delta": "halfway done.  \n\n"}),
+            ]);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+            let _ = stream.flush();
+            let _ = wait.recv_timeout(WAIT);
+        })),
+        responses_text("next"),
+    ]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("run\r");
+    pty.wait_for("halfway done.", 1);
+    pty.send("\x1b");
+    pty.wait_input("Interrupted", "Ask anything");
+    drop(release);
+    let log = std::fs::read_to_string(pty.session_dir().join("log/journal.jsonl")).unwrap();
+    assert_eq!(log.matches("This is halfway done.").count(), 1);
+    assert!(log.find("halfway").unwrap() < log.find("\"kind\": \"interrupt\"").unwrap());
+    pty.send("next please\r");
+    pty.wait_for("Worked for", 1);
+    let reqs = fake.requests.lock().unwrap();
+    let items = reqs[1].body["input"].as_array().unwrap();
+    let said: Vec<_> = items.iter().filter(|v| v["role"] == "assistant").collect();
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0]["content"][0], json!({"type":"output_text", "text":"This is halfway done."}));
+}
