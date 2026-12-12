@@ -135,6 +135,38 @@ impl ScreenLog {
         self.lock().lines.clone()
     }
 
+    pub(crate) fn mark(&self) -> usize {
+        self.lock().blocks.len()
+    }
+
+    /// Only take back prints belonging to the failed response. Commands typed during the stream stay put.
+    pub(crate) fn discard(&self, prints: &mut Vec<std::ops::Range<usize>>) {
+        let mut log = self.lock();
+        let Some(first) = prints.first().map(|p| p.start) else { return };
+        let start = log.blocks[first].start;
+        for range in prints.drain(..).rev() {
+            log.blocks.drain(range);
+        }
+        log.selection = None;
+        log.redraw(first, start);
+    }
+
+    pub(crate) fn update(&self, index: usize) {
+        let mut log = self.lock();
+        if let Some(start) = log.blocks.get(index).map(|b| b.start) {
+            log.redraw(index, start);
+        }
+    }
+
+    pub fn toggle_commands(&self) -> bool {
+        let mut log = self.lock();
+        log.expanded = !log.expanded;
+        log.offset = 0;
+        log.selection = None;
+        log.redraw(0, 0);
+        log.expanded
+    }
+
     pub fn reflow(&self, width: usize) {
         let mut log = self.lock();
         if log.width != width {

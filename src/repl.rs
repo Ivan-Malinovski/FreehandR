@@ -217,6 +217,7 @@ struct Stage {
     window: Option<f64>,
     /// The share of the window after the last edit, for the footer while the turn runs.
     estimate: Option<f64>,
+    usage: Option<Map<String, Value>>,
 }
 
 /// The stage, and the signal that it closed.
@@ -239,6 +240,11 @@ impl Staging {
     /// plays only moves the bar, and everything waits behind the stage.
     fn hold(&self, kind: &str, data: &Value) -> bool {
         let mut st = self.lock();
+        if kind == "usage" {
+            st.usage = data.as_object().cloned();
+            st.estimate = None;
+            return true;
+        }
         if kind == "transcript_edit" {
             let num = |k: &str| data.get(k).and_then(Value::as_f64);
             let (before, after) = match (st.window, num("tokens_before").filter(|t| *t != 0.0), num("tokens_after_est"))
@@ -856,6 +862,7 @@ struct Turned {
 /// The session as it was when the running turn started, for what is shown and done meanwhile.
 struct Snapshot {
     footer: tui::Footer,
+    cfg: Map<String, Value>,
     meta: Map<String, Value>,
     name: String,
     cwd: PathBuf,
@@ -1016,14 +1023,19 @@ impl Live {
         tui::activity_rows(&doing, now, width)
     }
 
-    /// The footer: of the session between turns, as it was when the turn started during one.
+    /// The last usage reported by the worker, or an estimate if the context has changed since then.
     fn footer(&self) -> tui::Footer {
         match (&self.repl, &self.turn) {
             (Some(repl), _) => render::footer(&repl.agent),
             // after a context edit, the estimate the stage landed on
             (None, Some(t)) => {
-                let estimate = self.stage.lock().estimate;
-                tui::Footer { level: estimate.or(t.was.footer.level), ..t.was.footer.clone() }
+                let stage = self.stage.lock();
+                let footer = stage
+                    .usage
+                    .as_ref()
+                    .map(|m| render::footer_of(&t.was.cfg, m))
+                    .unwrap_or_else(|| t.was.footer.clone());
+                tui::Footer { level: stage.estimate.or(footer.level), ..footer }
             }
             (None, None) => tui::Footer { model: String::new(), level: None, tail: String::new() },
         }
@@ -1132,6 +1144,7 @@ impl Live {
         repl.agent.reset_cancel();
         let was = Snapshot {
             footer: render::footer(&repl.agent),
+            cfg: repl.agent.cfg.clone(),
             meta: repl.agent.meta.clone(),
             name: repl.name(),
             cwd: repl.cwd.clone(),
@@ -1139,7 +1152,11 @@ impl Live {
             trusted: repl.trusted(),
         };
         self.queued.lock().unwrap().open = true;
-        self.stage.lock().estimate = None;
+        {
+            let mut stage = self.stage.lock();
+            stage.usage = None;
+            stage.estimate = None;
+        }
         {
             let mut r = self.renderer.lock().unwrap();
             r.start_turn();

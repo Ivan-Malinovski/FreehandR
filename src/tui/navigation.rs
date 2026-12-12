@@ -43,6 +43,15 @@ impl Input {
     /// Return true if the key was handled here. The main input and any pending interruption stay untouched.
     pub fn navigate(&mut self, key: &Key, log: &ScreenLog, now: Instant) -> bool {
         match key {
+            Key::Expand => {
+                let msg = if log.toggle_commands() {
+                    "Showing every command and its output · ctrl+o to fold"
+                } else {
+                    "Commands folded · ctrl+o to show them"
+                };
+                self.flash(msg, Duration::from_secs(4), now);
+                return true;
+            }
             Key::Mouse(mouse) => {
                 let (row, col) = (mouse.row as usize, mouse.column as usize);
                 match mouse.kind {

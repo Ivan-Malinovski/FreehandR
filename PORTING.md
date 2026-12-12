@@ -105,7 +105,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: the `@` file menu, rewind, a turn's commands folded in the log into one "Running N shell commands…" / "Ran N shell commands" line whose outputs Ctrl+O shows (the port prints each command with the head of its output, as a headless run does), the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
+| The rest of the full-screen TUI: the `@` file menu, rewind, the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
@@ -126,10 +126,9 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 1. The interactive mode draws its screen with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit. It
    follows the shared `mouse` setting for wheel scrolling and drag-to-copy. `/mouse off` restores native selection.
-   PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log. A resize lays out the original prints again. While the model works the footer shows the session as it was
-   when the turn began (after a context edit, the runtime's estimate of the edited context, as in Python), so its
-   context bar does not follow the turn's requests as Python's does, and `/status` and `/usage` go back into the input
-   to run after the turn, as the other commands do; Python runs them during the turn. The `/resume` list and question,
+   PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log. A resize lays out the original prints again.
+   Commands fold by kind and Ctrl+O shows their output. The footer follows every model response and context edit.
+   /status and /usage still wait until the end of a turn. The `/resume` list and question,
    and the trust question that `/new` asks in a folder not yet trusted, take the normal screen for a moment, as before;
    Python shows its `/resume` list on the full screen.
    `!command` runs with the terminal in its normal mode and no "Running" line: Ctrl-C stops it (during a turn, the

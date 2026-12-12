@@ -55,6 +55,7 @@ const NEEDS_ARG: &[&str] = &["/rename"];
 pub enum Key {
     Mouse(event::MouseEvent),
     Find,
+    Expand,
     PageUp,
     PageDown,
     PreviousMessage,
@@ -101,6 +102,7 @@ pub fn key_of(ev: &Event) -> Option<Key> {
             'e' => Key::End,
             'b' => Key::Left,
             'f' => Key::Find,
+            'o' => Key::Expand,
             'p' => Key::Up,
             'n' => Key::Down,
             'h' => Key::Backspace,
@@ -484,7 +486,7 @@ impl Input {
             }
             Key::PageUp | Key::PageDown | Key::PreviousMessage | Key::NextMessage => {}
             Key::Find => self.flash("Search works on the full screen", Duration::from_secs(2), now),
-            Key::Mouse(_) | Key::Esc | Key::Redraw | Key::Tab => {}
+            Key::Expand | Key::Mouse(_) | Key::Esc | Key::Redraw | Key::Tab => {}
         }
         Outcome::Edit
     }
@@ -1438,7 +1440,7 @@ impl Write for LogWriter {
 
 /// The marks Python's log keeps for a copy (where the text starts beside the thread, where a line was wrapped);
 /// never shown.
-fn strip_marks(line: &str) -> String {
+pub(crate) fn strip_marks(line: &str) -> String {
     line.chars().filter(|c| !('\u{2062}'..='\u{2064}').contains(c)).collect()
 }
 

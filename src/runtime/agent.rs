@@ -1611,6 +1611,10 @@ because waiting does not start a server"),
             "latency_s": float(round(latency, 1)),
                 "incomplete": resp.get("incomplete_details").cloned().unwrap_or(Value::Null)})));
         self.journal("model_call", Value::Object(rec));
+        // The worker owns the agent during a turn. Publish the updated counters before the next tool or call.
+        if self.observer.is_some() {
+            self.observe("usage", Value::Object(self.meta.clone()));
+        }
     }
 
     fn compaction_event(&mut self, kind: &str, fields: Value) {

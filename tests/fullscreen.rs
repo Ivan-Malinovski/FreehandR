@@ -556,3 +556,44 @@ fn wheel_paging_and_search_return_to_the_draft_without_sending_it() {
     assert_eq!(p.wait_exit(), 0);
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn control_o_opens_a_group_then_folds_it_back_also_in_the_scrollback() {
+    let fake = serve(vec![
+        responses_call("a", "echo printed-once"),
+        responses_call("b", "pwd"),
+        responses_text("two commands"),
+    ]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("do it\r");
+    p.wait_input("Worked for", "Ask anything");
+    assert!(plain(&p.raw()).contains("Ran 2 shell commands"));
+    p.send("\x0f");
+    p.wait_for("Showing every command", 1);
+    assert!(plain(&p.raw()).contains("│    printed-once"));
+    p.send("\x0f");
+    p.wait_for("Commands folded", 1);
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    let raw = p.raw();
+    let after = plain(raw.rsplit("\x1b[?1049l").next().unwrap());
+    assert!(after.contains("Ran 2 shell commands") && !after.contains("printed-once"), "{after}");
+}
+
+#[test]
+fn the_footer_shows_current_usage_before_a_turn_ends() {
+    let (last, release) = held("ok");
+    let fake = serve(vec![responses_call("c1", "true"), last]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("hello\r");
+    wait_until(|| fake.requests.lock().unwrap().len() == 2, "second call", &p);
+    p.wait_for("Thinking", 1);
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(plain(&p.raw()).contains("context ━"), "context usage missing while waiting for the reply");
+    release.send(()).unwrap();
+    p.wait_input("Worked for", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+}

@@ -1,8 +1,9 @@
 //! What a person sees of a running agent: a plain terminal renderer (stdout or stderr) and the `-p --json` events.
 //!
-//! The Python Freehand draws a full-screen interface with rich and prompt_toolkit. This port prints a simple, linear
-//! log of the same events: the reply as it streams, reasoning titles, each command with the head of its output, retries
-//! and context edits.
+//! The terminal log retains layouts for resizing, search, copying, command folding and retries. Pipes get a
+//! single pass over the same events.
+
+mod commands;
 
 use crate::markdown;
 use crate::pyjson;
@@ -168,7 +169,7 @@ pub fn footer(agent: &Agent) -> crate::tui::Footer {
     footer
 }
 
-fn footer_of(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> crate::tui::Footer {
+pub(crate) fn footer_of(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> crate::tui::Footer {
     let get = |k: &str| py(cfg.get(k).unwrap_or(&Value::Null));
     let window = cfg.get("context_window").and_then(Value::as_f64).filter(|w| *w != 0.0);
     let used = meta.get("last_context_tokens").and_then(Value::as_f64).filter(|u| *u != 0.0);
@@ -430,6 +431,9 @@ pub struct Renderer {
     color: bool,
     /// The full screen keeps a layout for each print. A pipe and the plain terminal render once.
     log: Option<Arc<crate::tui::ScreenLog>>,
+    group: Option<commands::Group>,
+    attempt: Vec<std::ops::Range<usize>>,
+    chars_before_call: usize,
     /// The width to lay text out for; None asks the terminal.
     pub width: Option<usize>,
     /// The interactive session, which leaves reasoning out unless `thinking` is "full".
@@ -488,6 +492,9 @@ impl Renderer {
             out,
             color,
             log: None,
+            group: None,
+            attempt: vec![],
+            chars_before_call: 0,
             width: None,
             live: false,
             activity: false,
@@ -685,6 +692,11 @@ impl Renderer {
 
     fn print(&mut self, lines: &[Line]) {
         self.spinner.stop();
+        if self.log.is_some() {
+            let fixed = lines.to_vec();
+            self.layout(false, move |_, _| fixed.clone());
+            return;
+        }
         for l in lines {
             let t = Self::draw(l, self.color);
             let _ = writeln!(self.out, "{t}");
@@ -754,6 +766,7 @@ impl Renderer {
 
     /// A block of the reply: the first beside a branch off the thread, the later ones under the thread, a line apart.
     pub fn reply(&mut self, text: &str) {
+        let before = self.log.as_ref().map(|log| log.mark());
         let rest = vec![seg(format!("{PIPE}  "), "rule")];
         let mark = if self.in_reply {
             self.print(&[vec![seg(PIPE, "rule")]]);
@@ -769,6 +782,25 @@ impl Renderer {
         self.layout(false, move |width, _| {
             gutter(width, &mark, Some(&rest), |w| markdown::render_for(&text, w, marked))
         });
+        if let (Some(log), Some(first)) = (&self.log, before) {
+            self.attempt.push(first..log.mark());
+        }
+    }
+
+    /// A retry streams the reply from its beginning, including any complete paragraphs already laid out.
+    fn discard_attempt(&mut self) {
+        if let Some(log) = &self.log {
+            log.discard(&mut self.attempt);
+            self.stream_chars = self.chars_before_call;
+            self.in_reply = false;
+            self.streamed = false;
+        }
+        self.open = false;
+        self.fence = false;
+        self.partial.clear();
+        self.md.clear();
+        self.summary.clear();
+        self.title = None;
     }
 
     /// Streamed reply text is taken a line at a time, as each line completes.
@@ -802,6 +834,10 @@ impl Renderer {
 
     /// A new item: the line between it and the last one, which inside a turn is the thread.
     fn gap(&mut self, kind: &str) {
+        // An aside printed while bash runs must leave its mutable line in place for the result.
+        if !self.group.as_ref().is_some_and(commands::Group::running) {
+            self.group = None;
+        }
         if kind != "reply" {
             self.in_reply = false;
         }
@@ -879,6 +915,10 @@ impl Renderer {
     /// The command under way is over without a `tool_end`: a stop cancels it, and the agent leaves the call there.
     /// Python's `Renderer.interrupted` keeps it, so its activity line says "Running" through the next turn.
     fn forget_command(&mut self) {
+        if let (Some(log), Some(g)) = (&self.log, &self.group) {
+            g.end(log, None);
+        }
+        self.group = None;
         if self.tool.take().is_some() {
             (self.tool_file, self.tail) = (None, (None, vec![]));
             (self.phase, self.phase_t0) = ("thinking", crate::util::now());
@@ -998,6 +1038,8 @@ impl Renderer {
         match kind {
             "model_call" => {
                 self.settle();
+                self.attempt.clear();
+                self.chars_before_call = self.stream_chars;
                 self.in_reply = false;
                 self.streamed = false;
                 (self.retrying, self.heard) = (None, false);
@@ -1041,11 +1083,21 @@ impl Renderer {
             }
             "tool_start" => {
                 self.settle();
+                self.close_line();
                 self.tool_file = data.get("output").and_then(Value::as_str).map(String::from);
                 self.tail = (None, vec![]);
                 self.tool = Some((data.get("name").map(py).unwrap_or_default(), data["args"].clone()));
                 (self.phase, self.phase_t0) = ("tool", crate::util::now());
                 let args = &data["args"];
+                if self.log.is_some() && data["name"] == "bash" {
+                    if self.group.is_none() {
+                        self.gap("tool");
+                    }
+                    if let Some(log) = &self.log {
+                        self.group.get_or_insert_with(Default::default).add(log, args, self.tool_file.clone());
+                    }
+                    return;
+                }
                 let desc = args.get("description").and_then(Value::as_str).unwrap_or("");
                 let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
                 if !desc.is_empty() {
@@ -1065,6 +1117,12 @@ impl Renderer {
                 (self.tool, self.tool_file, self.heard) = (None, None, true);
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
+                if let (Some(log), Some(g)) = (&self.log, &self.group) {
+                    if data["name"] == "bash" {
+                        g.end(log, Some(result));
+                        return;
+                    }
+                }
                 let lines: Vec<&str> = result.lines().collect();
                 let (body, tail) = match lines.split_last() {
                     Some((last, rest)) if last.starts_with('[') => (rest.to_vec(), Some(*last)),
@@ -1085,15 +1143,10 @@ impl Renderer {
                 }
             }
             "retry" if self.activity => {
-                // the activity line says why and counts down; the call streams the whole reply again, and what was
-                // cut off stays in the log, which cannot take it back
                 self.retried(data, false);
                 let streamed = self.open || !self.partial.is_empty() || !self.md.is_empty();
-                (self.open, self.fence) = (false, false);
-                self.partial.clear();
-                self.md.clear();
-                self.summary.clear();
-                if streamed {
+                self.discard_attempt();
+                if streamed && self.log.is_none() {
                     self.notice("The reply was cut off; it starts again below.", "dim");
                 }
                 self.spinner.start("thinking");
@@ -1107,6 +1160,7 @@ impl Renderer {
                 self.spinner.start("thinking");
             }
             "transport_fallback" => {
+                self.discard_attempt();
                 let detail = data.get("detail").cloned().unwrap_or_else(|| json!(""));
                 self.retried(&json!({"reason": data.get("message"), "detail": detail, "wait_s": 0}), true);
                 self.spinner.start("thinking");
