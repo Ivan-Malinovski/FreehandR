@@ -172,7 +172,8 @@ SCENARIOS: dict[str, dict] = {
     "shell": dict(size=(112, 25), key=True, replies=[], steps=[
         ("wait", r"Ask anything"), ("type", "!echo hello"), ("shot", "typed"),
         ("key", "Enter"), ("wait", r"will see this output"), ("shot", "shared"),
-        ("type", "!!echo private; exit 3"), ("key", "Enter"), ("wait", r"exit 3"), ("shot", "private"),
+        ("type", "!!echo private; exit 3"), ("key", "Enter"),
+        ("wait", r"(?m)^ +exit 3$"), ("wait", r"Ask anything"), ("shot", "private"),
         ("type", "!echo running; while [ ! -e go ]; do sleep 0.05; done"), ("key", "Enter"),
         ("wait", r"esc to stop waiting"), ("shot", "working"), ("key", "Escape"),
         ("wait", r"stopped: echo"), ("shot", "stopped"), ("key", "C-d"), ("exit", "exit"),
@@ -185,8 +186,9 @@ SCENARIOS: dict[str, dict] = {
         ("key", "C-d"), ("exit", "exit"),
     ]),
     "paste": dict(size=(90, 23), key=True, replies=[[say("Got it.")]], images=["one image.png"], steps=[
-        ("wait", r"Ask anything"), ("type", "inspect "), ("paste", "one image.png"), ("shot", "image"),
-        ("paste", "many lines\n"*23), ("type", "please"), ("shot", "long"),
+        ("wait", r"Ask anything"), ("type", "inspect "), ("paste", "one image.png"),
+        ("wait", r"inspect \[Image #1\]"), ("shot", "image"),
+        ("paste", "many lines\n"*23), ("type", "please"), ("wait", r"\+23 lines\] please"), ("shot", "long"),
         ("key", "Enter"), ("wait", r"Worked for"), ("shot", "replied"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
@@ -345,7 +347,7 @@ class Pane:
         state = self.show(STATE) + ("" if still else ", still changing")
         return f"{text}[{state}]\n", mask(self.screen(history, ansi=True))
 
-    def settle(self, mask, seconds: float = 4.0, still: float = 0.5) -> tuple[str, bool]:
+    def settle(self, mask, seconds: float = WAIT_S, still: float = 0.5) -> tuple[str, bool]:
         end, last, since = time.monotonic() + seconds, None, time.monotonic()
         while time.monotonic() < end:
             now = mask(self.screen())
@@ -479,6 +481,9 @@ def main() -> int:
                 for side, r in runs.items():
                     if shot in r.shots:
                         text, ansi = r.shots[shot]
+                        if text.endswith(", still changing]\n"):
+                            print(f"  {shot:<12} {side} never settled")
+                            failed += 1
                         (folder / f"{shot}.{side}.txt").write_text(text)
                         (folder / f"{shot}.{side}.ansi").write_text(ansi)
                         texts[side] = text
