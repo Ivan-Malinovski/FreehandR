@@ -36,7 +36,7 @@ url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
 eframe = { version = "0.38", optional = true }
 egui_extras = { version = "0.38", optional = true, default-features = false, features = ["svg"] }
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rfd = { version = "0.18", optional = true }
 
 tempfile = "3.10"

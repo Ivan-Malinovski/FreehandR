@@ -91,13 +91,20 @@ fn py(v: &Value) -> String {
 
 /// What a compaction did, in tokens; it says so when it was the fallback for a context that no longer fit.
 pub fn compaction_note(data: &Value) -> String {
-    let tokens = |k: &str| kfmt(data.get(k).and_then(Value::as_f64).unwrap_or(0.0));
+    if let Some(why) = data.get("error").filter(|e| crate::util::truthy(Some(e))) {
+        return format!("Context compaction skipped: {}", py(why));
+    }
+    let tokens = |k: &str| crate::util::commas(data.get(k).and_then(Value::as_u64).unwrap_or_default());
     let head = if crate::util::truthy(data.get("fallback")) {
-        "The context was nearly full and was compacted as a fallback"
+        "Context nearly full, compacted as a fallback"
     } else {
-        "The context was compacted"
+        "Context compacted"
     };
-    format!("{head}: {} → ≈{} tokens", tokens("tokens_before"), tokens("estimated_tokens_after"))
+    format!(
+        "{head}: {} → ~{} tokens; original transcript archived",
+        tokens("tokens_before"),
+        tokens("estimated_tokens_after")
+    )
 }
 
 /// The images a model put into its context to view them: "2 images · 1400×954, 1400×954".
@@ -1222,7 +1229,7 @@ impl Renderer {
                 self.spinner.start("thinking");
             }
             "compaction_failed" => {
-                let t = format!(" ! The context was not compacted: {}", data.get("error").map(py).unwrap_or_default());
+                let t = format!(" ! {}", compaction_note(data));
                 self.warn(&t);
                 self.spinner.start("thinking");
             }
@@ -1559,11 +1566,12 @@ mod tests {
             "10 → 4 items · -1 image"
         );
         let mut data = json!({"tokens_before": 48200, "estimated_tokens_after": 9640, "fallback": false});
-        assert_eq!(compaction_note(&data), "The context was compacted: 48.2K → ≈9.6K tokens");
+        assert_eq!(compaction_note(&data), "Context compacted: 48,200 → ~9,640 tokens; original transcript archived");
+        assert_eq!(compaction_note(&json!({"error":"failed"})), "Context compaction skipped: failed");
         data["fallback"] = json!(true);
         assert_eq!(
             compaction_note(&data),
-            "The context was nearly full and was compacted as a fallback: 48.2K → ≈9.6K tokens"
+            "Context nearly full, compacted as a fallback: 48,200 → ~9,640 tokens; original transcript archived"
         );
         assert_eq!(viewed_note(&[json!({"w": 1400, "h": 954}), json!({"kb": 12})]), "2 images · 1400×954, 12 KB");
     }

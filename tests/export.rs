@@ -116,3 +116,74 @@ fn output_of_multiline_commands_follows_a_copied_session_but_never_links() {
     std::os::unix::fs::symlink(d.join("secret"), dest).unwrap();
     assert_eq!(bash_output(d, &item), "");
 }
+
+#[test]
+fn cli_exports_a_self_contained_page_with_escaped_text_local_images_and_command_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("sessions/example");
+    for subdir in ["log/outputs", "images", ".state"] {
+        fs::create_dir_all(d.join(subdir)).unwrap();
+    }
+    let put = |name: &str, value: Value| {
+        util::write_json(&d.join(name), &value).unwrap();
+    };
+    put("session.json", json!({"id":"example","title":"A <session>","created":"2026-12-10T10:30:10","cwd":"/work"}));
+    put("config.json", json!({"model":"demo","reasoning_effort":"low"}));
+    put(".state/meta.json", json!({"model_calls":2,"input_tokens":1500,"cached_tokens":750,"cost_usd":0.125}));
+    fs::write(d.join("images/001.png"), b"\x89PNG\r\n\x1a\nexample").unwrap();
+    let other = tmp.path().join("outside.png");
+    fs::write(&other, b"\x89PNG\r\n\x1a\nother").unwrap();
+    std::os::unix::fs::symlink(&other, d.join("images/002.png")).unwrap();
+    fs::write(d.join("log/outputs/hello"), "$ echo hello\nhello <world>\n").unwrap();
+    record(
+        &d,
+        &[
+            json!({"kind":"user","text":"<context>private</context>\n\nwhat is <here>?","images":2}),
+            json!({"kind":"tool_call","tool":"bash","args":r#"{"command":"echo hello"}"#}),
+            json!({"kind":"tool_result","tool":"bash","exit_code":0,"duration_s":0.3,
+                "output":"/old/log/outputs/hello"}),
+            json!({"kind":"tool_call","tool":"apply_patch",
+                "args":r#"{"patch":"*** Update File: /work/README\n+<tag>"}"#}),
+            json!({"kind":"tool_result","tool":"apply_patch","ok":true}),
+            json!({"kind":"assistant","text":"All **good**. <script>alert(2)</script> [x](javascript:alert)"}),
+            json!({"kind":"interrupt"}),
+        ],
+    );
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .args(["sessions", "export", "exam"])
+            .args(args)
+            .env_clear()
+            .env("FREEHAND_HOME", tmp.path())
+            .env("HOME", tmp.path())
+            .current_dir(tmp.path())
+            .output()
+            .unwrap()
+    };
+    let res = cli(&["--html"]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let page = String::from_utf8(res.stdout).unwrap();
+    assert!(page.starts_with("<!doctype html>"));
+    for expected in [
+        "A &lt;session&gt;",
+        "what is &lt;here&gt;?",
+        "<strong>good</strong>",
+        r#"<pre class="out">hello &lt;world&gt;</pre>"#,
+        "exit 0 · 0.3s",
+        r#"<span class="arg">README</span>"#,
+        "+&lt;tag&gt;",
+        "1,500",
+        "50%",
+        "Interrupted",
+        "Model calls",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+    assert_eq!(page.matches("data:image/png;base64,").count(), 1);
+    assert!(!page.contains("<script>") && !page.contains("href=\"javascript:") && !page.contains("private"));
+    assert!(cli(&["-o", "example.HTM"]).status.success());
+    let saved = fs::read_to_string(tmp.path().join("example.HTM")).unwrap();
+    assert_eq!(page.split("<footer>").next(), saved.split("<footer>").next());
+    let md = cli(&[]);
+    assert!(md.status.success() && !md.stdout.starts_with(b"<!doctype"));
+}

@@ -1,6 +1,8 @@
 //! Replay a session from the journal, even after the model has shortened its own transcript.
+mod html;
 use crate::util::{self, s, truthy};
 use crate::{pyjson, session};
+pub use html::{export_html, stored_images};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;

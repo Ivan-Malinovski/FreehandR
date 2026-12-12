@@ -32,7 +32,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
     ("/context", "open the model's editable transcript in $EDITOR"),
     ("/thinking", "show the model's reasoning summaries (full) or leave them out"),
-    ("/export", "save this session as Markdown (/export notes.md)"),
+    ("/export", "save this session as a web page (or Markdown: /export notes.md)"),
     ("/new", "start a new session in this directory"),
     ("/resume", "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)"),
     ("/rename", "give this session a title"),
@@ -808,13 +808,28 @@ impl Repl {
             "/undo" => self.undo(),
             "/context" => self.edit_context(),
             "/export" => {
+                let home = crate::util::home_dir();
                 let target = if arg.is_empty() {
-                    self.cwd.join(format!("{}.md", self.dir.file_name().unwrap().to_string_lossy()))
+                    self.cwd.join(format!("freehand-{}.html", self.name()))
+                } else if let Some(path) = arg.strip_prefix("~/") {
+                    home.join(path)
                 } else {
                     self.cwd.join(arg)
                 };
-                match std::fs::write(&target, session::export_markdown(&self.dir, 60)) {
-                    Ok(()) => self.say(&format!("Exported to {}", target.display())),
+                let md = target
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
+                let text =
+                    if md { session::export_markdown(&self.dir, 60) } else { crate::export::export_html(&self.dir) };
+                match std::fs::write(&target, text) {
+                    Ok(()) => {
+                        let shown = if arg.is_empty() || arg.starts_with(['/', '~']) {
+                            tui::short_place(&target.to_string_lossy(), home.to_str(), 0)
+                        } else {
+                            arg.to_string()
+                        };
+                        self.report(&format!("Saved {shown}"), "");
+                    }
                     Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
                 }
             }

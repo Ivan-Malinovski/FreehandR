@@ -1083,3 +1083,23 @@ fn vim_mode_edits_before_submitting_and_the_choice_is_saved() {
     assert_eq!(calls.len(), 1);
     assert!(last_user_text(&calls[0]).ends_with("llo world!"));
 }
+
+#[test]
+fn session_export_defaults_to_html_and_honors_a_markdown_extension() {
+    let fake = serve(vec![responses_text("All **done**.")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("export this\r");
+    p.wait_input("Worked for", "Ask anything");
+    p.send("/export\r");
+    p.wait_for(".html", 1);
+    let name = p.session_dir().file_name().unwrap().to_string_lossy().into_owned();
+    let html = p.work.join(format!("freehand-{name}.html"));
+    wait_until(|| html.exists(), "exported HTML", &p);
+    assert!(std::fs::read_to_string(html).unwrap().contains("All <strong>done</strong>."));
+    p.send("/export notes.MARKDOWN\r");
+    p.wait_for("Saved notes.MARKDOWN", 1);
+    let md = std::fs::read_to_string(p.work.join("notes.MARKDOWN")).unwrap();
+    assert!(md.contains("All **done**."));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}

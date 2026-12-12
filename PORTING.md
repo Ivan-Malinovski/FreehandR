@@ -78,7 +78,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/modelmetadata.py`, `model-metadata.json` | [catalog](src/modelmetadata.rs), [bundled data](assets/model-metadata.json), [discovery](src/models.rs), [picker](src/repl/models.rs) |
 | `src/freehand/hooks.py`, `usercommands.py` | [lifecycle hooks](src/hooks.rs), [slash commands](src/usercommands.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
-| `src/freehand/export.py` (timeline), `ui.py` (replay and recovery) | [src/export.rs](src/export.rs), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
+| `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
@@ -106,6 +106,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
+| Self-contained HTML session export, Markdown export | /export defaults to HTML, the CLI uses --html or an .html or .htm filename. Inline images are limited to 8 MB each. |
 | Terminal palettes, OSC 11 background detection, saved context bar, grouped /help and /skills, Vim input | [theme](src/theme.rs), [appearance](src/tui/appearance.rs), [normal mode](src/tui/vim.rs) |
 | Project file and folder completion, dragged or typed image paths, Ctrl-V image paste, long paste placeholders, shared per-folder history, private shell commands (`!!`) | ported |
 | Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
@@ -122,7 +123,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
-| HTML export | `export.py`, `html_preview.py` | Markdown export is ported |
+| Isolated HTML file preview | `html_preview.py` | The browser file viewer is separate from HTML export |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
 | Responses over WebSocket | `runtime/wsclient.py` | HTTP streaming only |
@@ -139,6 +140,8 @@ types the same keys into both and compares the screens. Its docstring says how t
    trash a session, or switch to a different folder. A new session keeps the trust decision and command-line options.
    An interruption saves the streamed part of a reply under the session lock. The desktop window also returns
    undelivered messages to the draft on Stop. After a normal reply, remaining messages start the next turn.
+   HTML export renders CommonMark with tables and strikethrough. It escapes literal HTML and omits images
+   reached through symbolic links or viewed outside the project.
    Branches keep a local copy of regular command output files so replay survives moving the original to trash.
    /theme auto queries the terminal on entry, resize and explicit refresh. The port does not subscribe to
    mode 2031 appearance notifications. Vim input supports normal and insert modes, counts, named registers,

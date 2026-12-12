@@ -155,6 +155,9 @@ pub enum Cmd {
         /// export: write to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// export: a self-contained web page instead of Markdown
+        #[arg(long)]
+        html: bool,
         /// rm: do not ask
         #[arg(short, long)]
         yes: bool,
@@ -279,7 +282,9 @@ pub fn main(argv: Vec<String>) -> i32 {
                     cmd_models(provider)
                 }
             }
-            Cmd::Sessions { action, id, all, limit, output, yes } => cmd_sessions(&action, id, all, limit, output, yes),
+            Cmd::Sessions { action, id, all, limit, output, html, yes } => {
+                cmd_sessions(&action, id, all, limit, output, html, yes)
+            }
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
             Cmd::Skills => cmd_skills(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
@@ -1079,14 +1084,27 @@ fn cmd_app(resume: Option<&str>, cont: bool) -> i32 {
 
 // ---- sessions ----------------------------------------------------------------------------------- //
 
-fn cmd_sessions(action: &str, id: Option<String>, all: bool, limit: usize, output: Option<PathBuf>, yes: bool) -> i32 {
+fn cmd_sessions(
+    action: &str,
+    id: Option<String>,
+    all: bool,
+    limit: usize,
+    output: Option<PathBuf>,
+    html: bool,
+    yes: bool,
+) -> i32 {
     if action == "rm" || action == "export" {
         let Some(d) = id.as_deref().and_then(session::find) else {
             eprintln!("No single session matches '{}' (see `freehand sessions`).", id.unwrap_or_default());
             return 1;
         };
         if action == "export" {
-            let text = session::export_markdown(&d, 60);
+            let html = html
+                || output
+                    .as_ref()
+                    .and_then(|o| o.extension())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+            let text = if html { crate::export::export_html(&d) } else { session::export_markdown(&d, 60) };
             match output {
                 Some(o) => {
                     if let Err(e) = std::fs::write(&o, text) {
