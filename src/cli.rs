@@ -9,7 +9,6 @@ pub(crate) mod workbench;
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::calltrace;
-use crate::runtime::http;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
 use crate::runtime::{agent::Shared, auth, copilot};
 use crate::session;
@@ -1117,78 +1116,12 @@ fn cmd_status() -> i32 {
     }
 }
 
-/// A service's model list: (slug, display name, context window), cached in models.json.
+/// Explicit metadata refresh for provider checks. Plain discovery keeps the list in memory.
 pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, String, Option<i64>)>, String> {
     if name == COPILOT {
-        return copilot::models();
+        return copilot::models().map_err(|e| crate::models::discovery_error(&e));
     }
-    let timeout = Duration::from_secs(5);
-    let int = |m: &Value, keys: &[&str]| keys.iter().find_map(|k| m.get(*k).and_then(Value::as_i64));
-    let models: Vec<(String, String, Option<i64>)> = if name == ANTHROPIC {
-        let url = format!("{}/v1/models?limit=1000", base.trim_end_matches('/'));
-        let mut headers = vec![("anthropic-version", providers::anthropic::API_VERSION)];
-        if !token.is_empty() {
-            headers.push(("x-api-key", token));
-        }
-        let data = http::get_json_with(&url, &headers, timeout).map_err(|e| format!("{e:?}"))?;
-        data.get("data")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| {
-                        let id = m.get("id").and_then(Value::as_str)?.to_string();
-                        let n = m.get("display_name").and_then(Value::as_str).unwrap_or(&id).to_string();
-                        Some((id, n, int(m, &["max_input_tokens"])))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        let signed = Some(token).filter(|t| !t.is_empty());
-        let data =
-            http::get_json(&format!("{}/models", base.trim_end_matches('/')), signed, timeout).map_err(
-                |e| match e {
-                    http::HttpError::Status { status, body } => {
-                        format!("HTTP {status}: {}", agent::error_detail(&body))
-                    }
-                    other => format!("{other:?}"),
-                },
-            )?;
-        if let Some(list) = data.get("models").and_then(Value::as_array) {
-            list.iter()
-                .filter(|m| m.get("visibility").and_then(Value::as_str).unwrap_or("list") == "list")
-                .filter_map(|m| {
-                    let slug = m.get("slug").and_then(Value::as_str)?.to_string();
-                    let n = m.get("display_name").and_then(Value::as_str).unwrap_or(&slug).to_string();
-                    Some((slug, n, int(m, &["context_window"])))
-                })
-                .collect()
-        } else {
-            data.get("data")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| {
-                            let id = m.get("id").and_then(Value::as_str)?.to_string();
-                            let n = m
-                                .get("name")
-                                .or_else(|| m.get("display_name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(&id)
-                                .to_string();
-                            let w = int(m, &["context_window", "context_length", "max_model_len", "input_token_limit"])
-                                .or_else(|| {
-                                    m.get("top_provider").and_then(|t| t.get("context_length")).and_then(Value::as_i64)
-                                });
-                            Some((id, n, w))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-    };
-    let _ = session::remember_models(&models);
-    Ok(models)
+    crate::models::query(name, token, base, true).map_err(|e| e.message)
 }
 
 /// The models of the provider new sessions use (or --provider), with whatever credential a session would.
@@ -1207,9 +1140,12 @@ fn cmd_sync(url: Option<&str>) -> i32 {
 fn cmd_models(provider: Option<String>) -> i32 {
     let settings = session::load_settings();
     let gw = if provider.is_some() { None } else { session::gateway() };
-    let name = provider
-        .clone()
-        .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_string))
+    // A gateway lists all model families through its OpenAI-compatible route, even for an Anthropic session.
+    let name = gw
+        .as_ref()
+        .map(|_| RESPONSES.into())
+        .or(provider)
+        .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| RESPONSES.into());
     if name == COPILOT {
         return match copilot::models() {
@@ -1229,36 +1165,41 @@ fn cmd_models(provider: Option<String>) -> i32 {
     let mine = settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name;
     let pick = |k: &str| -> Option<String> {
         gw.as_ref()
-            .and_then(|g| g.get(k))
-            .or_else(|| if mine { settings.get(k) } else { None })
+            .or_else(|| mine.then_some(&settings))
+            .and_then(|cfg| cfg.get(k))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    if gw.is_none() && mine && pick("auth").as_deref() == Some("google") {
+    let auth_mode = pick("auth").unwrap_or_else(|| "auto".into());
+    if gw.is_none() && mine && auth_mode == "google" {
         eprintln!("{}", crate::models::vertex_guidance());
         return 1;
     }
     let base = pick("api_base").unwrap_or_else(|| default_base.to_string());
-    let signs = json!({"api_base": base, "api_key_env": pick("api_key_env")});
-    let env = providers::key_env(signs.as_object().unwrap(), &name).unwrap_or_default();
+    let signs = json!({"provider":name, "api_base":base, "api_key_env":pick("api_key_env"), "auth":auth_mode});
+    let env = if gw.is_some() { pick("api_key_env") } else { providers::key_env(signs.as_object().unwrap(), &name) }
+        .unwrap_or_default();
     if base.is_empty() {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;
     }
     let official = base.trim_end_matches('/') == default_base.trim_end_matches('/');
-    let token = if name == RESPONSES && gw.is_none() && official && auth::Store::default().has_login() {
+    let plan = gw.is_none() && official && agent::plan_signs(signs.as_object().unwrap());
+    let token = if auth_mode == "none" {
+        String::new()
+    } else if plan {
         match auth::Store::default().access_token(false) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("{e:?}");
+                eprintln!("{}", crate::models::sign_in_failure(e).message);
                 return 1;
             }
         }
     } else {
         match providers::api_key(&env) {
             Some(k) => k,
-            None if base.trim_end_matches('/') == default_base.trim_end_matches('/') => {
+            None if gw.is_none() && official => {
                 let mut cfg = Map::new();
                 cfg.insert("provider".into(), json!(name));
                 eprintln!("{}", session::credentials_problem(&cfg).unwrap_or_else(|| format!("Set {env}.")));
@@ -1267,7 +1208,7 @@ fn cmd_models(provider: Option<String>) -> i32 {
             None => String::new(),
         }
     };
-    match fetch_models(&name, &token, &base) {
+    match crate::models::query(&name, &token, &base, plan || name == ANTHROPIC) {
         Ok(models) => {
             for (slug, n, _) in models {
                 if n == slug {
@@ -1279,7 +1220,7 @@ fn cmd_models(provider: Option<String>) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("Could not list the models at {base}: {e}");
+            eprintln!("{}", e.message);
             1
         }
     }

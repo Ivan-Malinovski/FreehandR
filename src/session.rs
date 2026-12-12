@@ -758,18 +758,29 @@ pub fn models_cache() -> Map<String, Value> {
     util::read_json(&auth::home().join("models.json")).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// Fetch the model list with its context windows and cache it in $FREEHAND_HOME/models.json.
+/// Cache model display names and context windows alongside the rest of the shared catalog.
 pub fn remember_models(models: &[(String, String, Option<i64>)]) -> std::io::Result<()> {
+    let rows = models
+        .iter()
+        .map(|(slug, name, window)| json!({"slug":slug, "display_name":name, "context_window":window}))
+        .collect::<Vec<_>>();
+    remember_metadata(&rows)
+}
+
+/// Import only service metadata fields. Keep previously synced capabilities, pricing and effort choices.
+pub(crate) fn remember_metadata(models: &[Value]) -> std::io::Result<()> {
     let _lock = settings_lock()?;
     let previous = models_cache();
     let mut known = previous.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
-    for (slug, name, window) in models {
+    for row in models {
+        let Some(slug) = row.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
         let mut entry = known.get(slug).and_then(Value::as_object).cloned().unwrap_or_default();
-        entry.insert("display_name".into(), json!(name));
-        if let Some(w) = window {
-            entry.insert("context_window".into(), json!(w));
+        for field in ["display_name", "context_window", "visibility", "input_modalities"] {
+            if let Some(value) = row.get(field).filter(|v| !v.is_null()) {
+                entry.insert(field.into(), value.clone());
+            }
         }
-        known.insert(slug.clone(), Value::Object(entry));
+        known.insert(slug.into(), Value::Object(entry));
     }
     let mut cache = Map::new();
     cache.insert("fetched".into(), util::float(util::now()));

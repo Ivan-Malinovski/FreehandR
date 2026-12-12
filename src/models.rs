@@ -1,6 +1,6 @@
 //! Model lists follow the session's connection even if another one is now active.
-use crate::runtime::{agent, auth, providers};
-use crate::{cli, pyjson, session, util};
+use crate::runtime::{agent, auth, http, providers};
+use crate::{pyjson, session, util};
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
@@ -36,7 +36,12 @@ pub fn scope(cfg: &Config) -> String {
 
 /// Do not pass third-party response bodies through to a picker or the browser.
 pub fn discovery_error(error: &str) -> String {
-    discovery_failure(error).message
+    let status = error
+        .strip_prefix("HTTP ")
+        .or_else(|| error.strip_prefix("Status { status: "))
+        .and_then(|n| n.get(..3))
+        .and_then(|n| n.parse::<u16>().ok());
+    service_failure(status, error.contains("Timeout")).message
 }
 
 #[derive(Clone, Debug)]
@@ -51,12 +56,7 @@ impl DiscoveryError {
     }
 }
 
-pub(crate) fn discovery_failure(error: &str) -> DiscoveryError {
-    let status = error
-        .strip_prefix("HTTP ")
-        .or_else(|| error.strip_prefix("Status { status: "))
-        .and_then(|n| n.get(..3))
-        .and_then(|n| n.parse::<u16>().ok());
+fn service_failure(status: Option<u16>, timeout: bool) -> DiscoveryError {
     let (code, message) = match status {
         Some(401) => ("unauthorized", "Authentication failed (HTTP 401). Check the API key or sign in again.".into()),
         Some(403) => ("forbidden", "Access denied (HTTP 403). Check this credential's permissions.".into()),
@@ -69,7 +69,7 @@ pub(crate) fn discovery_failure(error: &str) -> DiscoveryError {
         ),
         Some(408 | 504) => ("timeout", "Connection check timed out. Try again later.".into()),
         Some(n) => ("http", format!("The service could not list models (HTTP {n}). Try again later.")),
-        None if error.contains("Timeout") => ("timeout", "Connection check timed out. Try again later.".into()),
+        None if timeout => ("timeout", "Connection check timed out. Try again later.".into()),
         None => ("network", "Could not reach the service. Check the address, network and TLS certificates.".into()),
     };
     DiscoveryError { code, message }
@@ -163,17 +163,16 @@ fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let base = setting(cfg, "api_base", providers::defaults(name).0);
     let mode = setting(cfg, "auth", "auto");
     let key = |cfg: &Config| providers::api_key(setting(cfg, "api_key_env", ""));
+    let plan = name == providers::RESPONSES
+        && !cfg.get("gateway").is_some_and(Value::is_object)
+        && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
+        && agent::plan_signs(cfg);
     let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
     } else if mode == "google" {
         return Err(DiscoveryError::credentials(vertex_guidance()));
-    } else if name == providers::RESPONSES
-        && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
-        && agent::plan_signs(cfg)
-    {
-        let token = auth::Store::default().access_token(false).map_err(|_| {
-            DiscoveryError::credentials("Credentials are unavailable. Check the key variable or sign in again.")
-        })?;
+    } else if plan {
+        let token = auth::Store::default().access_token(false).map_err(sign_in_failure)?;
         (name, base, Some(token))
     } else {
         let key = if mode == "none" { None } else { key(cfg) };
@@ -188,9 +187,96 @@ fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
         }
         (name, base, key)
     };
-    cli::fetch_models(provider, token.as_deref().unwrap_or_default(), base)
+    query(provider, token.as_deref().unwrap_or_default(), base, plan || provider == providers::ANTHROPIC)
         .map(|list| list.into_iter().map(|(slug, _, _)| slug).collect())
-        .map_err(|error| discovery_failure(&error))
+}
+
+pub(crate) fn sign_in_failure(err: auth::AuthError) -> DiscoveryError {
+    match err {
+        auth::AuthError::NeedLogin(_) => {
+            DiscoveryError::credentials("Credentials are unavailable. Check the key variable or sign in again.")
+        }
+        auth::AuthError::Temporary(_) => DiscoveryError {
+            code: "signin",
+            message: "Could not refresh the sign-in. Check the network or sign in again.".into(),
+        },
+    }
+}
+
+fn http_failure(error: http::HttpError) -> DiscoveryError {
+    match error {
+        http::HttpError::Status { status, .. } => service_failure(Some(status), false),
+        http::HttpError::Net(err) => service_failure(None, matches!(err, http::NetError::Timeout(_))),
+        http::HttpError::Parse(_) => DiscoveryError {
+            code: "unknown",
+            message: "Could not load models. This service may not support model discovery; \
+                a model ID can still be entered manually."
+                .into(),
+        },
+    }
+}
+
+/// A plain API list contains IDs only. Only a plan, Anthropic or an explicit refresh supplies shared metadata.
+pub(crate) fn query(
+    provider: &str,
+    token: &str,
+    base: &str,
+    refresh: bool,
+) -> Result<Vec<(String, String, Option<i64>)>, DiscoveryError> {
+    let timeout = Duration::from_secs(5);
+    let base = base.trim_end_matches('/');
+    let anthropic = provider == providers::ANTHROPIC;
+    let data = if anthropic {
+        let mut headers = vec![("anthropic-version", providers::anthropic::API_VERSION)];
+        if !token.is_empty() {
+            headers.push(("x-api-key", token));
+        }
+        http::get_json_with(&format!("{base}/v1/models?limit=1000"), &headers, timeout)
+    } else {
+        http::get_json(&format!("{base}/models"), (!token.is_empty()).then_some(token), timeout)
+    }
+    .map_err(http_failure)?;
+    let rows = service_rows(data, anthropic, refresh);
+    if refresh {
+        let _ = session::remember_metadata(&rows);
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|m| m.get("visibility").is_none_or(|v| v == "list"))
+        .filter_map(|m| {
+            let slug = m.get("slug")?.as_str().filter(|s| !s.is_empty())?;
+            let label = m["display_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(slug);
+            Some((slug.to_owned(), label.to_owned(), m["context_window"].as_i64()))
+        })
+        .collect())
+}
+
+fn service_rows(mut data: Value, anthropic: bool, refresh: bool) -> Vec<Value> {
+    if !anthropic {
+        if let Some(rows) = data.get_mut("models").and_then(Value::as_array_mut) {
+            return std::mem::take(rows);
+        }
+    }
+    data.get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            if anthropic {
+                return json!({"slug":row["id"], "display_name":row["display_name"],
+                "context_window":row["max_input_tokens"], "visibility":"list"});
+            }
+            if !refresh {
+                return json!({"slug":row["id"]});
+            }
+            let label = row["name"].as_str().filter(|s| !s.is_empty()).or_else(|| row["display_name"].as_str());
+            let window = ["context_window", "context_length", "max_model_len", "input_token_limit"]
+                .iter()
+                .find_map(|k| row[k].as_i64().filter(|n| *n > 0))
+                .or_else(|| row["top_provider"]["context_length"].as_i64());
+            json!({"slug":row["id"], "display_name":label, "context_window":window})
+        })
+        .collect()
 }
 
 pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {

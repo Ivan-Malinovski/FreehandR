@@ -208,7 +208,7 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
                 let sample = if sample.is_empty() { "none" } else { &sample };
                 report(!models.is_empty(), &format!("{} models listed (sample: {sample})", models.len()));
             }
-            Err(e) => println!("  · model list skipped ({})", crate::models::discovery_error(&e)),
+            Err(e) => println!("  · model list skipped ({e})"),
         }
         model
     };

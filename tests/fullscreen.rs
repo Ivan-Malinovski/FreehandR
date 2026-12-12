@@ -1329,7 +1329,8 @@ fn warn_at_eighty_five_percent_of_the_model_window_after_the_turn() {
 #[test]
 fn model_picker_reuses_the_list_fetched_before_it_opens() {
     let fake = serve(vec![Reply::Status(200, json!({"data":[{"id":"warm-model"}]}).to_string())]);
-    let mut p = Pty::start_config(&fake.base, false, &[], json!({"auth":"none"}));
+    let options = json!({"provider":"anthropic", "api_key_env":"OPENAI_API_KEY"});
+    let mut p = Pty::start_config(&fake.base, false, &[], options);
     p.wait_for("Ask anything", 1);
     wait_until(|| p.freehand_home.join("models.json").exists(), "background model list", &p);
     p.send("/model\r");
@@ -1341,8 +1342,9 @@ fn model_picker_reuses_the_list_fetched_before_it_opens() {
     assert_eq!(p.wait_exit(), 0);
     let requests = fake.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].path, "/models");
+    assert_eq!(requests[0].path, "/v1/models?limit=1000");
     assert!(requests[0].header("authorization").is_none());
+    assert!(requests[0].header("x-api-key").is_some());
 }
 
 #[test]
@@ -1360,7 +1362,11 @@ fn model_picker_waits_for_the_pending_request_without_blocking_startup_or_sendin
     p.wait_for("Listing the models", 1);
     send.send(()).unwrap();
     p.wait_for("slow-model", 1);
-    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/models");
+    assert!(requests[0].header("authorization").is_none());
+    assert!(!p.freehand_home.join("models.json").exists());
 }
 
 #[test]

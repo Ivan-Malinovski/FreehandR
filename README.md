@@ -83,6 +83,11 @@ to review edits. Enter queues a message during a turn. The up arrow takes it bac
 Press Esc twice at the prompt to rewind. `!command` shares shell output with the model and `!!command` keeps
 it local. Ctrl-D leaves an empty prompt.
 
+The terminal opens the model picker with the connection’s saved list when available. Otherwise it starts
+fetching the list in the background at launch. At 85% context usage the terminal displays a warning.
+A turn lasting at least 30 seconds rings the bell. Set `"notify": "off"` in `config.json` to silence it or
+`"notify": "system"` for a macOS notification.
+
 ### Windows and editors
 
 ```sh
