@@ -1659,7 +1659,7 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 10)))
             .show(ui, |ui| self.header(ui, &p));
-        self.drawer.show(ui, &self.open[self.current].chat, self.notify.clone(), &p);
+        self.drawer.show(ui, &mut self.open[self.current], self.notify.clone(), &p);
         if fresh {
             egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
                 self.welcome(ui, &models, &mut actions, &p);

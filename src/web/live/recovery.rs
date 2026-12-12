@@ -1,7 +1,8 @@
 //! Message and checkpoint indices can differ for old sessions. Align them at the most recent turn.
 use super::*;
 use crate::{
-    control, export,
+    control::{self, listing},
+    export,
     snapshots::{self, Changes},
 };
 
@@ -10,14 +11,6 @@ const BUSY: &str = "This waits until the model is done.";
 
 fn restored(e: snapshots::Error) -> Error {
     Error::refused(format!("The files could not be restored: {e}"))
-}
-
-fn listing(changes: &Changes) -> String {
-    let mut names = changes.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
-    if changes.len() > 20 {
-        names += &format!(" and {} more", changes.len() - 20);
-    }
-    names
 }
 
 fn files(changes: &Changes) -> Vec<Value> {
@@ -131,11 +124,7 @@ impl Conversation {
             };
             let label = s(&entry, "label");
             if !done.is_empty() {
-                let names = listing(&done);
-                session.agent.notes.push(format!(
-                    "[harness] the user undid the file changes made since their message \
-                    “{label}”; these files are back to their earlier state: {names}."
-                ));
+                session.agent.notes.push(control::undo_note(label, &done));
             }
             Ok(json!({"label":label,"files":files(&done)}))
         })

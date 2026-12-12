@@ -6,7 +6,9 @@
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
 mod draft;
+mod recovery;
 pub use draft::{quote_path, Attachment, Draft, IMAGE_LIMIT};
+pub use recovery::UndoReview;
 
 use crate::conversation::Conversation;
 use crate::render;

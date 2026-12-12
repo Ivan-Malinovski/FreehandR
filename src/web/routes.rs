@@ -26,11 +26,7 @@ impl Hub {
     pub(super) fn idle_folder(&self, dir: &Path) -> Result<()> {
         let same = |path: &Path| path.canonicalize().as_deref().unwrap_or(path) == dir;
         let sessions = self.sessions.lock().unwrap().clone();
-        if sessions.values().any(|v| same(&v.workdir()) && v.busy_or_elsewhere())
-            || session::all_sessions()
-                .iter()
-                .any(|i| i.cwd().is_some_and(|cwd| same(Path::new(&cwd))) && super::live::locked(&i.path))
-        {
+        if sessions.values().any(|v| same(&v.workdir()) && v.busy_or_elsewhere()) || session::working_in(dir, None) {
             return Err(Error::refused("A session is working in this folder."));
         }
         Ok(())

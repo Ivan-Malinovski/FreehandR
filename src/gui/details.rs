@@ -1,10 +1,12 @@
 //! The session's changes and current model context. Only a matching session, tab and checkpoint can
 //! consume a background result. Selecting history compares the two recorded commits, never today's files.
+mod review;
 use super::*;
 use crate::render::kfmt;
 use crate::snapshots::Snapshots;
 use crate::util::s;
 use crate::web;
+use review::Review;
 use serde_json::Value;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -85,6 +87,8 @@ pub(super) struct Drawer {
     busy: bool,
     wrap: bool,
     reload: bool,
+    review: Option<Review>,
+    in_modal: bool,
 }
 
 impl Drawer {
@@ -131,6 +135,7 @@ impl Drawer {
         if self.last.as_ref() != Some(&query) || self.reload {
             self.reload = false;
             self.data = None;
+            self.review = None;
             self.last = Some(query.clone());
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
@@ -153,7 +158,8 @@ impl Drawer {
         self.open && width < 825.
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, chat: &Chat, wake: Notify, p: &Palette) {
+    pub(super) fn show(&mut self, ui: &mut Ui, open: &mut Open, wake: Notify, p: &Palette) {
+        let chat = &open.chat;
         if !self.open || chat.dir.is_none() {
             self.open = false;
             return;
@@ -161,12 +167,13 @@ impl Drawer {
         self.update(chat, wake);
         let width = ui.available_width();
         let frame = Frame::new().fill(p.side).inner_margin(Margin::same(14));
-        if self.overlay(width) {
+        self.in_modal = self.overlay(width);
+        if self.in_modal {
             let r =
                 egui::Modal::new(Id::unique("session-details")).frame(frame.corner_radius(12)).show(ui.ctx(), |ui| {
                     ui.set_width((ui.ctx().content_rect().width() - 88.).min(650.));
                     ui.set_height(ui.ctx().content_rect().height() - 108.);
-                    self.body(ui, p);
+                    self.body(ui, open, p);
                 });
             if r.should_close() {
                 self.open = false;
@@ -177,11 +184,11 @@ impl Drawer {
                 .frame(frame)
                 .default_size(390.)
                 .size_range(326.0..=(width - 470.).min(900.))
-                .show(ui, |ui| self.body(ui, p));
+                .show(ui, |ui| self.body(ui, open, p));
         }
     }
 
-    fn body(&mut self, ui: &mut Ui, p: &Palette) {
+    fn body(&mut self, ui: &mut Ui, open: &mut Open, p: &Palette) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Changes, "Changes");
             ui.selectable_value(&mut self.tab, Tab::Context, "Context");
@@ -199,6 +206,10 @@ impl Drawer {
             ui.ctx().request_repaint();
             return;
         }
+        if self.review.is_some() {
+            self.review(ui, open, p);
+            return;
+        }
         match self.data.as_ref() {
             None => {
                 ui.spinner();
@@ -211,6 +222,23 @@ impl Drawer {
             }
             Some(Ok(data)) if self.tab == Tab::Context => context(ui, &data.details, p),
             Some(Ok(data)) => {
+                if data.details["files"].as_array().is_some_and(|list| !list.is_empty()) {
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.busy && self.commit.is_none() {
+                            let label = if self.file.is_some() { "Revert this file…" } else { "Undo changes…" };
+                            if button(ui, label, false, p) {
+                                if let Some(q) = &self.last {
+                                    self.review = Some(Review::start(q, &data.details, ui.ctx()));
+                                }
+                            }
+                        }
+                        if let Some(path) = &self.file {
+                            if button(ui, "Feedback…", false, p) {
+                                self.review = Some(Review::Feedback { path: path.clone(), text: String::new() });
+                            }
+                        }
+                    });
+                }
                 let options = Choices { commit: &mut self.commit, file: &mut self.file, wrap: &mut self.wrap };
                 patch(ui, data, options, p);
             }

@@ -1165,6 +1165,24 @@ fn session_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Look at locks even before the first turn has written messages.json. A worktree can have a project
+/// folder that differs from its actual working directory.
+pub(crate) fn working_in(work: &Path, except: Option<&Path>) -> bool {
+    let work = work.canonicalize().unwrap_or_else(|_| work.to_owned());
+    session_dirs().into_iter().any(|dir| {
+        if Some(dir.as_path()) == except || !util::FileLock::held(&dir.join(".state/session.lock")) {
+            return false;
+        }
+        let cfg = util::read_json(&dir.join("config.json")).unwrap_or_default();
+        let folder = cfg["workdir"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| info(&dir).and_then(|i| i.cwd()));
+        folder.is_some_and(|p| Path::new(&p).canonicalize().unwrap_or_else(|_| p.into()) == work)
+    })
+}
+
 /// Every session the person has sent a message in, or that has run a model call; the one written to last first.
 pub fn all_sessions() -> Vec<Info> {
     let mut found: Vec<Info> =

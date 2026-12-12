@@ -58,6 +58,12 @@ impl Restore {
         self.steps.iter().filter(|s| s.conflict).map(|s| s.path.clone()).collect()
     }
 
+    /// The review refers to the exact contents the person saw in the diff.
+    pub(crate) fn matches_diff(&self, snaps: &Snapshots, shown: &str) -> Result<bool> {
+        let paths: Vec<_> = self.steps.iter().map(|step| step.path.clone()).collect();
+        Ok(paths.is_empty() || snaps.pairs(shown, &self.now, &paths)?.is_empty())
+    }
+
     pub fn files(&self) -> Result<Vec<Value>> {
         self.steps
             .iter()

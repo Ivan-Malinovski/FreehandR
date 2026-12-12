@@ -5,7 +5,7 @@ use crate::runtime::{
     agent::{Agent, TurnError},
     images::image_part,
 };
-use crate::snapshots::{Checkpoint, Snapshots};
+use crate::snapshots::{Changes, Checkpoint, Snapshots};
 use crate::{hooks, inputs, mcp, session, util};
 pub(crate) use events::{clip, history, store_queued, OUTPUT_MAX};
 use serde_json::{json, Value};
@@ -32,6 +32,22 @@ pub(crate) fn record_outcome(dir: &Path, result: &Outcome) -> Value {
         "turn_id":id,"summary":util::clip(summary,300)});
     let _ = util::write_json(&dir.join(".state/workbench.json"), &marker);
     id
+}
+
+pub(crate) fn listing(changes: &Changes) -> String {
+    let mut names = changes.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
+    if changes.len() > 20 {
+        names += &format!(" and {} more", changes.len() - 20);
+    }
+    names
+}
+
+pub(crate) fn undo_note(label: &str, done: &Changes) -> String {
+    let names = listing(done);
+    format!(
+        "[harness] the user undid the file changes made since their message \
+        “{label}”; these files are back to their earlier state: {names}."
+    )
 }
 
 pub(crate) struct Session {

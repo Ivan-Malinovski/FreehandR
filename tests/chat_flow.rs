@@ -406,3 +406,70 @@ fn desktop_turns_leave_browser_activity_and_checkpoint_metadata_and_rejection_ke
     wait(&mut chat);
     assert_eq!(util::read_json(&path).unwrap(), marker);
 }
+
+#[test]
+fn desktop_restores_only_a_confirmed_preview_and_notifies_the_next_turn() {
+    use freehand::chat::UndoReview;
+    use freehand::snapshots::Snapshots;
+    use freehand::util;
+    use std::fs;
+    let fake = serve(vec![
+        responses_call("write", "printf changed > a; printf created > b"),
+        responses_text("updated"),
+        responses_text("confirmed"),
+    ]);
+    let (work, mut chat) = new_chat(&fake);
+    let a = work.path().join("a");
+    let b = work.path().join("b");
+    fs::write(&a, "initial").unwrap();
+    chat.send("change both", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.clone().unwrap();
+    let folder = Snapshots::new(&dir, work.path());
+    let entry = folder.last().unwrap();
+    let id = entry["commit"].as_str().unwrap();
+    let diff = folder.diff(id, None, 1000, &[]).unwrap();
+    let to = diff["to"].as_str().unwrap();
+    let preview = |file| UndoReview::prepare(&dir, work.path(), id, to, file);
+    let pending = preview(Some("a")).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "changed");
+    fs::write(&a, "my later edit").unwrap();
+    assert!(chat.accept_undo(pending).is_err());
+    assert!(preview(Some("a")).is_err());
+    assert!(preview(None).is_err());
+    assert_eq!(fs::read_to_string(&a).unwrap(), "my later edit");
+    fs::write(&a, "changed").unwrap();
+    let first = preview(Some("a")).unwrap();
+    let _lock = util::FileLock::exclusive(&dir.join(".state/session.lock")).unwrap();
+    assert!(chat.accept_undo(first).is_err());
+    drop(_lock);
+    let next = preview(Some("a")).unwrap();
+    let other = dir.with_file_name(uuid::Uuid::new_v4().simple().to_string());
+    fs::create_dir_all(other.join(".state")).unwrap();
+    util::write_json(&other.join("config.json"), &json!({"workdir":work.path()})).unwrap();
+    let _other = util::FileLock::exclusive(&other.join(".state/session.lock")).unwrap();
+    assert!(chat.accept_undo(next).is_err());
+    drop(_other);
+    assert_eq!(chat.accept_undo(preview(Some("a")).unwrap()).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "initial");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "created");
+    assert_eq!(folder.entries().len(), 1);
+    assert_eq!(chat.accept_undo(preview(None).unwrap()).unwrap(), 1);
+    assert!(!b.exists());
+    assert!(folder.entries().is_empty());
+    let marker = util::read_json(&dir.join(".state/workbench.json")).unwrap();
+    assert!(marker.get("turn_id").is_none());
+    chat.send("check", nothing()).unwrap();
+    wait(&mut chat);
+    let req = &fake.requests.lock().unwrap()[2].body;
+    let notes = req["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| i["content"].as_array().into_iter().flatten())
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(notes.matches("the user undid the file changes").count(), 2);
+    assert!(notes.contains("“change both”"));
+}
