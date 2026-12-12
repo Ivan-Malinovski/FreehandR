@@ -56,6 +56,7 @@ cargo test --locked --no-default-features
 cargo clippy --locked --all-targets -- -D warnings
 python3 -B -m unittest tests/test_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py
+"$FREEHAND_PY/.venv/bin/python" scripts/session_handoff.py
 "$FREEHAND_PY/.venv/bin/python" scripts/tui_parity.py
 scripts/parity.sh "$HOME/.freehand"
 ```
@@ -66,6 +67,11 @@ scripts/parity.sh "$HOME/.freehand"
   excluding `auth.json` and `auth.lock`. Reports in the private directory printed at the end can contain
   conversation data. Remove that directory after inspection. Matching reports can include matching failures,
   for example when neither program can find a trace.
+- [Session handoff](scripts/session_handoff.py) alternates programs twice in the same conversation, starting
+  from each implementation. It uses upstream's local Responses, Chat Completions and Anthropic test servers.
+  It resumes from a different directory, exercises Bash in the saved project and checks the conversation,
+  MCP instructions, Markdown and HTML exports, request bodies and trace hashes. Install the upstream Anthropic
+  dependency to run the Messages cases.
 - [Terminal comparison](scripts/tui_parity.py) sends the same keys to both programs in a private tmux server
   with a fake model. It normalizes timestamps, identifiers, ports and versions and compares text, colors, the
   cursor and terminal modes. [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output
