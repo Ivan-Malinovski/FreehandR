@@ -1,9 +1,10 @@
 //! The interactive session: the input box of `tui`, the conversation printed as it streams, Ctrl-C or Esc to stop a
 //! turn, and the slash commands. In a terminal it runs on one fixed full screen, as the Python Freehand's does: the
-//! conversation in a log above the input, which stays live while the model works (`Live`). Much of the Python
-//! Freehand's full-screen interface (the activity line, scrolling, search, rewind, file snapshots, themes) is not
-//! ported; the commands below act on the same session files.
+//! conversation in a log above the input, which stays live while the model works (`Live`). It shares session
+//! files across the command line, terminal and window.
 
+mod clipboard;
+mod recovery;
 mod setup;
 
 use crate::cli::{watch_interrupts, Cli};
@@ -23,6 +24,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const HELP: &[(&str, &str)] = &[
+    ("/diff", "file changes since your last message (/diff all: since the first; /diff PATH: one file)"),
+    ("/copy", "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)"),
+    ("/undo", "put the files back as they were before your last message"),
     ("/new", "start a new session in this directory"),
     ("/resume", "switch to an earlier session (/resume ID)"),
     ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
@@ -189,6 +193,7 @@ pub struct Repl {
     pub agent: Agent,
     pub snapshots: Snapshots,
     snap_warned: bool,
+    hidden_steps: usize,
     renderer: Arc<Mutex<Renderer>>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
@@ -438,6 +443,7 @@ impl Repl {
             stage,
             snapshots,
             snap_warned: false,
+            hidden_steps: 0,
         })
     }
 
@@ -449,11 +455,11 @@ impl Repl {
         self.agent.cfg.get("project_instructions") != Some(&json!(false))
     }
 
-    /// The logo with the name, the slogan, the model and the folder; then the resumed conversation's title and a
-    /// missing credential.
-    fn banner(&self) {
-        let info = session::info(&self.dir);
-        let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
+    fn banner(&mut self) {
+        self.draw_conversation(true, false)
+    }
+
+    fn draw_conversation(&mut self, resumed: bool, every: bool) {
         let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
         let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
@@ -473,6 +479,15 @@ impl Repl {
             tui::banner_rows(&version, &lines, width)
         };
         let mut r = self.renderer.lock().unwrap();
+        if let Some(log) = &self.log {
+            let thinking = r.thinking.clone();
+            *r = Renderer::screen(log.clone());
+            r.thinking = thinking;
+            log.clear();
+            if !resumed {
+                log.write("\n")
+            }
+        }
         r.close_line();
         if let Some(log) = &self.log {
             log.print(false, Box::new(move |w, _| banner(w).join("\n") + "\n"));
@@ -483,9 +498,7 @@ impl Repl {
         }
         // what comes next is set apart from the welcome, as in Python
         r.mark_printed();
-        if let Some(t) = title.filter(|_| !self.fresh) {
-            r.notice(&format!("Resumed: {t} · {} items", self.agent.items.len()), "dim");
-        }
+        self.hidden_steps = if self.agent.items.is_empty() { 0 } else { r.replay(&self.agent, resumed, every) };
         if self.log.is_none() {
             if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
                 r.notice(&problem, "warn");
@@ -709,6 +722,8 @@ impl Repl {
             Ok(mut new) => {
                 new.log = self.log.take();
                 *self = new;
+                *self.stage.lock() = Stage::default();
+                watch_interrupts(&self.agent.shared);
                 self.banner();
             }
             Err(e) => self.renderer.lock().unwrap().error(&e),
@@ -791,6 +806,9 @@ impl Repl {
                 }
             },
             "/thinking" => thinking(&mut self.renderer.lock().unwrap(), arg),
+            "/copy" => clipboard::copy(&self.dir, self.log.as_deref(), &self.renderer, arg),
+            "/diff" => self.diff(arg),
+            "/undo" => self.undo(),
             "/context" => self.edit_context(),
             "/export" => {
                 let target = if arg.is_empty() {
@@ -974,6 +992,8 @@ struct Snapshot {
     name: String,
     cwd: PathBuf,
     workdir: PathBuf,
+    dir: PathBuf,
+    snapshots: Snapshots,
     trusted: bool,
 }
 
@@ -1078,7 +1098,20 @@ impl Live {
             if key == tui::Key::Redraw {
                 screen.invalidate();
             }
+            if key == tui::Key::Expand {
+                if let Some(repl) = self.repl.as_mut().filter(|r| r.hidden_steps > 0) {
+                    repl.draw_conversation(false, true);
+                }
+            }
             if self.input.navigate(&key, &self.log, Instant::now()) {
+                continue;
+            }
+            if self.input.rewind_key(&key, Instant::now()) {
+                if let Some(repl) = self.repl.as_mut() {
+                    if let Some(text) = repl.rewind() {
+                        self.input.put(&text)
+                    }
+                }
                 continue;
             }
             let ctrl_x = std::mem::take(&mut self.input.ctrl_x);
@@ -1239,7 +1272,15 @@ impl Live {
                 return Flow::Go;
             }
             return match self.repl.as_mut() {
-                Some(repl) => repl.command(text),
+                Some(repl) => {
+                    let before = repl.dir.clone();
+                    let flow = repl.command(text);
+                    if repl.dir != before {
+                        self.input.drafts = Default::default();
+                        self.input.image_limit = image_limit(&repl.agent.cfg);
+                    }
+                    flow
+                }
                 None => self.command_meanwhile(text),
             };
         }
@@ -1280,6 +1321,14 @@ impl Live {
         let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
         let name = canonical(name);
         let Some(t) = &self.turn else { return Flow::Go };
+        if name == "/copy" {
+            clipboard::copy(&t.was.dir, Some(&self.log), &self.renderer, arg);
+            return Flow::Go;
+        }
+        if name == "/diff" {
+            recovery::diff(&t.was.snapshots, &self.renderer, arg);
+            return Flow::Go;
+        }
         let mut r = self.renderer.lock().unwrap();
         match name {
             "/quit" => return Flow::Quit,
@@ -1313,6 +1362,8 @@ impl Live {
             name: repl.name(),
             cwd: repl.cwd.clone(),
             workdir: repl.workdir(),
+            dir: repl.dir.clone(),
+            snapshots: repl.snapshots.clone(),
             trusted: repl.trusted(),
         };
         self.queued.lock().unwrap().open = true;

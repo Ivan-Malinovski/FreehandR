@@ -126,7 +126,7 @@ impl Input {
     }
 }
 
-fn copy(text: &str) {
+pub fn copy(text: &str) {
     if std::env::var_os("SSH_CONNECTION").is_none() {
         for cmd in [&["pbcopy"][..], &["wl-copy"], &["xclip", "-selection", "clipboard"]] {
             let Ok(mut child) = Command::new(cmd[0])

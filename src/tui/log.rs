@@ -109,6 +109,17 @@ impl ScreenLog {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn clear(&self) {
+        let mut log = self.lock();
+        *log = Log {
+            width: log.width,
+            height: log.height,
+            expanded: log.expanded,
+            lines: vec![String::new()],
+            ..Log::default()
+        };
+    }
+
     pub fn write(&self, text: &str) {
         if text.is_empty() {
             return;

@@ -244,8 +244,27 @@ impl Input {
         self.flash = Some((text.to_string(), now + seconds));
     }
 
+    pub fn rewind_key(&mut self, key: &Key, now: Instant) -> bool {
+        if key == &Key::Esc
+            && !self.busy
+            && !self.help
+            && self.text.is_empty()
+            && !self.menu_visible()
+            && self.last_esc.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+        {
+            self.last_esc = None;
+            self.flash = None;
+            return true;
+        }
+        if !matches!(key, Key::Esc | Key::Redraw | Key::Mouse(_)) {
+            self.last_esc = None
+        }
+        false
+    }
+
     /// *text* in the input with the cursor at its end: a queued message taken back, a command to run later.
     pub fn put(&mut self, text: &str) {
+        self.last_esc = None;
         self.set(text.to_string());
         self.hist = None;
         self.menu_at = 0;
@@ -674,6 +693,19 @@ fn cell(c: char) -> (char, usize) {
         (' ', 1)
     } else {
         (c, c.width().unwrap_or(0))
+    }
+}
+
+pub fn ago(ts: f64) -> String {
+    match (crate::util::now() - ts).max(0.0) as u64 {
+        0..60 => "just now".into(),
+        seconds @ 60..3600 => format!("{}m ago", seconds / 60),
+        seconds @ 3600..86400 => format!("{}h ago", seconds / 3600),
+        86400..172800 => "yesterday".into(),
+        seconds @ 172800..2592000 => format!("{}d ago", seconds / 86400),
+        _ => chrono::DateTime::from_timestamp(ts as i64, 0)
+            .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -1562,6 +1594,7 @@ pub fn drawn_over() {
 mod log;
 mod navigation;
 pub use log::ScreenLog;
+pub use navigation::copy;
 
 /// The renderer's output on the full screen: what it writes goes into the log. A character split between two
 /// writes waits for its end.

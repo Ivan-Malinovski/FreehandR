@@ -76,6 +76,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `json.dumps` | [src/pyjson.rs](src/pyjson.rs) |
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
+| `src/freehand/export.py` (timeline), `ui.py` (replay and recovery) | [src/export.rs](src/export.rs), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
@@ -97,6 +98,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
+| Resume replay, /copy and /copy code, /diff, /undo, Esc Esc rewind | ported, including recovery after an explicit overwrite |
 | Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal and native app sessions |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
@@ -110,17 +112,16 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: rewind, the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
+| The rest of the full-screen TUI: the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
-| `/diff` and `/undo` controls | `snapshots.py` | |
 | Lifecycle hooks | `hooks.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | User slash commands (Markdown files) | `usercommands.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
 | Model metadata (efforts per model, effort fitting), models.dev catalog sync | `modelmetadata.py`, `session.py` | `--effort` is sent as given |
-| HTML export and resume replay from the journal | `export.py`, `html_preview.py` | Markdown export is ported |
+| HTML export | `export.py`, `html_preview.py` | Markdown export is ported |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
 | Responses over WebSocket | `runtime/wsclient.py` | HTTP streaming only |

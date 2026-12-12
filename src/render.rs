@@ -4,6 +4,8 @@
 //! single pass over the same events.
 
 mod commands;
+mod diff;
+mod replay;
 
 use crate::markdown;
 use crate::pyjson;
@@ -268,6 +270,9 @@ fn sgr(name: &str) -> Option<&'static str> {
         "rule" | "dim" => "2",
         "italic" | "markdown.em" => "3",
         "bold" | "markdown.strong" | "markdown.h1" | "markdown.h2" | "markdown.h3" => "1",
+        "diff.hunk" => "36",
+        "diff.add" => "32;48;5;22",
+        "diff.del" => "31;48;5;52",
         "err" => "31",
         "ok" => "32",
         "warn" => "33",

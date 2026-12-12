@@ -775,3 +775,94 @@ fn checkpoints_cover_an_agents_commands_and_link_the_user_message_to_the_right_c
     assert_eq!(diff["files"][0]["status"], "A");
     assert_eq!(entry["owner"], dir.file_name().unwrap().to_string_lossy().as_ref());
 }
+
+#[test]
+fn diff_and_undo_show_the_edits_and_default_to_keeping_them() {
+    let fake = serve(vec![responses_call("c", "echo hello > hello.txt"), responses_text("written")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("greeting\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("/diff\r");
+    pty.wait_for("1 file changed since your last message", 1);
+    pty.wait_for("+hello", 1);
+    pty.send("/undo\r");
+    pty.wait_for("Undo these changes?", 1);
+    pty.send("\r");
+    pty.wait_for("Kept.", 1);
+    assert!(pty.work.join("hello.txt").exists());
+    pty.send("/undo\r");
+    pty.wait_for("Undo these changes?", 2);
+    pty.send("\x1b[B\r");
+    pty.wait_for("Undone: 1 file restored", 1);
+    assert!(!pty.work.join("hello.txt").exists());
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn rewind_restores_files_and_transcript_and_prefills_the_input() {
+    let fake = serve(vec![
+        responses_text("kept reply"),
+        responses_call("c", "touch made"),
+        responses_text("discarded"),
+        responses_text("new ending"),
+    ]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("first\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("my last message\r");
+    pty.wait_input("discarded", "Ask anything");
+    pty.send("\x1b");
+    pty.wait_for("Esc again to rewind", 1);
+    pty.send("\x1b");
+    pty.wait_for("Go back to before one of your messages", 1);
+    pty.send("\r");
+    pty.wait_for("Restore code and conversation", 1);
+    pty.send("\r");
+    pty.wait_input("Rewound to before", "my last message");
+    assert!(!pty.work.join("made").exists());
+    let dir = pty.session_dir();
+    let messages = freehand::util::read_json(&dir.join("messages.json")).unwrap();
+    assert_eq!(messages.as_array().unwrap().len(), 1);
+    pty.send(" again\r");
+    pty.wait_for("new ending", 1);
+    let requests = fake.requests.lock().unwrap();
+    let items = requests[3].body["input"].to_string();
+    assert!(items.contains("kept reply"));
+    assert!(items.contains("my last message again"));
+    assert!(!items.contains("discarded"));
+}
+
+#[test]
+fn resume_draws_the_conversation_and_omits_rewound_messages() {
+    let fake = serve(vec![responses_text("remembered")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("question\r");
+    pty.wait_input("Worked for", "Ask anything");
+    let dir = pty.session_dir();
+    let id = dir.file_name().unwrap().to_string_lossy();
+    pty.send("/new\r");
+    wait_until(
+        || {
+            std::fs::read_dir(pty.freehand_home.join("sessions"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().join(".state").is_dir())
+                .count()
+                == 2
+        },
+        "new session",
+        &pty,
+    );
+    let path = dir.join("log/journal.jsonl");
+    for row in [json!({"kind":"user","text":"deleted line"}), json!({"kind":"rewind","users":1})] {
+        freehand::util::append_line(&path, &freehand::pyjson::dumps(&row)).unwrap();
+    }
+    pty.send(&format!("/resume {id}\r"));
+    pty.wait_for("Resumed · 1 model calls so far", 1);
+    let shown = plain(&pty.raw());
+    let replay = shown.rsplit_once("/resume").unwrap().1;
+    assert!(replay.contains("remembered") && replay.contains("question") && !replay.contains("deleted line"));
+}

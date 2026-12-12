@@ -132,8 +132,8 @@ impl Conversation {
     /// The session's history from log/journal.jsonl (and task.md for a session started with a task).
     pub fn load(dir: &Path) -> Conversation {
         let mut c = Conversation::default();
-        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
-        let has_user = journal.contains("\"kind\": \"user\"");
+        let journal = crate::export::active_events(dir);
+        let has_user = journal.iter().any(|ev| ev["kind"] == "user") || journal.iter().any(|e| e["kind"] == "rewind");
         if !has_user {
             if let Ok(task) = std::fs::read_to_string(dir.join("task.md")) {
                 if !task.trim().is_empty() {
@@ -142,8 +142,8 @@ impl Conversation {
             }
         }
         let mut turn_start: Option<f64> = None;
-        for raw in journal.lines() {
-            let Ok(ev) = serde_json::from_str::<Value>(raw) else { continue };
+        let mut command = None;
+        for ev in journal {
             let ts = ev.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             match s(&ev, "kind") {
                 "user" => {
@@ -164,6 +164,7 @@ impl Conversation {
                 }
                 "tool_call" => {
                     let args: Value = serde_json::from_str(s(&ev, "args")).unwrap_or(Value::Null);
+                    command = args["command"].as_str().map(str::to_string);
                     let step = Step::Command {
                         description: s(&args, "description").to_string(),
                         command: s(&args, "command").to_string(),
@@ -173,10 +174,8 @@ impl Conversation {
                     c.work(turn_start.take().unwrap_or(ts)).steps.push(step);
                 }
                 "tool_result" => {
-                    let output = std::fs::read(s(&ev, "output"))
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .map(|t| t.split_once('\n').map(|(_, r)| r.to_string()).unwrap_or_default())
-                        .unwrap_or_default();
+                    let output =
+                        crate::export::output(dir, s(&ev, "output"), command.take().as_deref()).unwrap_or_default();
                     let num = |k: &str| ev.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
                     let status = if truthy(ev.get("killed")) {
                         "killed (timeout)".to_string()

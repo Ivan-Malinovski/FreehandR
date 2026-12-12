@@ -4,6 +4,7 @@
 pub mod chat;
 pub mod cli;
 pub mod conversation;
+pub mod export;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod inputs;

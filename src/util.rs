@@ -224,6 +224,19 @@ impl<'a> Iterator for SplitLines<'a> {
     }
 }
 
+/// The separator used for token and character counts in Freehand's interface.
+pub fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.char_indices() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',')
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -90,6 +90,22 @@ SCENARIOS: dict[str, dict] = {
         ("wait", r"Worked for"), ("shot", "replied"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "undo": dict(size=(100, 34), key=True, replies=[[call("bash", 1, command="echo hello > hello.txt")],
+                                                   [say("written")]], steps=[
+        ("wait", r"Ask anything"), ("type", "greeting"), ("key", "Enter"), ("wait", r"Worked for"),
+        ("type", "/diff"), ("key", "Enter"), ("wait", r"\+hello"), ("shot", "changes"),
+        ("type", "/undo"), ("key", "Enter"), ("wait", r"Undo these changes"), ("shot", "confirm"),
+        ("key", "Down", "Enter"), ("wait", r"Undone: 1 file restored"), ("shot", "restored"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    "rewind": dict(size=(100, 32), key=True, replies=[[say("kept")],[say("changed")]],steps=[
+        ("wait", r"Ask anything"), ("type", "first"), ("key", "Enter"), ("wait", r"Worked for"),
+        ("type", "second"), ("key", "Enter"), ("wait", r"(?s)Worked for.*Worked for"),
+        ("key", "Escape"), ("wait", "Esc again"), ("key", "Escape"), ("wait","Go back to before"),
+        ("shot", "messages"), ("key", "Enter"), ("wait", "Restore conversation"), ("shot", "options"),
+        ("key", "Enter"), ("wait","Rewound to before"), ("shot","restored"),
+        ("key", "C-c"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     "menus": dict(size=(100, 30), key=True, replies=[], steps=[
         ("wait", r"Ask anything"),
         ("type", "/"), ("shot", "commands"), ("key", "BSpace"),
