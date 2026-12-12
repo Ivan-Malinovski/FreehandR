@@ -89,7 +89,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
 | `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
-| `src/freehand/web/`, `server.py`, `daemon.py`, `workbench_state.py`, `control.py` | [bundled page](assets/web), [server](src/web.rs), [routes](src/web/routes.rs), [live sessions](src/web/live.rs), [recovery](src/web/live/recovery.rs), [background service](src/web/daemon.rs), [SQLite state](src/web/storage.rs) |
+| `src/freehand/web/`, `server.py`, `daemon.py`, `workbench_state.py`, `control.py` | [bundled page](assets/web), [server](src/web.rs), [routes](src/web/routes.rs), [live sessions](src/web/live.rs), [recovery](src/web/live/recovery.rs), [documents](src/web/files/documents.rs), [isolated HTML](src/web/preview.rs), [background service](src/web/daemon.rs), [SQLite state](src/web/storage.rs) |
 | Desktop window and shared project list | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, [projects](src/projects.rs), [model names and icons](src/modelicons.rs), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/modelicons.rs](src/modelicons.rs); [assets/](assets) (copied) |
 | `tests/fakes.py`, `tests/fake_providers.py` | [tests/agent_flow.rs](tests/agent_flow.rs) (fake HTTP server) |
@@ -118,6 +118,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. See below for the remaining routes. |
+| Linked documents, CSV and text preview, PDF, file actions, isolated HTML and static assets | Model-written pages use a separate loopback origin with sandboxed, folder-scoped grants. Downloads stay attachments. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
@@ -125,11 +126,10 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
-| Browser settings and authentication, linked documents, external turn following, workbench tools, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| Browser settings and authentication, external turn following, workbench tools, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
-| Isolated HTML file preview | `html_preview.py` | The browser file viewer is separate from HTML export |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
 | Responses over WebSocket | `runtime/wsclient.py` | HTTP streaming only |

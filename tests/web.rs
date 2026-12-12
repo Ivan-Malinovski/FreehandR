@@ -370,3 +370,73 @@ fn discovery_lists_keyless_models_and_reports_only_the_safe_reason_for_failure()
     assert_eq!(data["models"], json!(["local-model"]));
     assert!(fake.requests.lock().unwrap().iter().all(|r| r.header("Authorization").is_none()));
 }
+
+#[test]
+fn documents_use_scoped_paths_inline_data_and_attachments_on_the_application_origin() {
+    let a = App::start(None);
+    let path = format!("/api/sessions/{}", a.create());
+    let doc = a.cwd.join("report (1).pdf");
+    std::fs::write(&doc, b"%PDF-1.7\n").unwrap();
+    let info = a.get(&format!("{path}/file-preview?path=report%2520(1).pdf"));
+    assert_eq!(info["kind"], "pdf");
+    let ticket = a.get(&path)["asset_ticket"].as_str().unwrap().to_string();
+    let pdf = answer(
+        a.client.get(&format!("{}{path}/pdf", a.base)).query("path", "report (1).pdf").query("ticket", &ticket).call(),
+    );
+    assert_eq!(pdf.header("Content-Type"), Some("application/pdf"));
+    assert_eq!(pdf.header("Content-Disposition"), Some("inline"));
+    std::fs::write(&doc, b"wrong").unwrap();
+    assert_eq!(answer(a.req(&format!("{path}/pdf?path=report%20(1).pdf")).call()).status(), 415);
+    std::fs::write(a.cwd.join("data.csv"), "\u{feff}first,\"two, three\"\r\n\"four\nlines\",five\n").unwrap();
+    let csv = a.get(&format!("{path}/file-preview?path=data.csv"));
+    assert_eq!(csv["rows"], json!([["first", "two, three"], ["four\nlines", "five"]]));
+    std::fs::write(a.cwd.join("line.bin"), b"a\0b").unwrap();
+    assert_eq!(answer(a.req(&format!("{path}/file-preview?path=line.bin")).call()).status(), 415);
+    std::os::unix::fs::symlink("/etc/hosts", a.cwd.join("outside")).unwrap();
+    for bad in ["outside", "file://other/place", "file:relative", "https://example.invalid", "%00", "//network/name"] {
+        for route in ["file-info", "file-preview", "download"] {
+            assert!(matches!(answer(a.req(&format!("{path}/{route}")).query("path", bad).call()).status(), 400 | 404));
+        }
+    }
+    std::fs::write(a.cwd.join("app.sh"), "echo should-not-run").unwrap();
+    let action = format!("{path}/file-action");
+    assert_eq!(a.post(&action, json!({"path":"app.sh","action":"open"})).0, 415);
+    assert_eq!(a.post(&action, json!({"path":"app.sh","action":"editor","editor":"unknown"})).0, 415);
+    let get = answer(a.req(&format!("{path}/download?path=app.sh")).call());
+    assert_eq!(get.header("Content-Type"), Some("application/octet-stream"));
+    assert!(get.header("Content-Disposition").unwrap().starts_with("attachment;"));
+    assert!(get.header("Content-Security-Policy").unwrap().contains("default-src 'none'"));
+}
+
+#[test]
+fn html_runs_only_on_a_separate_origin_with_limited_asset_grants() {
+    let a = App::start(None);
+    let path = format!("/api/sessions/{}", a.create());
+    let folder = a.cwd.join("site");
+    std::fs::create_dir_all(folder.join("assets")).unwrap();
+    std::fs::write(folder.join("index #1.html"), "<h1>hello</h1>").unwrap();
+    std::fs::write(folder.join("assets/theme.css"), "h1{}").unwrap();
+    std::fs::write(folder.join("other.txt"), "private").unwrap();
+    std::fs::write(folder.join(".env.json"), "{}").unwrap();
+    std::fs::write(a.cwd.join("outside.js"), "unrelated").unwrap();
+    std::os::unix::fs::symlink(a.cwd.join("outside.js"), folder.join("link.js")).unwrap();
+    std::os::unix::fs::symlink(folder.join(".env.json"), folder.join("data.json")).unwrap();
+    let preview = a.get(&format!("{path}/file-preview?path=site/index%20%231.html"));
+    assert_eq!(preview["kind"], "html");
+    let url = preview["preview_url"].as_str().unwrap();
+    let base = url.rsplit_once('/').unwrap().0;
+    let origin = url::Url::parse(url).unwrap().origin().ascii_serialization();
+    assert_ne!(origin, a.base);
+    let doc = answer(a.client.get(url).call());
+    assert_eq!(doc.header("Content-Type"), Some("text/html; charset=utf-8"));
+    let policy = doc.header("Content-Security-Policy").unwrap();
+    assert!(policy.contains("sandbox allow-scripts") && !policy.contains("allow-same-origin"));
+    assert!(policy.contains(&format!("connect-src {base}/;")));
+    assert_eq!(doc.into_string().unwrap(), "<h1>hello</h1>");
+    assert_eq!(answer(a.client.get(&format!("{base}/assets/theme.css?v=2")).call()).status(), 200);
+    for route in ["link.js", "data.json", ".env.json", "other.txt", "%2e%2e/outside.js", "%2fetc/hosts"] {
+        assert_eq!(answer(a.client.get(&format!("{base}/{route}")).call()).status(), 404);
+    }
+    assert_eq!(answer(a.client.get(&format!("{origin}/api/state")).call()).status(), 404);
+    assert_eq!(answer(a.req("/api/state").set("Origin", &origin).call()).status(), 403);
+}

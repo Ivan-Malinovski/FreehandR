@@ -43,6 +43,8 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 rfd = { version = "0.18", optional = true }
 
 tempfile = "3.10"
+csv = "1.4"
+percent-encoding = "2.3"
 
 [profile.release]
 lto = "thin"

@@ -166,6 +166,9 @@ impl Hub {
                     "models" => models_reply(&c.config())?,
                     "export" => return Ok(files::export(&c, q["format"] == "md")),
                     "file" => return files::image(&c, s(q, "path")),
+                    "file-info" | "file-preview" | "pdf" | "download" => {
+                        return self.document(&c, action, s(q, "path"))
+                    }
                     _ => return Err(Error::missing()),
                 }
             }
@@ -213,6 +216,7 @@ impl Hub {
                 let c = self.controller(sid)?;
                 let text = s(d, "text");
                 match *action {
+                    "file-action" => self.file_action(&c, d),
                     "message" => {
                         let images = files::attached(&c, d)?;
                         let mode = match d.get("mode") {

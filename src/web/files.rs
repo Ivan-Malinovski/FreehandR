@@ -1,5 +1,6 @@
 //! Files named in a reply have to stay under the actual session's roots. Always check the resolved path
 //! and content type. No document or model-written HTML is served as active content on the app origin.
+mod documents;
 use super::{live::Conversation, sidebar, Error, Reply, Result};
 use crate::{
     control::{Images, IMAGES_MAX},
@@ -13,7 +14,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-fn encoded(s: &str) -> String {
+pub(super) fn encoded(s: &str) -> String {
     let mut value = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -58,7 +59,7 @@ pub(super) fn export(c: &Conversation, md: bool) -> Reply {
         .header("Content-Security-Policy", "sandbox")
 }
 
-fn read(path: &Path, limit: u64, msg: &str) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: u64, msg: &str) -> Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

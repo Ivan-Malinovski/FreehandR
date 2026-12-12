@@ -5,6 +5,7 @@ mod daemon;
 mod files;
 mod http;
 mod live;
+mod preview;
 mod routes;
 mod sidebar;
 mod storage;
@@ -63,6 +64,7 @@ struct Hub {
     port: u16,
     token: String,
     tickets: Mutex<access::Tickets>,
+    previews: preview::Previews,
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
     build: String,
     closing: AtomicBool,
@@ -77,6 +79,7 @@ impl Hub {
             port,
             token: access::token(),
             tickets: Mutex::default(),
+            previews: preview::Previews::default(),
             sessions: Mutex::default(),
             build: if background { daemon::build()? } else { String::new() },
             closing: false.into(),
