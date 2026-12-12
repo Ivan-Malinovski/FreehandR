@@ -179,6 +179,8 @@ pub struct Input {
     pub help: bool,
     help_page: usize,
     pub height: usize,
+    // The input keeps its place while the cursor moves around inside a long draft.
+    input_scroll: std::cell::Cell<usize>,
     pub ctrl_x: bool,
     pub last_esc: Option<Instant>,
     pub history: Vec<String>,
@@ -220,6 +222,7 @@ impl Input {
             help: false,
             help_page: 0,
             height: 24,
+            input_scroll: std::cell::Cell::new(0),
             ctrl_x: false,
             last_esc: None,
             history,
@@ -756,9 +759,9 @@ pub fn fit(s: &str, width: usize) -> String {
 }
 
 /// The text broken into rows of *room* cells, and the row and column of byte offset *at*.
-fn wrap(text: &str, at: usize, room: usize) -> (Vec<String>, (usize, usize)) {
+fn wrap(text: &str, at: usize, room: usize, first_indent: usize) -> (Vec<String>, (usize, usize)) {
     let mut rows = vec![String::new()];
-    let mut col = 0;
+    let mut col = first_indent;
     let mut cursor = None;
     for (i, c) in text.char_indices() {
         if c == '\n' {
@@ -780,14 +783,12 @@ fn wrap(text: &str, at: usize, room: usize) -> (Vec<String>, (usize, usize)) {
         rows.last_mut().unwrap().push(shown);
         col += w;
     }
-    let cursor = cursor.unwrap_or_else(|| {
-        if col >= room {
-            rows.push(String::new());
-            (rows.len() - 1, 0)
-        } else {
-            (rows.len() - 1, col)
-        }
-    });
+    // BufferControl reserves space for a cursor after the last character, even on an empty draft.
+    if col >= room {
+        rows.push(String::new());
+        col = 0;
+    }
+    let cursor = cursor.unwrap_or((rows.len() - 1, col));
     (rows, cursor)
 }
 
@@ -1012,30 +1013,32 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     };
     rows.push(rule.clone());
     let top = rows.len();
-    let shell = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
-    let start = shell.min(input.at);
-    let (lines, (crow, ccol)) = wrap(&input.text[shell..], input.at - start, width - 3);
-    let prompt = if shell == 0 { paint("36;1", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
-    let indent = if shell == 0 || crow > 0 {
-        2
-    } else if input.at < shell {
-        start
-    } else {
-        shell + 1
-    };
-    let mut cursor = (top + crow, indent + ccol);
-    if let Some(find) = &input.find {
+    let cursor = if let Some(find) = &input.find {
         let (line, col) = find.row(width);
-        cursor = (top, col);
         rows.push(line);
-    } else if input.text.is_empty() {
-        let placeholder = if input.busy { BUSY_PLACEHOLDER } else { PLACEHOLDER };
-        rows.push(prompt.clone() + &paint("2", &fit(placeholder, width - 3)));
+        (top, col)
     } else {
-        for (i, line) in lines.iter().enumerate() {
-            rows.push(if i == 0 { prompt.clone() } else { "  ".into() } + line);
+        let shell = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
+        let prompt = if shell == 0 { paint("36;1", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
+        let placeholder = if input.busy { BUSY_PLACEHOLDER } else { PLACEHOLDER };
+        let empty = input.text.is_empty();
+        let text = if empty { placeholder } else { &input.text[shell..] };
+        // Continuation lines always have a two-cell prefix. Only an initial `!! ` takes a third cell.
+        let (lines, (crow, ccol)) = wrap(text, input.at.saturating_sub(shell), width - 2, shell.saturating_sub(1));
+        let visible = input.height.saturating_sub(top + 2).clamp(1, 12);
+        let start = input
+            .input_scroll
+            .get()
+            .min(lines.len().saturating_sub(visible))
+            .clamp((crow + 1).saturating_sub(visible), crow);
+        input.input_scroll.set(start);
+        for (i, line) in lines.into_iter().enumerate().skip(start).take(visible) {
+            let prefix = if i == 0 { prompt.as_str() } else { "  " };
+            let body = if empty { paint("2", &line) } else { line };
+            rows.push(format!("{prefix}{body}"));
         }
-    }
+        (top + crow - start, if input.at < shell { input.at } else { 2 + ccol })
+    };
     rows.push(rule);
     if input.menu_visible() {
         rows.extend(menu_rows(input, width));
@@ -2348,6 +2351,44 @@ mod tests {
     }
 
     #[test]
+    fn the_input_uses_the_last_column_and_wraps_both_placeholders() {
+        let mut input = Input::new(vec![]);
+        let frame = |input: &Input, width| input_frame(input, width, &footer(), Instant::now());
+        let f = frame(&input, 36);
+        assert_eq!(plain(&f.rows[2]), "› Ask anything · / commands · @ file");
+        assert_eq!(plain(&f.rows[3]), "  s");
+        assert_eq!(f.cursor, (2, 2));
+        let f = frame(&input, 37);
+        assert_eq!(plain(&f.rows[2]), format!("› {PLACEHOLDER}"));
+        assert_eq!(f.rows.len(), 6);
+        input.busy = true;
+        let f = frame(&input, 36);
+        assert_eq!(plain(&f.rows[5]), "  before its next step");
+        input.busy = false;
+        input.set("x".repeat(34));
+        assert_eq!(frame(&input, 36).cursor, (3, 2));
+        input.set("!!".to_owned() + &"x".repeat(67));
+        assert_eq!(frame(&input, 36).cursor, (4, 2));
+    }
+
+    #[test]
+    fn long_drafts_scroll_with_the_cursor_inside_twelve_rows() {
+        let mut input = Input::new(vec![]);
+        input.set((1..=14).map(|n| format!("line {n:02}")).collect::<Vec<_>>().join("\n"));
+        let frame = |input: &Input| input_frame(input, 46, &footer(), Instant::now());
+        let f = frame(&input);
+        assert_eq!(f.rows.len(), 16);
+        assert_eq!(f.cursor, (13, 9));
+        assert_eq!(plain(&f.rows[2]), "  line 03");
+        input.vertical(true);
+        assert_eq!(frame(&input).cursor, (12, 9));
+        input.at = 0;
+        assert_eq!(plain(&frame(&input).rows[2]), "› line 01");
+        input.height = 10;
+        assert!(frame(&input).rows.len() <= 10);
+    }
+
+    #[test]
     fn an_empty_input_shows_the_placeholder_and_the_cursor_at_its_start() {
         let f = input_frame(&Input::new(vec![]), 80, &footer(), Instant::now());
         assert_eq!(plain(&f.rows[2]), format!("› {PLACEHOLDER}"));
@@ -2538,16 +2579,16 @@ mod tests {
 
     #[test]
     fn long_text_wraps_and_the_cursor_follows() {
-        let (rows, cursor) = wrap("abcdefgh", 8, 5);
+        let (rows, cursor) = wrap("abcdefgh", 8, 5, 0);
         assert_eq!(rows, vec!["abcde", "fgh"]);
         assert_eq!(cursor, (1, 3));
-        let (rows, cursor) = wrap("abcde", 5, 5);
+        let (rows, cursor) = wrap("abcde", 5, 5, 0);
         assert_eq!(rows, vec!["abcde", ""]);
         assert_eq!(cursor, (1, 0));
-        let (rows, cursor) = wrap("ab\ncd", 2, 5);
+        let (rows, cursor) = wrap("ab\ncd", 2, 5, 0);
         assert_eq!(rows, vec!["ab", "cd"]);
         assert_eq!(cursor, (0, 2));
-        let (rows, cursor) = wrap("日本語", 6, 4); // two cells a character; byte 6 is before 語
+        let (rows, cursor) = wrap("日本語", 6, 4, 0); // two cells a character; byte 6 is before 語
         assert_eq!(rows, vec!["日本", "語"]);
         assert_eq!(cursor, (1, 0));
     }

@@ -72,6 +72,27 @@ SCENARIOS: dict[str, dict] = {
         ("key", "Enter"), ("wait", r"Worked for"), ("shot", "replied"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "input-wrap": dict(size=(36, 21), key=True, hold=0, replies=[[say("done")]], steps=[
+        ("wait", r"Ask anything"), ("shot", "empty"), ("resize", 37, 21), ("shot", "just-fits"),
+        ("resize", 36, 21), ("type", "1234567890" * 3 + "abcd"), ("shot", "edge"),
+        ("type", "日本語"), ("shot", "cjk"), ("key", "C-a"), ("type", "!!"), ("shot", "shell"),
+        ("key", "C-e", "C-u"), ("type", "wait"), ("key", "Enter"), ("held",), ("shot", "waiting"),
+        ("release",), ("wait", "Worked for"), ("key", "C-d"), ("exit", "exit"),
+    ]),
+    "input-height": dict(size=(46, 24), key=True, replies=[], steps=[
+        ("wait", "Ask anything"), ("paste", "\n".join(f"line {i:02d}" for i in range(1, 15))),
+        ("wait", "line 14"), ("shot", "bottom"), ("key", *(["Up"] * 13)), ("shot", "top"),
+        ("key", "C-c", "C-d"), ("exit", "exit"),
+    ]),
+    "markdown": dict(size=(70, 33), key=True, replies=[[say(
+        "## Changes\n\nCheck the command 执行完成后，请检查所有文件的内容（包括子文件夹），然后保存。\n\n"
+        "| Folder | Status message | Size |\n|:---|:---:|---:|\n"
+        "| tests/unit | Three local changes | 12345 |\n| 短い | **OK** | 1 |"
+    )]], steps=[
+        ("wait", r"Ask anything"), ("type", "show changes"), ("key", "Enter"),
+        ("wait", r"Worked for"), ("shot", "wide"), ("resize", 36, 33), ("shot", "narrow"),
+        ("resize", 60, 33), ("shot", "wider"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     # tests/test_tui_details.py: a message written while the model works waits for its next step (here the model has
     # none left: the message is the next turn)
     "queue": dict(size=(100, 30), key=True, hold=0, replies=[[say("first reply")], [say("second reply")]], steps=[

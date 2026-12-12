@@ -72,6 +72,19 @@ def cases():
             *summary("**Reading and writing files**\n\nI need to check version support.\nThere are two cases."),
             *summary("Checking the tests first.\nThen the server."), *reply("Done."),
         ], thinking=mode, width=32)
+    yield example("mixed Latin and CJK text", reply(
+        "The log says 执行命令（等待完成），稍后再试。 接着我会更新报告。日本語の「折り返し」も確認。"
+    ), width=29)
+    table = ("| Folder | Status message | Size |\n|:--|:-:|--:|\n"
+             "| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |")
+    for width in (40, 32, 28, 24, 16):
+        yield example(f"table at {width} columns", reply(table), width=width)
+    yield example("table without body", reply("| State | Bytes |\n|:---|---:|"), width=35)
+    yield example("empty cells", reply("| | |\n|---|---|\n| | |"), width=26)
+    yield example("links in cells", reply(
+        "| Path | Information |\n| --- | --- |\n| `lib.rs` | [read more](https://example.com) |\n"
+        "| `tests` | **One** then *two* |"
+    ), width=31)
     yield example("interrupted summary", summary("**Checking the server**\nAn explanation"), interrupt=True)
     yield example("truncated title", summary("A" * 120 + "\nBody"), thinking="full")
     yield example("context changes", [

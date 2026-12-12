@@ -442,7 +442,7 @@ pub fn wait<T: Send + 'static>(
         let mut rows = vec![];
         for text in &notes {
             for line in text.lines() {
-                rows.extend(super::wrap(line, line.len(), w.max(1)).0);
+                rows.extend(super::wrap(line, line.len(), w.max(1), 0).0);
             }
         }
         if rows.len() >= h {

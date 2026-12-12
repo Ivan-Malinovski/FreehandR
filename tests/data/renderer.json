@@ -419,6 +419,258 @@
   "text": " ├─ Done.\n"
  },
  {
+  "name": "mixed Latin and CJK text",
+  "width": 29,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "The log says 执行命令（等待完成），稍后再试。 接着我会更新报告。日本語の「折り返し」も確認。"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ The log says 执行命令（等\n │  待完成），稍后再试。 接着\n │  我会更新报告。日本語の\n │  「折り返し」も確認。\n"
+ },
+ {
+  "name": "table at 40 columns",
+  "width": 40,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Folder | Status message | Size |\n|:--|:-:|--:|\n| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌────────────┬─────────────┬───────┐\n │  │            │   Status    │       │\n │  │   Folder   │   message   │ Size  │\n │  ├────────────┼─────────────┼───────┤\n │  │ tests/unit │ Three local │ 12345 │\n │  │            │   changes   │       │\n │  ├────────────┼─────────────┼───────┤\n │  │ 短い       │     OK      │     1 │\n │  └────────────┴─────────────┴───────┘\n"
+ },
+ {
+  "name": "table at 32 columns",
+  "width": 32,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Folder | Status message | Size |\n|:--|:-:|--:|\n| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌────────┬─────────┬───────┐\n │  │        │ Status  │       │\n │  │ Folder │ message │ Size  │\n │  ├────────┼─────────┼───────┤\n │  │ tests… │  Three  │ 12345 │\n │  │        │  local  │       │\n │  │        │ changes │       │\n │  ├────────┼─────────┼───────┤\n │  │ 短い   │   OK    │     1 │\n │  └────────┴─────────┴───────┘\n"
+ },
+ {
+  "name": "table at 28 columns",
+  "width": 28,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Folder | Status message | Size |\n|:--|:-:|--:|\n| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌───────┬───────┬──────┐\n │  │       │ Stat… │      │\n │  │ Fold… │ mess… │ Size │\n │  ├───────┼───────┼──────┤\n │  │ test… │ Three │ 123… │\n │  │       │ local │      │\n │  │       │ chan… │      │\n │  ├───────┼───────┼──────┤\n │  │ 短い  │  OK   │    1 │\n │  └───────┴───────┴──────┘\n"
+ },
+ {
+  "name": "table at 24 columns",
+  "width": 24,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Folder | Status message | Size |\n|:--|:-:|--:|\n| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌─────┬─────┬──────┐\n │  │     │ St… │      │\n │  │ Fo… │ me… │ Size │\n │  ├─────┼─────┼──────┤\n │  │ te… │ Th… │ 123… │\n │  │     │ lo… │      │\n │  │     │ ch… │      │\n │  ├─────┼─────┼──────┤\n │  │ 短  │ OK  │    1 │\n │  │ い  │     │      │\n │  └─────┴─────┴──────┘\n"
+ },
+ {
+  "name": "table at 16 columns",
+  "width": 16,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Folder | Status message | Size |\n|:--|:-:|--:|\n| tests/unit | Three local changes | 12345 |\n| 短い | OK | 1 |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌───┬───┬──┐\n │  │   │ … │  │\n │  │ … │ … │  │\n │  ├───┼───┼──┤\n │  │ … │ … │  │\n │  │   │ … │  │\n │  │   │ … │  │\n │  ├───┼───┼──┤\n │  │ … │ … │  │\n │  │ … │   │  │\n │  └───┴───┴──┘\n"
+ },
+ {
+  "name": "table without body",
+  "width": 35,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| State | Bytes |\n|:---|---:|"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌───────┬───────┐\n │  │ State │ Bytes │\n │  ├───────┼───────┤\n │  └───────┴───────┘\n"
+ },
+ {
+  "name": "empty cells",
+  "width": 26,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| | |\n|---|---|\n| | |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌──┬──┐\n │  │  │  │\n │  ├──┼──┤\n │  │  │  │\n │  └──┴──┘\n"
+ },
+ {
+  "name": "links in cells",
+  "width": 31,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "| Path | Information |\n| --- | --- |\n| `lib.rs` | [read more](https://example.com) |\n| `tests` | **One** then *two* |"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ ┌────────┬────────────────┐\n │  │  Path  │  Information   │\n │  ├────────┼────────────────┤\n │  │ lib.rs │ read more      │\n │  │        │ (https://exam… │\n │  ├────────┼────────────────┤\n │  │ tests  │ One then two   │\n │  └────────┴────────────────┘\n"
+ },
+ {
   "name": "interrupted summary",
   "width": 80,
   "thinking": "titles",

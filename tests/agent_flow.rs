@@ -683,7 +683,7 @@ fn a_rejected_image_is_removed_before_retrying() {
 // A stream that carries only keep-alives is as stalled as a silent one (Python's tests/test_stream_stall.py, upstream
 // 036da27). The socket timeout counts bytes, and a service, or a proxy in front of it, that has stopped producing a
 // reply can go on sending SSE comments or ping events for hours. Each one used to reset the timeout, so the call
-// neither failed nor was retried. Python's WebSocket case has no counterpart here: this port streams over HTTP only.
+// neither failed nor was retried. tests/steering.rs checks the same behavior with WebSocket pings.
 
 const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
 const COMMENT: &str = ": keep-alive\n\n";

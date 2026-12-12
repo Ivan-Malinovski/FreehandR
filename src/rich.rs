@@ -97,27 +97,51 @@ pub fn expand_tabs(line: &[Seg], size: usize) -> Line {
     out
 }
 
-/// The words of a line as rich's `_wrap.words` finds them (`\s*\S+\s*`): the char offsets of each word with
-/// the spaces after it, the first one also with the spaces before it.
+/// Upstream's `style._words` treats a CJK character as a word, with opening punctuation attached
+/// to the following character and closing punctuation attached to the preceding word.
 fn words(chars: &[char]) -> Vec<(usize, usize)> {
+    fn cjk(c: char) -> bool {
+        matches!(c, '\u{2e80}'..='\u{2fff}' | '\u{3040}'..='\u{30ff}' | '\u{3100}'..='\u{31ff}'
+            | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}')
+    }
+    let open = |c: char| !c.is_ascii() && "（「『【《〈〔［｛“‘".contains(c);
+    let close = |c: char| !c.is_ascii() && "，。、；：！？）」』】》〉〕］｝”’…—·％".contains(c);
     let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
-        let mut j = i;
-        while j < chars.len() && chars[j].is_whitespace() {
-            j += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
         }
-        if j == chars.len() {
+        if i == chars.len() {
             break;
         }
-        while j < chars.len() && !chars[j].is_whitespace() {
-            j += 1;
+        let before = i;
+        while i < chars.len() && open(chars[i]) {
+            i += 1;
         }
-        while j < chars.len() && chars[j].is_whitespace() {
-            j += 1;
+        if i < chars.len() && cjk(chars[i]) {
+            i += 1;
+        } else if i != before || close(chars[i]) {
+            while i < chars.len() && (open(chars[i]) || close(chars[i])) {
+                i += 1;
+            }
+        } else {
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_whitespace() || cjk(c) || open(c) || close(c) {
+                    break;
+                }
+                i += 1;
+            }
         }
-        out.push((i, j));
-        i = j;
+        while i < chars.len() && close(chars[i]) {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        out.push((start, i));
     }
     out
 }
@@ -197,24 +221,17 @@ fn divide(line: &[Seg], at: &[usize]) -> Vec<Line> {
     let mut pos = 0;
     for s in line {
         let mut rest = s.text.as_str();
-        loop {
-            let n = rest.chars().count();
-            match cuts.peek() {
-                Some(&c) if c < pos + n => {
-                    let byte = rest.char_indices().nth(c - pos).map_or(rest.len(), |(b, _)| b);
-                    push(out.last_mut().unwrap(), &rest[..byte], &s.style);
-                    out.push(vec![]);
-                    rest = &rest[byte..];
-                    pos = c;
-                    cuts.next();
-                }
-                _ => {
-                    push(out.last_mut().unwrap(), rest, &s.style);
-                    pos += n;
-                    break;
-                }
-            }
+        let end = pos + rest.chars().count();
+        while let Some(&cut) = cuts.peek().filter(|&&cut| cut < end) {
+            let byte = rest.char_indices().nth(cut - pos).map_or(rest.len(), |(b, _)| b);
+            push(out.last_mut().unwrap(), &rest[..byte], &s.style);
+            out.push(vec![]);
+            rest = &rest[byte..];
+            pos = cut;
+            cuts.next();
         }
+        push(out.last_mut().unwrap(), rest, &s.style);
+        pos = end;
     }
     out
 }
@@ -304,6 +321,36 @@ pub(crate) fn wrap_for(text: &[Seg], width: usize, tab_size: usize, marked: bool
                         piece.push(seg(mark, ""));
                     }
                 }
+            }
+            out.push(piece);
+        }
+    }
+    out
+}
+
+/// Rich tables break between words. A single word wider than its cell gets an ellipsis.
+pub(crate) fn cell_lines(text: &[Seg], width: usize, trim: bool) -> Vec<Line> {
+    if width == 0 {
+        return vec![vec![]];
+    }
+    let mut out = vec![];
+    for line in split_lines(text) {
+        let line = expand_tabs(&line, 8);
+        let chars: Vec<_> = plain(&line).chars().collect();
+        for piece in divide(&line, &divide_line(&chars, width, false)) {
+            let mut piece = rstrip_end(piece, if trim { 0 } else { width });
+            if line_len(&piece) > width {
+                let style = piece
+                    .iter()
+                    .scan(0, |used, s| {
+                        *used += cell_len(&s.text);
+                        Some((*used, &s.style))
+                    })
+                    .find(|(used, _)| *used >= width)
+                    .map(|(_, style)| style.clone())
+                    .unwrap_or_default();
+                piece = truncate(piece, width - 1);
+                piece.push(seg("…", style));
             }
             out.push(piece);
         }
@@ -483,6 +530,14 @@ mod tests {
     fn styles_follow_their_text_across_lines() {
         let out = wrap(&[seg("one ", "a"), seg("two three", "b")], 8);
         assert_eq!(out, vec![vec![seg("one ", "a"), seg("two ", "b")], vec![seg("three", "b")]]);
+    }
+
+    #[test]
+    fn cjk_words_share_lines_with_latin_text_and_keep_their_punctuation() {
+        assert_eq!(lines("Mixed 中文排版！中文的测试", 12), ["Mixed 中文排", "版！中文的测", "试"]);
+        assert_eq!(lines("日本語の「長い」見出しを試す。", 10), ["日本語の", "「長い」見", "出しを試", "す。"]);
+        assert_eq!(lines("Hello（世界），Python版本 ready", 13), ["Hello（世", "界），Python", "版本 ready"]);
+        assert_eq!(lines("한글로 문장을 테스트합니다.", 11), ["한글로 문장", "을 테스트합", "니다."]);
     }
 
     #[test]

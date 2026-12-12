@@ -340,51 +340,91 @@ fn list(start: Option<u64>, items: &[Item], width: usize, marked: bool) -> Vec<L
     out
 }
 
-/// A table in a full box (rich's `box.SQUARE`), a line between rows. For now each column is as wide as its widest
-/// cell; rich's way of narrowing columns that do not fit comes next.
-fn table(head: &[Cell], rows: &[Vec<Cell>], _width: usize) -> Vec<Line> {
-    let n = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
-    let mut widths = vec![1; n];
+/// Column measurements include one space on each side. Rich shrinks the widest columns together
+/// until the table fits, rounding each share of the remaining excess to the nearest even integer.
+fn widths(head: &[Cell], rows: &[Vec<Cell>], width: usize) -> Vec<usize> {
+    let count = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let room = width.saturating_sub(count + 1);
+    let mut widths = vec![2.min(room); count];
     for row in std::iter::once(head).chain(rows.iter().map(Vec::as_slice)) {
-        for (i, c) in row.iter().enumerate() {
-            widths[i] = widths[i].max(rich::line_len(&c.text));
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max((rich::line_len(&cell.text) + 2).min(room));
         }
     }
-    let border = "markdown.table.border";
-    let rule = |l: &str, m: &str, r: &str| -> Line {
-        let parts: Vec<String> = widths.iter().map(|w| "\u{2500}".repeat(w + 2)).collect();
-        vec![seg(format!("{l}{}{r}", parts.join(m)), border)]
-    };
-    // the Freehand's `_Table` centers the headings; a cell keeps the alignment its column was given
-    let row_line = |cells: &[Cell], head: bool| -> Line {
-        let mut l = vec![seg("\u{2502}", border)];
-        for (i, w) in widths.iter().enumerate() {
-            let text = cells.get(i).map(|c| c.text.clone()).unwrap_or_default();
-            let pad = w - rich::line_len(&text);
-            let align = if head { Alignment::Center } else { cells.get(i).map_or(Alignment::None, |c| c.align) };
-            let left = match align {
-                Alignment::Center => pad / 2,
-                Alignment::Right => pad,
-                Alignment::Left | Alignment::None => 0,
-            };
-            l.push(seg(" ".repeat(1 + left), ""));
-            l.extend(text);
-            l.push(seg(" ".repeat(pad - left + 1), ""));
-            l.push(seg("\u{2502}", border));
+    let mut excess = widths.iter().sum::<usize>().saturating_sub(room);
+    while excess > 0 {
+        let widest = *widths.iter().max().unwrap();
+        let next = widths.iter().copied().filter(|&w| w < widest).max().unwrap_or(0);
+        let mut remaining = widths.iter().filter(|&&w| w == widest).count();
+        for w in widths.iter_mut().filter(|w| **w == widest) {
+            let share = (excess as f64 / remaining as f64).round_ties_even() as usize;
+            let shrink = share.min(widest - next);
+            *w -= shrink;
+            excess -= shrink;
+            remaining -= 1;
         }
-        l
-    };
-    let mut out = vec![rule("\u{250c}", "\u{252c}", "\u{2510}")];
+    }
+    widths
+}
+
+fn table_row(cells: &[Cell], widths: &[usize], heading: bool) -> Vec<Line> {
+    let mut columns = vec![];
+    let mut height = 1;
+    for (i, &w) in widths.iter().enumerate() {
+        let align = if heading { Alignment::Center } else { cells.get(i).map_or(Alignment::None, |c| c.align) };
+        let text = cells.get(i).map_or(&[][..], |c| &c.text);
+        let lines = rich::cell_lines(text, w.saturating_sub(2), matches!(align, Alignment::Center | Alignment::Right));
+        height = height.max(lines.len());
+        columns.push((align, lines));
+    }
+
+    let edge = seg("│", "markdown.table.border");
+    let mut result = vec![vec![edge.clone()]; height];
+    for ((align, lines), &w) in columns.into_iter().zip(widths) {
+        // Short headings sit on the last header line. Body cells start on the first line of the row.
+        let skip = if heading { height - lines.len() } else { 0 };
+        let mut pieces = lines.into_iter();
+        for (i, row) in result.iter_mut().enumerate() {
+            let text = if i < skip { None } else { pieces.next() };
+            if let Some(text) = text.filter(|_| w > 2) {
+                let space = w - rich::line_len(&text) - 2;
+                let left = match align {
+                    Alignment::Center => space / 2,
+                    Alignment::Right => space,
+                    Alignment::Left | Alignment::None => 0,
+                };
+                row.push(seg(" ".repeat(left + 1), ""));
+                row.extend(if heading { styled(text, "markdown.table.header") } else { text });
+                row.push(seg(" ".repeat(space - left + 1), ""));
+            } else if w > 0 {
+                row.push(seg(" ".repeat(w), ""));
+            }
+            row.push(edge.clone());
+        }
+    }
+    result
+}
+
+fn table(head: &[Cell], rows: &[Vec<Cell>], width: usize) -> Vec<Line> {
+    let widths = widths(head, rows, width);
+    let parts: Vec<_> = widths.iter().map(|&w| "─".repeat(w)).collect();
+    let rule =
+        |l: &str, m: &str, r: &str| -> Line { vec![seg(format!("{l}{}{r}", parts.join(m)), "markdown.table.border")] };
+    let mut out = vec![rule("┌", "┬", "┐")];
     if !head.is_empty() {
-        out.push(row_line(head, true));
+        out.extend(table_row(head, &widths, true));
+        out.push(rule("├", "┼", "┤"));
     }
-    for (i, r) in rows.iter().enumerate() {
-        if i > 0 || !head.is_empty() {
-            out.push(rule("\u{251c}", "\u{253c}", "\u{2524}"));
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(rule("├", "┼", "┤"));
         }
-        out.push(row_line(r, false));
+        out.extend(table_row(row, &widths, false));
     }
-    out.push(rule("\u{2514}", "\u{2534}", "\u{2518}"));
+    out.push(rule("└", "┴", "┘"));
+    if width <= widths.len() {
+        return out.into_iter().map(|line| rich::truncate(line, width)).collect();
+    }
     out
 }
 
