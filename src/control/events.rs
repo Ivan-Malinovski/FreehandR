@@ -15,7 +15,7 @@ use std::time::Duration;
 
 pub(crate) const OUTPUT_MAX: usize = 20_000;
 
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     let n = text.chars().count();
     if n <= OUTPUT_MAX {
         return text.to_string();

@@ -80,6 +80,10 @@ fn read(file: &Path, limit: u64) -> Option<String> {
 }
 
 pub fn available(cwd: &Path, project: bool) -> Vec<Command> {
+    available_except(cwd, project, None)
+}
+
+pub(crate) fn available_except(cwd: &Path, project: bool, reserved: Option<&[&str]>) -> Vec<Command> {
     let mut found = BTreeMap::new();
     for &(name, about, _) in BUILTIN {
         found.insert(
@@ -111,13 +115,21 @@ pub fn available(cwd: &Path, project: bool) -> Vec<Command> {
             }
         }
     }
-    for (name, _) in crate::repl::HELP {
-        found.remove(name.trim_start_matches('/'));
+    if let Some(names) = reserved {
+        found.retain(|name, _| !names.contains(&name.as_str()));
+    } else {
+        for (name, _) in crate::repl::HELP {
+            found.remove(name.trim_start_matches('/'));
+        }
     }
     found.into_values().collect()
 }
 
 pub fn expand(cwd: &Path, text: &str, project: bool) -> Option<String> {
+    expand_except(cwd, text, project, None)
+}
+
+pub(crate) fn expand_except(cwd: &Path, text: &str, project: bool, reserved: Option<&[&str]>) -> Option<String> {
     let raw = text.trim().strip_prefix('/')?;
     let (name, rest) = raw.split_once(' ').unwrap_or((raw, ""));
     let name = name.to_lowercase();
@@ -125,7 +137,7 @@ pub fn expand(cwd: &Path, text: &str, project: bool) -> Option<String> {
         return None;
     }
     let args = rest.trim();
-    let command = available(cwd, project).into_iter().find(|c| c.name == name)?;
+    let command = available_except(cwd, project, reserved).into_iter().find(|c| c.name == name)?;
     let template = match command.kind {
         "builtin" => BUILTIN.iter().find(|c| c.0 == name)?.2.to_string(),
         "skill" => {

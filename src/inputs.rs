@@ -29,7 +29,7 @@ impl FileIndex {
         Self { root: root.to_owned(), loaded: None, paths: Vec::new() }
     }
 
-    fn scan(&self) -> Vec<String> {
+    pub(crate) fn scan(&self) -> Vec<String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.root).args(["-c", "core.fsmonitor=false", "ls-files", "-z", "-co", "--exclude-standard"]);
         if let Ok(output) = capture(&mut cmd, &[], Duration::from_secs(5), 32 * 1024 * 1024) {

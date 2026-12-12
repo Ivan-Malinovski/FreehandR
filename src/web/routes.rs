@@ -1,0 +1,290 @@
+use super::{access, files, live::Conversation, storage, Error, Hub, Reply, Result};
+use crate::{
+    control, inputs, mcp, modelicons, models, projects, pyjson,
+    runtime::{agent::VERSION, auth},
+    session, usercommands,
+    util::{self, s, Obj},
+};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::Ordering, Arc};
+
+const RESERVED: &[&str] = &[
+    "new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp", "skills",
+    "login", "settings", "help", "pin", "archive",
+];
+
+fn models_reply(cfg: &Obj) -> Result<Value> {
+    models::reply(cfg).map_err(|e| Error::new(502, &e.message).code(&format!("discovery_{}", e.code)))
+}
+
+fn message_number(d: &Value) -> usize {
+    d["n"].as_u64().map(|v| v as usize).or_else(|| s(d, "n").parse().ok()).unwrap_or(usize::MAX)
+}
+
+impl Hub {
+    pub(super) fn idle_folder(&self, dir: &Path) -> Result<()> {
+        let same = |path: &Path| path.canonicalize().as_deref().unwrap_or(path) == dir;
+        let sessions = self.sessions.lock().unwrap().clone();
+        if sessions.values().any(|v| same(&v.workdir()) && v.busy_or_elsewhere())
+            || session::all_sessions()
+                .iter()
+                .any(|i| i.cwd().is_some_and(|cwd| same(Path::new(&cwd))) && super::live::locked(&i.path))
+        {
+            return Err(Error::refused("A session is working in this folder."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn controller(&self, sid: &str) -> Result<Arc<Conversation>> {
+        if !mcp::valid_name(sid) || self.closing.load(Ordering::Acquire) {
+            return Err(Error::missing());
+        }
+        let dir = session::sessions_dir().join(sid);
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(c) = sessions.get(sid) {
+            return Ok(c.clone());
+        }
+        if dir.is_symlink()
+            || dir.join(".state").is_symlink()
+            || dir.join("session.json").is_symlink()
+            || dir.join("config.json").is_symlink()
+        {
+            return Err(Error::missing());
+        }
+        let info = session::info(&dir).ok_or_else(|| Error::new(404, "No such session."))?;
+        let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
+        let c = Conversation::open(dir, cwd)?;
+        sessions.insert(sid.to_string(), c.clone());
+        Ok(c)
+    }
+
+    fn create(&self, d: &Value) -> Result<Value> {
+        if session::read_settings().is_err() {
+            return Err(Error::new(
+                409,
+                "Fix the invalid configuration in Service health before starting a conversation.",
+            ));
+        }
+        let cwd = self.location(d)?;
+        if let Some(path) = cwd.as_ref() {
+            if session::trust(path).is_none() {
+                let mut e = Error::new(409, "Do you trust the files in this folder?").code("needs_trust");
+                e.data["project"] = json!(session::project_key(path));
+                return Err(e);
+            }
+        }
+        let dir = session::create_for(cwd.as_deref(), true, &Obj::new(), true, true)?;
+        if let Some(path) =
+            cwd.filter(|p| projects::Settings::load().projects.hidden.contains(&p.display().to_string()))
+        {
+            projects::list_project(&path, true).map_err(Error::refused)?;
+        }
+        let id = dir.file_name().unwrap().to_string_lossy();
+        self.controller(&id)?;
+        Ok(json!({"id":id}))
+    }
+
+    fn commands(&self, q: &Value) -> Result<Value> {
+        let (dir, project) = if !s(q, "session").is_empty() {
+            let c = self.controller(s(q, "session"))?;
+            (c.cwd.clone(), c.trusted())
+        } else {
+            let cwd = self.location(q)?;
+            let trusted = cwd.as_deref().and_then(session::trust) == Some(true);
+            (cwd.unwrap_or_else(auth::home), trusted)
+        };
+        let entries = usercommands::available_except(&dir, project, Some(RESERVED))
+            .into_iter()
+            .map(|c| json!({"name":c.name,"description":c.description,"kind":c.kind}))
+            .collect::<Vec<_>>();
+        Ok(json!({"commands":entries}))
+    }
+
+    fn files(&self, q: &Value) -> Result<Value> {
+        let Some(cwd) = self.location(q)? else { return Ok(json!({"files":[]})) };
+        let mut names = inputs::FileIndex::new(&cwd).scan();
+        let query = s(q, "q").to_lowercase();
+        names.retain(|n| n.to_lowercase().contains(&query));
+        names.sort_by_cached_key(|n| {
+            let name = n.rsplit('/').next().unwrap_or("").to_lowercase();
+            (!name.contains(&query), !name.starts_with(&query), n.chars().count())
+        });
+        names.truncate(30);
+        Ok(json!({"files":names}))
+    }
+
+    pub(super) fn get(&self, parts: &[&str], q: &Value) -> Result<Reply> {
+        let value = match parts {
+            ["api", "ticket"] => self.ticket(q)?,
+            ["api", "workbench", "bootstrap.js"] => {
+                let values = pyjson::dumps(&storage::read()?).replace('<', "\\u003c");
+                return Ok(Reply::data(
+                    "text/javascript; charset=utf-8",
+                    format!("window.freehandSavedState={values};").into_bytes(),
+                ));
+            }
+            ["api", "workbench", "state"] => storage::read()?,
+            ["api", "ping"] => {
+                json!({"build":self.build,"version":VERSION,"busy":self.busy(),"pid":std::process::id()})
+            }
+            ["api", "state"] => self.overview(q)?,
+            ["api", "commands"] => self.commands(q)?,
+            ["api", "files"] => self.files(q)?,
+            ["api", "models"] => {
+                let cwd = self.location(q)?;
+                models_reply(&session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new()))?
+            }
+            ["api", "archived"] => self.archived(q),
+            ["api", "search"] => self.search(q)?,
+            ["api", "sessions", id] => {
+                let c = self.controller(id)?;
+                let ticket = self.issue(&format!("/api/sessions/{id}/"), "")?;
+                json!({"state":c.state(),"history":control::history(&c.dir),
+                    "asset_ticket":ticket,"asset_ticket_expires_in":access::TTL})
+            }
+            ["api", "sessions", id, kind @ ("images" | "queued-images"), name] => {
+                let c = self.controller(id)?;
+                return files::picture(&c, name, *kind == "queued-images");
+            }
+            ["api", "sessions", id, action] => {
+                let c = self.controller(id)?;
+                match *action {
+                    "changes" => c.changes(q)?,
+                    "context" => c.context(),
+                    "rewind-preview" => {
+                        if c.busy_or_elsewhere() {
+                            return Err(Error::refused("This waits until the model is done."));
+                        }
+                        if self.idle_folder(&c.workdir()).is_err() {
+                            json!({"files":[],"off":"Another conversation is working in this folder. \
+                                Only the conversation will be undone."})
+                        } else {
+                            c.preview(message_number(q))?
+                        }
+                    }
+                    "models" => models_reply(&c.config())?,
+                    "export" => return Ok(files::export(&c, q["format"] == "md")),
+                    "file" => return files::image(&c, s(q, "path")),
+                    _ => return Err(Error::missing()),
+                }
+            }
+            _ => return Err(Error::missing()),
+        };
+        Ok(Reply::json(&value))
+    }
+
+    pub(super) fn post(&self, parts: &[&str], d: &Value) -> Result<Value> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(Error::new(503, "Freehand is closing."));
+        }
+        match parts {
+            ["api", "workbench", "state"] => storage::patch(d),
+            ["api", "model-icons"] => {
+                let mut icons = Obj::new();
+                for m in d["models"].as_array().into_iter().flatten().take(1000).filter_map(Value::as_str) {
+                    let name = util::clip(m, 200);
+                    icons.insert(name.clone(), json!(modelicons::icon_for(&name)));
+                }
+                Ok(json!({"icons":icons}))
+            }
+            ["api", "shutdown"] if !self.build.is_empty() => {
+                if self.busy() {
+                    return Err(Error::new(409, "Something is running here."));
+                }
+                self.closing.store(true, Ordering::Release);
+                Ok(json!({"ok":true}))
+            }
+            ["api", "trust"] => {
+                session::set_trust(&self.folder(s(d, "cwd"))?, d["trusted"] == true).map_err(Error::refused)?;
+                Ok(json!({"ok":true}))
+            }
+            ["api", "sessions"] => self.create(d),
+            ["api", "projects"] => {
+                let on = d["remove"] != true;
+                let path = if on { self.folder(s(d, "path"))? } else { Path::new(s(d, "path")).into() };
+                if path.as_os_str().is_empty() {
+                    return Err(Error::bad("Which folder?"));
+                }
+                projects::list_project(&path, on).map_err(Error::refused)?;
+                Ok(json!({"path":path}))
+            }
+            ["api", "sessions", sid, action] => {
+                let c = self.controller(sid)?;
+                let text = s(d, "text");
+                match *action {
+                    "message" => {
+                        let images = files::attached(&c, d)?;
+                        let mode = match d.get("mode") {
+                            Some(v) => v.as_str().unwrap_or(""),
+                            None => "steer",
+                        };
+                        let expanded = usercommands::expand_except(&c.cwd, text, c.trusted(), Some(RESERVED));
+                        Ok(json!({"result":c.send(expanded.as_deref().unwrap_or(text),images,mode)?}))
+                    }
+                    "branch" => c.branch(message_number(d)),
+                    "undo" | "put-back" => {
+                        self.idle_folder(&c.workdir())?;
+                        let mut done = if *action == "undo" { c.undo(None)? } else { c.put_back()? };
+                        done["state"] = c.state();
+                        Ok(done)
+                    }
+                    "revert-files" => {
+                        let paths = d["paths"]
+                            .as_array()
+                            .filter(|a| !a.is_empty())
+                            .and_then(|a| a.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+                            .ok_or_else(|| Error::bad("Choose the files to put back."))?;
+                        self.idle_folder(&c.workdir())?;
+                        c.undo(Some(paths))
+                    }
+                    "rewind" => {
+                        let what = s(d, "what");
+                        if c.busy_or_elsewhere() {
+                            return Err(Error::refused("This waits until the model is done."));
+                        }
+                        if matches!(what, "both" | "code") && self.idle_folder(&c.workdir()).is_err() {
+                            return Err(Error::new(
+                                409,
+                                "Another conversation is working in this folder. \
+                                Uncheck ‘Revert file changes’ to undo the conversation only, \
+                                or stop that conversation first.",
+                            )
+                            .code("folder_busy"));
+                        }
+                        let mut done = c.rewind(message_number(d), what, d["force"] == true)?;
+                        done["state"] = c.state();
+                        Ok(done)
+                    }
+                    "unqueue" => Ok(json!({"state":c.unqueue(text,s(d,"queue_id"))?})),
+                    "interrupt" => {
+                        c.interrupt();
+                        Ok(json!({"ok":true}))
+                    }
+                    "shell" => c.shell(s(d, "command"), d["share"] != false),
+                    "config" => Ok(json!({"state":c.configure(s(d,"key"),&d["value"])?})),
+                    "title" => {
+                        let title = s(d, "title").split_whitespace().collect::<Vec<_>>().join(" ");
+                        session::set_title(&c.dir, &util::clip(&title, 200))?;
+                        let state = c.state();
+                        c.signal(json!({"type":"title","title":state["title"]}));
+                        Ok(json!({"state":state}))
+                    }
+                    "flag" => Ok(json!({"state":c.set_flag(s(d,"name"),d["on"]==true)?})),
+                    "delete" => {
+                        if c.busy_or_elsewhere() {
+                            return Err(Error::refused("This waits until the model is done."));
+                        }
+                        session::trash(&c.dir).map_err(Error::refused)?;
+                        c.signal(json!({"type":"deleted"}));
+                        c.close();
+                        self.sessions.lock().unwrap().remove(*sid);
+                        Ok(json!({"ok":true}))
+                    }
+                    _ => Err(Error::missing()),
+                }
+            }
+            _ => Err(Error::missing()),
+        }
+    }
+}

@@ -17,6 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// Only interfaces that can display a reply’s local images add this to the saved prompt.
+const DISPLAY_NOTE: &str = r#"
+## Displaying images
+
+In the web and desktop interfaces, show a local image in your reply with `![description](path/to/image.png)`.
+Paths can be absolute or relative to the working directory. Images must be in the working directory, session directory,
+or system temporary directory. Adding an image to your transcript lets you inspect it; it does not display it in your
+reply.
+"#;
 pub const PROMPT: &str = include_str!("prompt.md");
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const TRASHED_AT: &str = ".trashed-at";
@@ -961,7 +970,17 @@ pub fn create(
     cwd: Option<&Path>,
     interactive: bool,
     overrides: &Map<String, Value>,
+    project: bool,
+) -> std::io::Result<PathBuf> {
+    create_for(cwd, interactive, overrides, project, false)
+}
+
+pub(crate) fn create_for(
+    cwd: Option<&Path>,
+    interactive: bool,
+    overrides: &Map<String, Value>,
     mut project: bool,
+    web: bool,
 ) -> std::io::Result<PathBuf> {
     let sid = format!("{}-{}", util::strftime_local("%Y%m%d-%H%M%S"), uuid_hex(6));
     let d = sessions_dir().join(&sid);
@@ -975,7 +994,11 @@ pub fn create(
             w.canonicalize()?
         }
     };
-    std::fs::write(d.join("prompt.md"), format!("{PROMPT}{}", if interactive { INTERACTIVE_NOTE } else { "" }))?;
+    let display = if web { DISPLAY_NOTE } else { "" };
+    std::fs::write(
+        d.join("prompt.md"),
+        format!("{PROMPT}{display}{}", if interactive { INTERACTIVE_NOTE } else { "" }),
+    )?;
     let mut config = new_config(&cwd, interactive, overrides);
     // Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     // project skills out of the context.

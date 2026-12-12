@@ -58,12 +58,17 @@ freehand --provider anthropic --model claude-opus-5-5
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model MODEL
 freehand sessions                            # list, export or delete sessions
 freehand trace                               # what each model call sent and got back
+freehand web                                 # local browser interface, Ctrl-C to stop
+freehand web --no-open                       # print the private link without opening a browser
 freehand app                                 # the window: projects, conversations, the model's work
 freehand -c app                              # the window, on the latest session in this directory
 ```
 
 In the interactive mode, `/help` lists the commands. `!command` runs a command yourself and shares its output with
 the model. Ctrl-C stops a turn, Ctrl-D leaves.
+
+`freehand web` binds to loopback. Keep its sign-in link private. Anyone with the link can run commands as you.
+See [PORTING.md](PORTING.md) for the browser features currently available.
 
 `freehand app` is a native window (egui), drawn after the Python Freehand's browser interface: the same sidebar of
 projects, the same conversation view and the same composer. It reads and writes the same files as the Python

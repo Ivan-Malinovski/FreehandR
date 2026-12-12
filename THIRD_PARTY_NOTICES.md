@@ -4,8 +4,9 @@ This repository incorporates or derives from the following third-party open-sour
 are reproduced below. Runtime dependencies installed separately via PyPI or npm are governed by their own licenses.
 
 In this Rust port, Section 1 covers `assets/model-icons.json` (notice also in `assets/model-icons.LICENSE`), the copy
-of the Python `src/freehand/model-icons.json`. The other paths below name files of the Python Freehand (`Upstream`
-branch). Rust crates are governed by their own licenses (`Cargo.lock` lists them).
+of the Python `src/freehand/model-icons.json`. The upstream `src/freehand/web/` files are bundled in
+`assets/web/`, including the file icon license, with shared logos and the welcome tagline in `assets/`.
+The remaining paths refer to the Python Freehand (`Upstream` branch). Rust crates are governed by their own licenses (`Cargo.lock` lists them).
 
 ---
 

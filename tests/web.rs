@@ -1,0 +1,372 @@
+//! Black-box tests of the same loopback API used by the page. Both the project and Freehand home are disposable.
+mod common;
+use common::*;
+use freehand::{pyjson, session, util};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct App {
+    _tmp: tempfile::TempDir,
+    cwd: PathBuf,
+    home: PathBuf,
+    token: String,
+    base: String,
+    proc: Child,
+    client: ureq::Agent,
+}
+
+fn sandbox() -> (tempfile::TempDir, PathBuf, PathBuf, Command) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("freehand-home");
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &root)
+        .env("SHELL", "/bin/bash")
+        .env("FREEHAND_HOME", &home)
+        .current_dir(&cwd)
+        .arg("web");
+    (tmp, cwd, home, cmd)
+}
+
+fn line(reader: impl Read) -> Value {
+    let mut text = String::new();
+    BufReader::new(reader).read_line(&mut text).unwrap();
+    serde_json::from_str(&text).expect("web --json prints a JSON line")
+}
+
+fn decoded(response: ureq::Response) -> Value {
+    let mut buf = vec![];
+    response.into_reader().read_to_end(&mut buf).unwrap();
+    serde_json::from_slice(&buf).unwrap_or_default()
+}
+
+fn answer(result: Result<ureq::Response, ureq::Error>) -> ureq::Response {
+    match result {
+        Ok(v) | Err(ureq::Error::Status(_, v)) => v,
+        Err(ureq::Error::Transport(e)) => panic!("loopback request failed ({})", e.kind()),
+    }
+}
+
+impl App {
+    fn start(fake: Option<&Fake>) -> Self {
+        let (tmp, cwd, home, mut cmd) = sandbox();
+        if let Some(f) = fake {
+            util::write_json(
+                &home.join("config.json"),
+                &json!({"provider":"openai-responses","api_base":f.base,
+                "model":"offline","auth":"none","session_titles":"off"}),
+            )
+            .unwrap();
+        }
+        let mut proc = cmd.arg("--json").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+        let start = line(proc.stdout.take().unwrap());
+        assert_eq!(start["version"], freehand::runtime::agent::VERSION);
+        let (base, token) = start["url"].as_str().unwrap().split_once("/?token=").unwrap();
+        assert!(base.starts_with("http://127.0.0.1:") && token.len() >= 32);
+        let client = ureq::AgentBuilder::new().try_proxy_from_env(false).timeout(Duration::from_secs(10)).build();
+        Self { _tmp: tmp, cwd, home, token: token.into(), base: base.into(), proc, client }
+    }
+
+    fn req(&self, path: &str) -> ureq::Request {
+        self.client.get(&format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", self.token))
+    }
+    fn get(&self, path: &str) -> Value {
+        let resp = answer(self.req(path).call());
+        assert_eq!(resp.status(), 200, "{path}");
+        decoded(resp)
+    }
+    fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = answer(
+            self.client
+                .post(&format!("{}{path}", self.base))
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("Content-Type", "application/json")
+                .send_string(&pyjson::dumps(&body)),
+        );
+        (r.status(), decoded(r))
+    }
+    fn ok(&self, path: &str, body: Value) -> Value {
+        let (status, response) = self.post(path, body);
+        assert_eq!(status, 200, "{path}");
+        response
+    }
+    fn create(&self) -> String {
+        self.ok("/api/trust", json!({"trusted":true}));
+        self.ok("/api/sessions", json!({}))["id"].as_str().unwrap().into()
+    }
+    fn wait_idle(&self, path: &str) -> Value {
+        let start = Instant::now();
+        loop {
+            let v = self.get(path);
+            if v["state"]["busy"] == false {
+                return v;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        // SAFETY: only the test child receives the interrupt and it has not been reaped.
+        unsafe {
+            libc::kill(self.proc.id() as i32, libc::SIGINT);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Ok(Some(exit)) = self.proc.try_wait() {
+                if !std::thread::panicking() {
+                    assert!(exit.success())
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = self.proc.kill();
+        let _ = self.proc.wait();
+        if !std::thread::panicking() {
+            panic!("web failed to stop")
+        }
+    }
+}
+
+#[test]
+fn loopback_only_with_exact_host_origin_and_scoped_session_tickets() {
+    let a = App::start(None);
+    let root = answer(a.client.get(&a.base).call());
+    assert!(root.header("Content-Security-Policy").unwrap().contains("frame-ancestors 'none'"));
+    assert!(root.into_string().unwrap().contains("<title>Freehand</title>"));
+    for path in ["/app.css", "/app.js", "/api/model-icons/anthropic.svg"] {
+        assert_eq!(answer(a.req(path).call()).status(), 200);
+        assert_eq!(answer(a.req(path).set("Host", "different.local:80").call()).status(), 403);
+    }
+    assert_eq!(answer(a.client.get(&format!("{}/api/state", a.base)).call()).status(), 403);
+    assert_eq!(answer(a.req("/api/state").set("Origin", "https://example.org").call()).status(), 403);
+    assert_eq!(a.get("/api/state")["cwd"], json!(a.cwd));
+    assert_eq!(a.post("/api/sessions", json!({})).1["code"], "needs_trust");
+    let sid = a.create();
+    let path = format!("/api/sessions/{sid}");
+    let state = a.get(&path);
+    let ticket = state["asset_ticket"].as_str().unwrap();
+    let attach = |p: &str| answer(a.client.get(&format!("{}{p}", a.base)).query("ticket", ticket).call()).status();
+    for p in ["/api/state", &format!("{path}/context"), &format!("{path}/export")] {
+        assert_eq!(attach(p), 403);
+    }
+    std::fs::write(a.cwd.join("pixel.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let req = a.client.get(&format!("{}{path}/file", a.base)).query("path", "pixel.png").query("ticket", ticket);
+    assert_eq!(answer(req.call()).status(), 200);
+    let prompt = std::fs::read_to_string(a.home.join("sessions").join(sid).join("prompt.md")).unwrap();
+    assert!(prompt.starts_with(session::PROMPT) && prompt.contains("## Displaying images"));
+    assert!(prompt.ends_with(session::INTERACTIVE_NOTE));
+}
+
+#[test]
+fn rejects_ambiguous_or_unauthorized_posts_and_closes_instead_of_parsing_their_body() {
+    let a = App::start(None);
+    let host = a.base.strip_prefix("http://").unwrap();
+    for (extra, status) in [
+        ("Content-Length: 9999999999", 413),
+        ("Content-Length: 1\r\nContent-Length: 2", 400),
+        ("Content-Length: 0\r\nOrigin: null", 403),
+        ("Content-Length: 0\r\nHost: other", 400),
+        ("Transfer-Encoding: chunked", 400),
+        ("Content-Length: -1", 400),
+    ] {
+        let mut sock = TcpStream::connect(host).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let auth = format!("Authorization: Bearer {}", a.token);
+        write!(
+            sock,
+            "POST /api/trust HTTP/1.1\r\nHost: {host}\r\n{auth}\r\nContent-Type: application/json\r\n\
+            {extra}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        sock.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(response.to_lowercase().contains("connection: close"));
+    }
+    assert_eq!(a.get("/api/state")["trust"], Value::Null);
+}
+
+#[test]
+fn draft_revisions_merge_tabs_and_roll_back_a_bad_patch() {
+    let a = App::start(None);
+    let state = "/api/workbench/state";
+    let patch =
+        |seq: i64, n: &str, v: &str| a.ok(state, json!({"changes":{"freehand.drafts":{(n):v}},"client":"a","seq":seq}));
+    patch(2, "left", "kept");
+    patch(1, "left", "stale");
+    patch(1, "right", "also");
+    assert!(a.post(state, json!({"changes":{"theme":"light","unknown":"bad"}})).0 >= 400);
+    let values = a.get(state);
+    let drafts: Value = serde_json::from_str(values["freehand.drafts"].as_str().unwrap()).unwrap();
+    assert_eq!(drafts, json!({"left":"kept","right":"also"}));
+    assert!(values.get("theme").is_none());
+    let perm = std::fs::metadata(a.home.join("workbench.sqlite3")).unwrap().permissions();
+    assert_eq!(perm.mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_real_turn_is_shared_with_the_cli_and_can_be_exported_and_replayed() {
+    let server = serve(vec![responses_call("id", "printf ready > item.txt; cat item.txt"), responses_text("done")]);
+    let a = App::start(Some(&server));
+    let sid = a.create();
+    let path = format!("/api/sessions/{sid}");
+    assert_eq!(a.ok(&format!("{path}/message"), json!({"text":"write it"}))["result"], "started");
+    let read = a.wait_idle(&path);
+    assert_eq!(read["state"]["model_calls"], 2);
+    assert_eq!(read["history"][1]["output"], "ready");
+    assert_eq!(read["history"][2]["text"], "done");
+    assert_eq!(read["history"][3]["files"][0]["path"], "item.txt");
+    let dir = a.home.join("sessions").join(&sid);
+    assert_eq!(session::info(&dir).unwrap().title, "write it");
+    let html = answer(a.req(&format!("{path}/export")).call());
+    assert_eq!(html.header("Content-Security-Policy"), Some("sandbox"));
+    assert!(html.into_string().unwrap().contains("write it"));
+    assert_eq!(a.get("/api/state")["sessions"][0]["id"], sid);
+}
+
+#[test]
+fn web_undo_protects_other_edits_and_can_put_them_back_after_forcing_a_rewind() {
+    let server = serve(vec![responses_call("edit", "echo model > page"), responses_text("done")]);
+    let a = App::start(Some(&server));
+    let path = format!("/api/sessions/{}", a.create());
+    let file = a.cwd.join("page");
+    std::fs::write(&file, "before\n").unwrap();
+    a.ok(&format!("{path}/message"), json!({"text":"edit page"}));
+    a.wait_idle(&path);
+    let changes = a.get(&format!("{path}/changes"));
+    assert_eq!(changes["label"], "edit page");
+    assert!(changes["patch"].as_str().unwrap().contains("+model"));
+    assert_eq!(answer(a.req(&format!("{path}/changes?commit=HEAD")).call()).status(), 400);
+    std::fs::write(&file, "mine\n").unwrap();
+    let preview = a.get(&format!("{path}/rewind-preview?n=0"));
+    assert_eq!(preview["files"][0]["conflict"], true);
+    assert_eq!(a.post(&format!("{path}/undo"), json!({})).0, 409);
+    let rewind = format!("{path}/rewind");
+    assert_eq!(a.post(&rewind, json!({"n":0,"what":"both"})).0, 409);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    let result = a.ok(&rewind, json!({"n":0,"what":"both","force":true}));
+    assert_eq!(result["overwritten"], json!(["page"]));
+    assert_eq!(result["text"], "edit page");
+    assert_eq!(result["history"], json!([]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    a.ok(&format!("{path}/put-back"), json!({}));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert_eq!(a.post(&format!("{path}/put-back"), json!({})).0, 409);
+}
+
+#[test]
+fn a_branch_ends_at_the_chosen_reply_and_only_conversation_rewind_is_allowed_while_the_folder_is_busy() {
+    let server = serve(vec![responses_text("one"), responses_text("two")]);
+    let a = App::start(Some(&server));
+    let path = format!("/api/sessions/{}", a.create());
+    for _ in 0..2 {
+        a.ok(&format!("{path}/message"), json!({"text":"same"}));
+        a.wait_idle(&path);
+    }
+    let branch = a.ok(&format!("{path}/branch"), json!({"n":0}));
+    let id = branch["id"].as_str().unwrap();
+    let copy = a.get(&format!("/api/sessions/{id}"));
+    assert_eq!(copy["history"].as_array().unwrap().len(), 2);
+    assert_eq!(copy["history"][1]["text"], "one");
+    let source = a.get(&format!("{path}/context"));
+    let replies = |ctx: &Value| {
+        ctx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "assistant")
+            .map(|v| v["preview"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(replies(&source), ["one", "two"]);
+    let _lock = util::FileLock::exclusive(&a.home.join("sessions").join(id).join(".state/session.lock")).unwrap();
+    assert!(a.get(&format!("{path}/rewind-preview?n=1"))["off"].as_str().unwrap().contains("Another"));
+    let rewind = format!("{path}/rewind");
+    let (status, err) = a.post(&rewind, json!({"n":1,"what":"both"}));
+    assert_eq!(status, 409);
+    assert_eq!(err["code"], "folder_busy");
+    let result = a.ok(&rewind, json!({"n":1,"what":"conversation"}));
+    assert_eq!(result["history"], copy["history"]);
+    assert_eq!(replies(&a.get(&format!("{path}/context"))), ["one"]);
+}
+
+#[test]
+fn a_private_background_service_is_reused_replaced_and_exits_when_idle() {
+    let (_tmp, _cwd, home, mut command) = sandbox();
+    command.arg("--background").env("FREEHAND_WEB_IDLE_S", "3");
+    let mut launch = |name: &str| {
+        let output = command.env("FREEHAND_WEB_BUILD", name).output().unwrap();
+        assert!(output.status.success());
+        line(output.stdout.as_slice())
+    };
+    let path = home.join("web.json");
+    let first = launch("first");
+    assert_eq!(first["reused"], false);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(util::read_json(&path).unwrap()["build"], "first");
+    let same = launch("first");
+    assert!(same["url"] == first["url"] && same["reused"] == true && same["stale"] == false);
+    let second = launch("second");
+    assert!(second["url"] != first["url"] && second["reused"] == false);
+    assert_eq!(util::read_json(&path).unwrap()["build"], "second");
+    let end = Instant::now() + Duration::from_secs(12);
+    while path.exists() {
+        assert!(Instant::now() < end, "idle service did not exit");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(std::fs::read(home.join("web.log")).unwrap().is_empty());
+}
+
+#[test]
+fn partial_headers_and_body_can_arrive_on_separate_reads() {
+    let a = App::start(None);
+    let host = a.base.strip_prefix("http://").unwrap();
+    let mut socket = TcpStream::connect(host).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let pieces = [
+        format!("POST /api/trust HTTP/1.1\r\nHost: {host}\r\n"),
+        format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n", a.token),
+        "{\"trusted\":".to_string(),
+        "true}".to_string(),
+    ];
+    for piece in pieces {
+        socket.write_all(piece.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    assert_eq!(a.get("/api/state")["trust"], true);
+}
+
+#[test]
+fn discovery_lists_keyless_models_and_reports_only_the_safe_reason_for_failure() {
+    let fake = serve(vec![
+        Reply::Status(401, "not for the client".into()),
+        Reply::Status(200, r#"{"data":[{"id":"local-model"}]}"#.into()),
+    ]);
+    let a = App::start(Some(&fake));
+    let r = answer(a.req("/api/models").call());
+    assert_eq!(r.status(), 502);
+    let error = decoded(r);
+    assert_eq!(error["code"], "discovery_unauthorized");
+    assert!(error["error"].as_str().unwrap().contains("HTTP 401"));
+    assert!(!error.to_string().contains("not for the client"));
+    let id = a.create();
+    let data = a.get(&format!("/api/sessions/{id}/models"));
+    assert_eq!(data["models"], json!(["local-model"]));
+    assert!(fake.requests.lock().unwrap().iter().all(|r| r.header("Authorization").is_none()));
+}

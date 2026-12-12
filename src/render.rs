@@ -129,7 +129,7 @@ pub fn cost_text(agent: &Agent, long: bool) -> String {
 
 /// What a session cost, from its meta: "$0.40", on a ChatGPT plan "≈$0.40" (with " at API prices" when *long*),
 /// and nothing when the price is unknown or no call has been made.
-fn cost_of(m: &Map<String, Value>, long: bool) -> String {
+pub(crate) fn cost_of(m: &Map<String, Value>, long: bool) -> String {
     let known = m.get("cost_known").map(|v| crate::util::truthy(Some(v))).unwrap_or(true);
     if !known || m.get("input_tokens").and_then(Value::as_i64).unwrap_or(0) == 0 {
         return String::new();

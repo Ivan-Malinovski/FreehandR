@@ -124,6 +124,10 @@ fn id<'a>(entry: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Snapshots {
+    pub(crate) fn overwritten(&self) -> Option<(String, Vec<String>)> {
+        self.state.lock().unwrap().overwritten.clone()
+    }
+
     pub fn take_overwritten(&self) -> Option<(String, Vec<String>)> {
         self.state.lock().unwrap().overwritten.take()
     }

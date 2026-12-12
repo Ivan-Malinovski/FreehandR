@@ -27,26 +27,50 @@ pub fn scope(cfg: &Config) -> String {
 
 /// Do not pass third-party response bodies through to a picker or the browser.
 pub fn discovery_error(error: &str) -> String {
+    discovery_failure(error).message
+}
+
+#[derive(Debug)]
+pub struct DiscoveryError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl DiscoveryError {
+    fn credentials(message: impl Into<String>) -> Self {
+        Self { code: "credentials", message: message.into() }
+    }
+}
+
+pub(crate) fn discovery_failure(error: &str) -> DiscoveryError {
     let status = error
         .strip_prefix("HTTP ")
         .or_else(|| error.strip_prefix("Status { status: "))
         .and_then(|n| n.get(..3))
         .and_then(|n| n.parse::<u16>().ok());
-    match status {
-        Some(401) => "Authentication failed (HTTP 401). Check the API key or sign in again.".into(),
-        Some(403) => "Access denied (HTTP 403). Check this credential's permissions.".into(),
-        Some(n @ (404 | 405)) => format!(
-            "Model list endpoint not found or unsupported (HTTP {n}). \
+    let (code, message) = match status {
+        Some(401) => ("unauthorized", "Authentication failed (HTTP 401). Check the API key or sign in again.".into()),
+        Some(403) => ("forbidden", "Access denied (HTTP 403). Check this credential's permissions.".into()),
+        Some(n @ (404 | 405)) => (
+            "unsupported",
+            format!(
+                "Model list endpoint not found or unsupported (HTTP {n}). \
             Check the address; a model ID can still be entered manually."
+            ),
         ),
-        Some(408 | 504) => "Connection check timed out. Try again later.".into(),
-        Some(n) => format!("The service could not list models (HTTP {n}). Try again later."),
-        None if error.contains("Timeout") => "Connection check timed out. Try again later.".into(),
-        None => "Could not reach the service. Check the address and try again.".into(),
-    }
+        Some(408 | 504) => ("timeout", "Connection check timed out. Try again later.".into()),
+        Some(n) => ("http", format!("The service could not list models (HTTP {n}). Try again later.")),
+        None if error.contains("Timeout") => ("timeout", "Connection check timed out. Try again later.".into()),
+        None => ("network", "Could not reach the service. Check the address, network and TLS certificates.".into()),
+    };
+    DiscoveryError { code, message }
 }
 
 pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
+    discover(cfg).map_err(|e| e.message)
+}
+
+pub(crate) fn discover(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let name = setting(cfg, "provider", providers::RESPONSES);
     let base = setting(cfg, "api_base", providers::defaults(name).0);
     let mode = setting(cfg, "auth", "auto");
@@ -54,24 +78,25 @@ pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
     let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
     } else if mode == "google" {
-        return Err("Vertex AI does not list its models here; enter a model ID, like google/gemini-4-neon or \
-            claude-opus-5-5."
-            .into());
+        return Err(DiscoveryError::credentials(
+            "Vertex AI does not list its models here; enter a model ID, like google/gemini-4-neon or \
+            claude-opus-5-5.",
+        ));
     } else if name == providers::RESPONSES
         && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
         && agent::plan_signs(cfg)
     {
-        let token = auth::Store::default()
-            .access_token(false)
-            .map_err(|_| "Credentials are unavailable. Check the key variable or sign in again.")?;
+        let token = auth::Store::default().access_token(false).map_err(|_| {
+            DiscoveryError::credentials("Credentials are unavailable. Check the key variable or sign in again.")
+        })?;
         (name, base, Some(token))
     } else {
         let key = if mode == "none" { None } else { key(cfg) };
         if key.is_none() && name == providers::ANTHROPIC {
-            return Err(format!(
+            return Err(DiscoveryError::credentials(format!(
                 "No Anthropic API key: \x60freehand login anthropic\x60 saves one (or set \x24{}).",
                 setting(cfg, "api_key_env", "ANTHROPIC_API_KEY")
-            ));
+            )));
         }
         if key.is_none() && name != providers::CHAT && mode != "none" {
             return Ok(vec![]);
@@ -80,13 +105,13 @@ pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
     };
     cli::fetch_models(provider, token.as_deref().unwrap_or_default(), base)
         .map(|list| list.into_iter().map(|(slug, _, _)| slug).collect())
-        .map_err(|error| discovery_error(&error))
+        .map_err(|error| discovery_failure(&error))
 }
 
-pub fn reply(cfg: &Config) -> Result<Value, String> {
+pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
     let models = match session::saved_models(cfg) {
         Some(m) => m,
-        None => list(cfg)?,
+        None => discover(cfg)?,
     };
     let cache = session::models_cache();
     let efforts: Map<_, _> = models

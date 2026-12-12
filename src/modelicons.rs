@@ -121,7 +121,7 @@ fn list(v: &Value) -> Vec<String> {
 fn index() -> &'static Index {
     static INDEX: OnceLock<Index> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let data: Value = serde_json::from_str(include_str!("../../assets/model-icons.json")).unwrap_or(Value::Null);
+        let data: Value = serde_json::from_str(include_str!("../assets/model-icons.json")).unwrap_or(Value::Null);
         let mut sorted = list(&data["icons"]);
         sorted.sort();
         Index {

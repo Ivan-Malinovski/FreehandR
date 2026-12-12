@@ -1,0 +1,96 @@
+//! Summaries for the context inspector. Keep image data and opaque reasoning out of previews.
+use super::*;
+
+fn item_summary(item: &Value) -> Value {
+    let serialized = pyjson::to_string(item, pyjson::UNICODE);
+    let chars = serialized.chars().count();
+    let images = if chars < 5_000_000 {
+        serialized.matches("\"input_image\"").count() + serialized.matches("\"image\"").count()
+    } else {
+        0
+    };
+    let (role, typ) = (s(item, "role"), s(item, "type"));
+    let content = &item["content"];
+    let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+    let has = |t: &str| blocks.iter().any(|b| b["type"] == t);
+    let mut kind = if typ == "reasoning"
+        || (has("thinking") || has("redacted_thinking")) && !has("text") && !has("tool_use")
+    {
+        "reasoning"
+    } else if typ == "function_call" || role == "assistant" && (util::truthy(item.get("tool_calls")) || has("tool_use"))
+    {
+        "call"
+    } else if typ == "function_call_output" || role == "tool" || has("tool_result") {
+        "result"
+    } else if matches!(role, "user" | "assistant") {
+        role
+    } else {
+        "note"
+    };
+    let mut texts = vec![content.as_str().unwrap_or_default()];
+    for block in blocks {
+        if let Some(text) =
+            [s(block, "text"), s(block, "content"), s(&block["input"], "command")].into_iter().find(|x| !x.is_empty())
+        {
+            texts.push(text);
+        }
+    }
+    texts.push(s(item, "output"));
+    texts.extend(item["summary"].as_array().into_iter().flatten().map(|p| s(p, "text")));
+    let args;
+    if typ == "function_call" {
+        let raw = s(item, "arguments");
+        args = serde_json::from_str::<Value>(raw).unwrap_or_default();
+        let cmd = s(&args, "command");
+        texts.push(if cmd.is_empty() { raw } else { cmd });
+    }
+    for call in item["tool_calls"].as_array().into_iter().flatten() {
+        texts.push(s(&call["function"], "arguments"));
+    }
+    let preview = util::clip(&texts.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), 160);
+    if kind == "user" && preview.starts_with("[harness]") {
+        kind = "note";
+    }
+    json!({"kind":kind,"chars":chars,"preview":preview,"images":images})
+}
+
+impl Conversation {
+    pub fn context(&self) -> Value {
+        let v = self.inner.lock().unwrap();
+        let tokens = v.meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or_default();
+        let window = v.cfg.get("context_window").cloned();
+        let path = self.dir.join("transcript.json");
+        let mut rows: Vec<Value> = if let Some(session) = &v.session {
+            session.agent.items.iter().map(item_summary).collect()
+        } else {
+            let data = util::read_json(&path).unwrap_or_default();
+            data.get("items").unwrap_or(&data).as_array().into_iter().flatten().map(item_summary).collect()
+        };
+        drop(v);
+        let total = rows.iter().filter_map(|v| v["chars"].as_f64()).sum::<f64>().max(1.);
+        let per = if tokens == 0 { 0.25 } else { tokens as f64 / total };
+        for row in &mut rows {
+            row["tokens"] = json!((row["chars"].as_f64().unwrap_or_default() * per).round_ties_even() as u64);
+        }
+        json!({"items":rows,"tokens":tokens,"window":window,"path":path})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn previews_cover_all_transcript_formats_without_showing_image_bytes() {
+        let input = json!({"role":"user","content":[{"type":"input_text","text":"hello\n世界"},
+                            {"type":"input_image","image_url":"hidden"}]});
+        let summary = item_summary(&input);
+        assert_eq!(summary["preview"], "hello 世界");
+        assert_eq!(summary["images"], 1);
+        assert_eq!(item_summary(&json!({"role":"user","content":"[harness] context"}))["kind"], "note");
+        let call = json!({"role":"assistant","content":[{"type":"tool_use","input":{"command":"pwd"}}]});
+        assert_eq!(item_summary(&call)["preview"], "pwd");
+        assert_eq!(item_summary(&call)["kind"], "call");
+        assert_eq!(item_summary(&json!({"role":"tool","content":"hello"}))["kind"], "result");
+        assert_eq!(item_summary(&json!({"content":[{"type":"redacted_thinking"}]}))["kind"], "reasoning");
+    }
+}

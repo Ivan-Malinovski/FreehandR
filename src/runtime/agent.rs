@@ -490,6 +490,16 @@ impl Shared {
         }
     }
 
+    /// Start only the first follow-up, leaving the others available for the next model step.
+    pub(crate) fn take_one(&self) -> Option<(String, Vec<Value>)> {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.is_empty() {
+            None
+        } else {
+            Some(inbox.remove(0))
+        }
+    }
+
     pub fn take_pending(&self) -> Vec<(String, Vec<Value>)> {
         std::mem::take(&mut *self.inbox.lock().unwrap())
     }

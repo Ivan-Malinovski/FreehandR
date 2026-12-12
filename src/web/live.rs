@@ -1,0 +1,322 @@
+//! One controller per open session. Only the worker owns the agent during a turn. The state lock covers
+//! its queue, display and replay sequence, and is always released before model calls or network writes.
+mod context;
+mod queue;
+mod recovery;
+mod settings;
+use super::{sidebar, Error, Result};
+use crate::control::Session;
+use crate::runtime::agent::Shared;
+use crate::{
+    models, pyjson, render, session,
+    snapshots::Snapshots,
+    util::{self, s, FileLock, Obj},
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex,
+};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub(super) struct Conversation {
+    pub dir: PathBuf,
+    pub cwd: PathBuf,
+    pub snaps: Snapshots,
+    shared: Arc<Shared>,
+    inner: Mutex<Inner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    changed: Condvar,
+    watchers: AtomicUsize,
+    closed: AtomicBool,
+}
+
+struct Inner {
+    session: Option<Session>,
+    cfg: Obj,
+    meta: Obj,
+    items: usize,
+    since: f64,
+    first: String,
+    stopping: bool,
+    retry: Value,
+    transport: Value,
+    doing: Value,
+    shell: Option<Arc<AtomicBool>>,
+    queue: Vec<queue::FollowUp>,
+    pending: Obj,
+    suggestion: Value,
+    seq: u64,
+    events: VecDeque<Arc<Value>>,
+}
+
+impl Inner {
+    fn refresh(&mut self, session: &Session) {
+        self.cfg.clone_from(&session.agent.cfg);
+        self.meta.clone_from(&session.agent.meta);
+        self.items = session.agent.items.len();
+    }
+    fn remember(&mut self, mut e: Value) {
+        match s(&e, "type") {
+            "retry" => self.retry = e.clone(),
+            "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback" => {
+                self.retry = Value::Null
+            }
+            _ => {}
+        }
+        match s(&e, "type") {
+            "transport_fallback" => self.transport = e.clone(),
+            "model_call" | "turn_end" => self.transport = Value::Null,
+            _ => {}
+        }
+        self.doing = doing(&e, &self.doing);
+        self.seq += 1;
+        e["seq"] = json!(self.seq);
+        if self.events.len() == 500 {
+            self.events.pop_front();
+        }
+        self.events.push_back(Arc::new(e));
+    }
+    fn replay(&self, after: u64) -> Option<Vec<Arc<Value>>> {
+        if after > self.seq || self.seq - after > self.events.len() as u64 {
+            return None;
+        }
+        Some(self.events.iter().skip(self.events.len() - (self.seq - after) as usize).cloned().collect())
+    }
+}
+
+pub(super) fn doing(e: &Value, was: &Value) -> Value {
+    let mut next = match s(e, "type") {
+        "model_call" | "reasoning" | "tool_end" | "retry_end" => json!({"kind":"thinking"}),
+        "text" => json!({"kind":"writing"}),
+        "tool_start" => {
+            let args = &e["args"];
+            let label = util::clip(&s(args, "description").split_whitespace().collect::<Vec<_>>().join(" "), 120);
+            let mut result = if e["name"] == "bash" {
+                let text = if label.is_empty() {
+                    s(args, "command").lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or("")
+                } else {
+                    &label
+                };
+                json!({"kind":"command","text":util::clip(text,160)})
+            } else {
+                json!({"kind":"tool","text":e["name"]})
+            };
+            if !label.is_empty() {
+                result["label"] = json!(label);
+            }
+            result
+        }
+        "retry" => json!({"kind":"retrying"}),
+        "compaction_start" => json!({"kind":"compacting"}),
+        "turn_end" | "idle" | "interrupt" => return Value::Null,
+        _ => return was.clone(),
+    };
+    if next["label"].is_null() && was["label"].is_string() {
+        next["label"] = was["label"].clone()
+    }
+    next
+}
+
+pub(super) fn locked(dir: &Path) -> bool {
+    let lock = dir.join(".state/session.lock");
+    lock.exists() && !matches!(FileLock::try_exclusive(&lock), Ok(Some(_)))
+}
+
+impl Conversation {
+    pub fn open(dir: PathBuf, cwd: PathBuf) -> Result<Arc<Self>> {
+        let session = Session::new(&dir, &cwd).map_err(Error::refused)?;
+        let shared = session.agent.shared.clone();
+        let snaps = session.snaps.clone();
+        let marker = util::read_json(&dir.join(".state/workbench.json")).unwrap_or_default();
+        let suggestion =
+            if matches!(s(&marker, "outcome"), "replied" | "done") { marker["turn_id"].clone() } else { Value::Null };
+        let inner = Inner {
+            cfg: session.agent.cfg.clone(),
+            meta: session.agent.meta.clone(),
+            items: session.agent.items.len(),
+            session: Some(session),
+            since: 0.,
+            first: String::new(),
+            stopping: false,
+            retry: Value::Null,
+            transport: Value::Null,
+            doing: Value::Null,
+            shell: None,
+            queue: vec![],
+            pending: Obj::new(),
+            suggestion,
+            seq: 0,
+            events: VecDeque::new(),
+        };
+        Ok(Arc::new(Self {
+            dir,
+            cwd,
+            snaps,
+            shared,
+            inner: Mutex::new(inner),
+            worker: Mutex::default(),
+            changed: Condvar::new(),
+            watchers: 0.into(),
+            closed: false.into(),
+        }))
+    }
+    pub fn config(&self) -> Obj {
+        self.inner.lock().unwrap().cfg.clone()
+    }
+    pub fn trusted(&self) -> bool {
+        self.inner.lock().unwrap().cfg.get("project_instructions") != Some(&Value::Bool(false))
+    }
+    pub fn workdir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .unwrap()
+            .cfg
+            .get("workdir")
+            .and_then(Value::as_str)
+            .map(sidebar::expand)
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+    pub fn busy(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.session.is_none() || inner.shell.is_some()
+    }
+    pub fn busy_or_elsewhere(&self) -> bool {
+        self.busy() || locked(&self.dir)
+    }
+    pub fn watched(&self) -> bool {
+        self.watchers.load(Ordering::Acquire) > 0
+    }
+    pub fn starting(&self) -> Option<(f64, String)> {
+        let v = self.inner.lock().unwrap();
+        v.session.is_none().then(|| (v.since, v.first.clone()))
+    }
+    fn state_of(&self, v: &Inner) -> Value {
+        let (cfg, m) = (&v.cfg, &v.meta);
+        let info = session::info(&self.dir);
+        let title = info.as_ref().map(|i| i.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&v.first);
+        let busy = v.session.is_none();
+        let elsewhere = !busy && locked(&self.dir);
+        let key = |k: &str| cfg.get(k).and_then(Value::as_str).unwrap_or_default();
+        let count = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let mut account = render::plan_of(cfg, m);
+        if (account.starts_with("Not signed in")
+            || account.ends_with("no API key")
+            || account.ends_with("--api-key-env names one"))
+            && session::credentials_problem(cfg).is_none()
+        {
+            let base = key("api_base");
+            account = format!("Using {}", if base.is_empty() { "the configured service" } else { base });
+        }
+        let account = account
+            .replace("/login, or set", "sign in under Settings, or set")
+            .replace("no key: freehand login anthropic", "no key: add one under Settings");
+        let pending = v.pending.get("model").and_then(Value::as_str);
+        let messages = v.queue.iter().map(|q| &q.entry).collect::<Vec<_>>();
+        let queued = v.queue.iter().map(|q| &q.text).collect::<Vec<_>>();
+        let flags = |k| info.as_ref().is_some_and(|i| sidebar::flag(i, k));
+        let mut state = json!({"id":self.dir.file_name().unwrap_or_default().to_string_lossy(),"title":title,
+            "cwd":self.cwd,"busy":busy,"project":info.as_ref().and_then(session::Info::project),"stopping":v.stopping,
+            "retry":v.retry,"transport_notice":v.transport,"elsewhere":elsewhere,"pinned":flags("pinned"),
+            "archived":flags("archived"),"model":cfg.get("model"),"reasoning_effort":cfg.get("reasoning_effort"),
+            "efforts":session::model_efforts(cfg,pending),"compaction":cfg.get("compaction"),
+            "progress_updates":cfg.get("progress_updates")==Some(&Value::Bool(true)),
+            "next_question":cfg.get("next_question")==Some(&Value::Bool(true)),"suggestion_turn":v.suggestion,
+            "provider":key("provider"),"models_scope":models::scope(cfg),
+            "connection":cfg.get("connection_id").and_then(Value::as_str).unwrap_or("current"),
+            "service":sidebar::service(cfg,m.get("auth").and_then(Value::as_str).unwrap_or("")),
+            "account":account,"context_tokens":count("last_context_tokens"),"context_window":cfg.get("context_window"),
+            "context_share":render::footer_of(cfg,m).level,"cost":render::cost_of(m,false),
+            "model_calls":count("model_calls"),"since":busy.then_some(v.since),"steer":false,
+            "commands":count("bash_calls"),"items":v.items,"undo_off":self.snaps.disabled(),
+            "queued":queued,"queued_messages":messages,"pending":v.pending});
+        if elsewhere {
+            state["since"] = json!(info.map(|i| i.asked))
+        }
+        state
+    }
+    pub fn state(&self) -> Value {
+        self.state_of(&self.inner.lock().unwrap())
+    }
+    fn emit(&self, v: &mut Inner, event: Value) {
+        v.remember(event);
+        self.changed.notify_all();
+    }
+    pub fn signal(&self, event: Value) {
+        self.emit(&mut self.inner.lock().unwrap(), event)
+    }
+    pub fn interrupt(&self) {
+        let mut v = self.inner.lock().unwrap();
+        if let Some(shell) = &v.shell {
+            shell.store(true, Ordering::Release);
+            return;
+        }
+        if v.session.is_none() && !v.stopping {
+            v.stopping = true;
+            self.emit(&mut v, json!({"type":"stopping"}));
+            self.shared.cancel();
+        }
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.interrupt();
+        self.shared.cancel();
+        self.changed.notify_all();
+    }
+    pub fn join(&self) {
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            let _ = worker.join();
+        }
+    }
+
+    pub fn events(&self, mut out: &TcpStream, after: Option<u64>, closing: &AtomicBool) -> io::Result<()> {
+        struct Watching<'a>(&'a AtomicUsize);
+        impl Drop for Watching<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.watchers.fetch_add(1, Ordering::AcqRel);
+        let _watch = Watching(&self.watchers);
+        let mut seq;
+        let mut pending = {
+            let v = self.inner.lock().unwrap();
+            let missed = after.and_then(|n| v.replay(n));
+            seq = v.seq;
+            let hello = json!({"type":"hello","state":self.state_of(&v),"resumed":missed.is_some(),"seq":seq});
+            let mut pending = vec![Arc::new(hello)];
+            pending.extend(missed.unwrap_or_default());
+            pending
+        };
+        out.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+            Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        )?;
+        while !closing.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
+            if pending.is_empty() {
+                out.write_all(b": ping\n\n")?;
+            }
+            for e in pending {
+                write!(out, "id: {}\ndata: {}\n\n", e["seq"], pyjson::to_string(&e, pyjson::UNICODE))?;
+            }
+            out.flush()?;
+            let v = self.inner.lock().unwrap();
+            let (v, _) = self
+                .changed
+                .wait_timeout_while(v, Duration::from_secs(15), |v| {
+                    seq == v.seq && !self.closed.load(Ordering::Acquire)
+                })
+                .unwrap();
+            // Reconnect from a fresh snapshot if the reader has fallen behind the entire ring buffer.
+            let Some(events) = v.replay(seq) else { break };
+            pending = events;
+            seq = v.seq;
+        }
+        Ok(())
+    }
+}

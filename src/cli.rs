@@ -176,6 +176,23 @@ pub enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Open the browser interface on this machine only.
+    Web {
+        /// Port on 127.0.0.1 (default: any free one)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+        /// Find or start a background server for the desktop client
+        #[arg(long)]
+        background: bool,
+        #[arg(long, hide = true)]
+        daemon: bool,
+        /// Print one JSON line for the program that started this server
+        #[arg(long)]
+        json: bool,
+    },
     /// Connect an editor over ACP v1 on standard input and output.
     Acp,
     /// Configure MCP servers, inspect tools or call one.
@@ -193,7 +210,7 @@ pub enum Cmd {
 }
 
 const COMMANDS: &[&str] =
-    &["login", "logout", "status", "models", "sessions", "trace", "acp", "mcp", "skills", "app", "run", "help"];
+    &["login", "logout", "status", "models", "sessions", "trace", "web", "acp", "mcp", "skills", "app", "run", "help"];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
 /// `freehand "fix the failing test"`: a first word that is not a subcommand is the session's first message. Returns
@@ -310,6 +327,9 @@ pub fn main(argv: Vec<String>) -> i32 {
             }
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
             Cmd::Acp => crate::acp::run(overrides),
+            Cmd::Web { port, no_open, background, daemon, json } => {
+                crate::web::run(port, no_open, background, daemon, json)
+            }
             Cmd::Mcp { action } => crate::mcp::run(action),
             Cmd::Skills => cmd_skills(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),

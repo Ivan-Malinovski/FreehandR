@@ -6,8 +6,8 @@
 mod icons;
 mod jobs;
 mod md;
-mod models;
-mod store;
+use crate::modelicons as models;
+use crate::projects as store;
 mod theme;
 mod view;
 

@@ -1,0 +1,126 @@
+//! The browser's drafts and layout survive a port change. Per-client revisions are part of the same SQLite
+//! transaction as the draft update, so a late write from one tab cannot erase a newer edit.
+use super::{Error, Result};
+use crate::{pyjson, runtime::auth};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::time::Duration;
+
+const KEYS: &[&str] = &["folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside"];
+
+fn db_error(_: rusqlite::Error) -> Error {
+    Error::new(500, "Could not access Freehand's saved UI state.")
+}
+
+fn connect() -> Result<Connection> {
+    let root = auth::home();
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&root)?;
+    let path = root.join("workbench.sqlite3");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let db = Connection::open(&path).map_err(db_error)?;
+    db.busy_timeout(Duration::from_secs(10)).map_err(db_error)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS revisions (key TEXT, client TEXT, seq INTEGER, PRIMARY KEY (key, client));",
+    )
+    .map_err(db_error)?;
+    Ok(db)
+}
+
+pub(super) fn read() -> Result<Value> {
+    let db = connect()?;
+    let mut statement = db.prepare("SELECT key,value FROM ui").map_err(db_error)?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(db_error)?;
+    let mut out = json!({});
+    for entry in rows {
+        let (key, value) = entry.map_err(db_error)?;
+        out[key] = Value::String(value);
+    }
+    Ok(out)
+}
+
+fn newer(db: &Transaction<'_>, key: &str, client: &str, seq: i64) -> Result<bool> {
+    if client.is_empty() {
+        return Ok(true);
+    }
+    let n = db
+        .execute(
+            "INSERT INTO revisions(key,client,seq) VALUES(?,?,?) ON CONFLICT(key,client)
+        DO UPDATE SET seq=excluded.seq WHERE revisions.seq<excluded.seq",
+            params![key, client, seq],
+        )
+        .map_err(db_error)?;
+    Ok(n > 0)
+}
+
+pub(super) fn patch(data: &Value) -> Result<Value> {
+    let changes =
+        data["changes"].as_object().filter(|m| m.len() <= 100).ok_or_else(|| Error::bad("Invalid UI state patch."))?;
+    let invalid = || Error::bad("Invalid draft revision.");
+    let client = match data.get("client") {
+        None => "",
+        Some(v) => v.as_str().ok_or_else(invalid)?,
+    };
+    let seq = match data.get("seq") {
+        None => 0,
+        Some(v) => v.as_i64().ok_or_else(invalid)?,
+    };
+    if client.chars().count() > 80 || seq < 0 {
+        return Err(invalid());
+    }
+    let mut db = connect()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+    for (key, value) in changes {
+        if key.chars().count() > 200 || !(key.starts_with("freehand.") || KEYS.contains(&key.as_str())) {
+            return Err(Error::bad("Unknown UI state key."));
+        }
+        let invalid = || Error::bad("UI state is too large or invalid.");
+        let saved = if let Some(map) = value.as_object() {
+            let current: Option<String> =
+                tx.query_row("SELECT value FROM ui WHERE key=?", [key], |r| r.get(0)).optional().map_err(db_error)?;
+            let mut merged = current
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            for (name, item) in map {
+                if !newer(&tx, &format!("{key}\x1f{name}"), client, seq)? {
+                    continue;
+                }
+                if item.is_null() {
+                    merged.as_object_mut().unwrap().remove(name);
+                } else {
+                    merged[name] = item.clone();
+                }
+            }
+            pyjson::to_string(&merged, pyjson::UNICODE)
+        } else if !newer(&tx, key, client, seq)? {
+            continue;
+        } else if value.is_null() {
+            tx.execute("DELETE FROM ui WHERE key=?", [key]).map_err(db_error)?;
+            continue;
+        } else {
+            value.as_str().ok_or_else(invalid)?.to_owned()
+        };
+        if saved.len() > 48_000_000 {
+            return Err(invalid());
+        }
+        tx.execute("INSERT OR REPLACE INTO ui VALUES(?,?)", params![key, saved]).map_err(db_error)?;
+    }
+    let size: i64 = tx
+        .query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM ui", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if size > 96_000_000 {
+        return Err(Error::bad("Saved drafts exceed 96 MB. Remove some attachments before saving more."));
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(json!({"ok":true}))
+}
