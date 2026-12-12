@@ -1,6 +1,7 @@
 //! A live session and the events shared by the editor and browser interfaces. Each submission owns the
 //! agent and releases its session lock only after recording both ends of the checkpoint.
 mod events;
+pub(crate) mod timeline;
 use crate::runtime::{
     agent::{Agent, TurnError},
     images::image_part,

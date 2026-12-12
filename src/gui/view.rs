@@ -31,7 +31,7 @@ pub enum Action {
     Effort(String),
     RefreshModels,
     OpenSettings,
-    Fork(PathBuf),
+    Fork(PathBuf, usize),
     /// A new conversation in this folder; None: in no folder.
     WorkIn(Option<PathBuf>),
     AddFolder,
@@ -105,9 +105,13 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             ui.add_space(20.0);
             let entries = &chat.conv.entries;
             let mut ended: Option<f64> = None;
+            let mut turns = 0_usize;
             for (i, entry) in entries.iter().enumerate() {
                 ui.push_id(i, |ui| match entry {
                     Entry::User { text, queued, shared } => {
+                        if !queued && !shared {
+                            turns += 1;
+                        }
                         ui.add_space(if i == 0 { 0.0 } else { 18.0 });
                         let tag = if *queued {
                             Some("Sent while the model worked")
@@ -137,7 +141,8 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         md::show(ui, &parsed(cache, text), chat);
                         let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
                         if ends_turn && !(busy && i + 1 == entries.len()) {
-                            reply_foot(ui, text, chat.dir.clone(), ended, &p, actions);
+                            let fork = chat.dir.clone().filter(|_| !busy).zip(turns.checked_sub(1));
+                            reply_foot(ui, text, fork, ended, &p, actions);
                         }
                         ui.add_space(12.0);
                     }
@@ -239,7 +244,14 @@ pub fn icon_button(ui: &mut Ui, name: &str, size: f32, box_size: f32, color: Col
 }
 
 /// Under a turn's answer (`.say .foot`): copy, fork, and when it was written.
-fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>, p: &Palette, out: &mut Vec<Action>) {
+fn reply_foot(
+    ui: &mut Ui,
+    text: &str,
+    fork: Option<(PathBuf, usize)>,
+    ended: Option<f64>,
+    p: &Palette,
+    out: &mut Vec<Action>,
+) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -247,9 +259,9 @@ fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>,
         if icon_button(ui, "copy", 15.0, 25.0, p.faint, "Copy the answer").clicked() {
             ui.ctx().copy_text(text.to_string());
         }
-        if let Some(dir) = dir {
+        if let Some((dir, turn)) = fork {
             if icon_button(ui, "branch", 15.0, 25.0, p.faint, "Fork: a new conversation from here").clicked() {
-                out.push(Action::Fork(dir));
+                out.push(Action::Fork(dir, turn));
             }
         }
         if let Some(t) = ended {

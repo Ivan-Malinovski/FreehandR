@@ -473,3 +473,31 @@ fn desktop_restores_only_a_confirmed_preview_and_notifies_the_next_turn() {
     assert_eq!(notes.matches("the user undid the file changes").count(), 2);
     assert!(notes.contains("“change both”"));
 }
+
+#[test]
+fn desktop_branches_after_the_selected_reply_including_repeated_questions() {
+    let fake = serve(vec![responses_text("One."), responses_text("Two."), responses_text("Three.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    for _ in 0..2 {
+        chat.send("again", nothing()).unwrap();
+        wait(&mut chat);
+    }
+    let original = chat.dir.clone().unwrap();
+    let branch = chat.branch(0).unwrap();
+    let mut early = Chat::open(&branch).unwrap();
+    assert_eq!(early.conv.entries.last(), Some(&Entry::Reply("One.".into())));
+    let records = |d: &std::path::Path| freehand::util::read_json(&d.join("messages.json")).unwrap();
+    assert_eq!(records(&branch).as_array().unwrap().len(), 1);
+    let full = Chat::open(&chat.branch(1).unwrap()).unwrap();
+    assert_eq!(untimed(&full.conv.entries), untimed(&chat.conv.entries));
+    assert_eq!(records(full.dir.as_ref().unwrap()), records(&original));
+    assert!(chat.branch(2).is_err());
+
+    early.send("go on", nothing()).unwrap();
+    assert!(early.branch(0).is_err());
+    wait(&mut early);
+    let reqs = fake.requests.lock().unwrap();
+    let forked = reqs.last().unwrap().body["input"].to_string();
+    assert!(forked.contains("One.") && !forked.contains("Two."));
+    assert_eq!(Chat::open(&original).unwrap().conv.entries.last(), Some(&Entry::Reply("Two.".into())));
+}

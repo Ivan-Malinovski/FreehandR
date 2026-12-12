@@ -1,8 +1,8 @@
 //! Message and checkpoint indices can differ for old sessions. Align them at the most recent turn.
 use super::*;
 use crate::{
+    control::timeline::{first, Timeline},
     control::{self, listing},
-    export,
     snapshots::{self, Changes},
 };
 
@@ -15,35 +15,6 @@ fn restored(e: snapshots::Error) -> Error {
 
 fn files(changes: &Changes) -> Vec<Value> {
     changes.iter().map(|(status, path)| json!({"status":status,"path":path})).collect()
-}
-
-fn first(user: &Value) -> &str {
-    s(user, "text").trim().lines().next().unwrap_or_default()
-}
-
-struct Timeline {
-    shown: Vec<Value>,
-    records: Vec<Value>,
-}
-impl Timeline {
-    fn read(dir: &Path) -> Self {
-        let shown = control::history(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
-        Self { shown, records: snapshots::entries(&dir.join("messages.json")) }
-    }
-    fn at(&self, n: usize) -> Option<usize> {
-        (n + self.records.len()).checked_sub(self.shown.len())
-    }
-    fn record(&self, n: usize) -> Option<&Value> {
-        self.at(n).and_then(|i| self.records.get(i))
-    }
-    fn commit(&self, n: usize) -> Option<&str> {
-        self.record(n).and_then(|v| v["commit"].as_str()).filter(|s| !s.is_empty())
-    }
-    fn cut(&self, items: &[Value], n: usize) -> Option<usize> {
-        let user = self.shown.get(n)?;
-        let nth = self.shown[..n].iter().filter(|v| first(v) == first(user)).count();
-        export::cut_point(items, self.record(n), s(user, "text"), nth)
-    }
 }
 
 impl Conversation {
@@ -228,23 +199,7 @@ impl Conversation {
 
     pub fn branch(&self, n: usize) -> Result<Value> {
         self.idle(false, |session| {
-            let t = Timeline::read(&self.dir);
-            if n >= t.shown.len() {
-                return Err(Error::refused("There is no such reply to branch from."));
-            }
-            let items = &session.agent.items;
-            let next = (n + 1 < t.shown.len()).then_some(n + 1);
-            let cut = match next {
-                None => items.len(),
-                Some(i) => t.cut(items, i).ok_or_else(|| {
-                    Error::refused(
-                        "A context edit took the next message out of the transcript, so the conversation \
-                     cannot be cut after this reply.",
-                    )
-                })?,
-            };
-            let kept = &t.records[..t.at(n + 1).unwrap_or(0)];
-            let dir = session::fork_at(&self.dir, items[..cut].to_vec(), Some(kept), next).map_err(Error::refused)?;
+            let dir = Timeline::read(&self.dir).branch(&self.dir, &session.agent.items, n).map_err(Error::refused)?;
             Ok(json!({"id":dir.file_name().unwrap().to_string_lossy()}))
         })
     }

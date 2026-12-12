@@ -1,6 +1,7 @@
 //! A desktop preview is bound to the visible diff. Confirming it uses the prepared restore plan and
 //! rechecks the session lock, checkpoint list and on-disk contents without recalculating the user's choice.
 use super::*;
+use crate::control::timeline::Timeline;
 use crate::snapshots::{self, Restore};
 use crate::util::s;
 
@@ -82,5 +83,24 @@ impl Chat {
             }
         }
         Ok(done.len())
+    }
+}
+
+impl Chat {
+    fn lock_displayed(&mut self) -> Result<util::FileLock, String> {
+        let agent = self.agent.as_ref().ok_or("Wait for this turn to finish.")?;
+        let lock = agent.session_lock().map_err(|e| e.to_string())?;
+        if self.refresh() {
+            return Err("The conversation changed in another window. Choose a message again.".into());
+        }
+        let agent = self.agent.as_mut().unwrap();
+        agent.load_transcript_if_edited("between turns");
+        Ok(lock)
+    }
+
+    pub fn branch(&mut self, turn: usize) -> Result<PathBuf, String> {
+        let _lock = self.lock_displayed()?;
+        let agent = self.agent.as_ref().unwrap();
+        Timeline::read(&agent.h).branch(&agent.h, &agent.items, turn)
     }
 }

@@ -375,7 +375,12 @@ impl App {
                     self.models_for(&p, true);
                 }
                 Action::OpenSettings => self.open_settings(),
-                Action::Fork(dir) => self.fork(&dir),
+                Action::Fork(dir, turn) => {
+                    if self.open[i].chat.dir.as_ref() == Some(&dir) {
+                        let branch = self.open[i].chat.branch(turn);
+                        self.open_branch(branch);
+                    }
+                }
                 Action::WorkIn(dir) => {
                     let previous = &mut self.open[i];
                     if previous.chat.dir.is_none() && !previous.chat.busy() {
@@ -394,8 +399,8 @@ impl App {
         }
     }
 
-    fn fork(&mut self, dir: &Path) {
-        match session::fork(dir) {
+    fn open_branch(&mut self, result: Result<PathBuf, String>) {
+        match result {
             Ok(new) => {
                 self.refresh();
                 self.show_session(&new);
@@ -618,7 +623,7 @@ impl App {
                 Ok(()) => self.refresh(),
                 Err(e) => self.say(e, true),
             },
-            MenuItem::Fork => self.fork(dir),
+            MenuItem::Fork => self.open_branch(session::fork(dir)),
             MenuItem::Export(html) => {
                 let ext = if html { "html" } else { "md" };
                 let name = format!("{}.{ext}", dir.file_name().unwrap_or_default().to_string_lossy());
