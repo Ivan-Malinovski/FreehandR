@@ -34,6 +34,23 @@ Select **Open in workbench** on a conversation in the native window, or use
 conversation. Without an ID the app restores its last selection. Edits in a draft stay in the window
 where you typed them. Send or save work before switching.
 
+## Local Mac disk image
+
+After `npm run app`, return to the repository root. Run the commands below to build the native app and
+package both apps for this Mac.
+
+```sh
+scripts/build-app.sh
+scripts/local-dmg.sh
+```
+
+The script checks the signatures, bundled licenses and CLI versions. It compares the Mach-O identifiers
+of the two Rust executables to catch a stale build even when both versions match. Rebuild both apps from
+the same checkout if the identifiers differ. The verified image and its SHA-256 checksum go in `dist/` with
+`local` and the architecture in their filenames. Open the image and copy both apps to the same folder to
+keep **Open in workbench** available. The ad hoc signatures are for local use. This step leaves the shell's
+`freehand` command alone and does not publish or notarize the apps.
+
 ## Local service
 
 The workbench asks the Rust executable for a private loopback service. It uses the same sessions,

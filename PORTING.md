@@ -56,7 +56,7 @@ cargo test --release --locked
 cargo test --locked --no-default-features
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
-python3 -B -m unittest tests/test_parity.py
+python3 -B -m unittest tests/test_parity.py tests/test_local_dmg.py
 "$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/service_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/session_handoff.py
@@ -107,8 +107,8 @@ JSON round trip byte for byte. The transcript hash matched, and both programs re
 These checks used Rust 1.100.1 and the Python reference above. Local test servers simulated the providers.
 Live account sign-in, subscription limits and billing remain untested.
 
-- On Apple Silicon, the default debug and release builds each passed 559 tests. All 50 full-screen tests
-  passed in three additional release runs. The CLI-only build passed 520 tests on both macOS and ARM64
+- On Apple Silicon, the default debug and release builds each passed 568 tests. All 50 full-screen tests
+  passed in three additional release runs. The CLI-only build passed 529 tests on both macOS and ARM64
   Alpine Linux. Both macOS feature sets passed Clippy with warnings treated as errors.
 - All 1,198 provider cases, 52 service setup cases, 32 model-list cases and 121 terminal captures matched.
   The renderer matched 20 plain text fixtures and 16 samples of syntax highlighting or plain code.
@@ -116,9 +116,13 @@ Live account sign-in, subscription limits and billing remain untested.
   matched upstream.
 - Session handoff passed in both directions for all three providers with the standalone CLI and the
   executable in each Mac application. Switching workbench services preserved draft revisions and deletions.
+  With a different installation first on `PATH`, all three Rust executables listed tools, inspected a schema
+  and called a local tool through the MCP command in the first message.
 - The native window started with an isolated home, initialized the activity database and quit normally.
   The packaged workbench opened the requested conversation, connected to its local service and released it
-  on exit. These checks cover startup and handoff. Other desktop interactions still need manual testing.
+  on exit. Both apps passed signature and resource checks on a local disk image and after copying them
+  to a separate folder. The native app found the adjacent workbench and resumed the selected session.
+  These checks cover startup and handoff. Other desktop interactions still need manual testing.
 - An offline Harbor trial ran the Linux executable as an unprivileged user in Docker. The verifier awarded
   a reward of 1.0. Token and cost reporting matched the simulated response.
 

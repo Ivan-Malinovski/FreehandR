@@ -149,7 +149,10 @@ reference, comparison scripts and compatibility details.
 
 `scripts/build-app.sh` builds `build/Freehand Rust.app` (ad-hoc signed: it runs on this Mac). Opened from Finder,
 the program in it opens the window; in a terminal, `Freehand Rust.app/Contents/MacOS/freehand` is the usual command.
-Its bundle id is `io.github.shchahrykovich.freehand-rust`, not the Python desktop app's.
+Its bundle id is `io.github.shchahrykovich.freehand-rust`.
+
+To package the native app and the [workbench](docs/desktop.md) together for local use, build both apps and
+run `scripts/local-dmg.sh`. It verifies both bundles and writes a disk image and SHA-256 checksum in `dist/`.
 
 A release to GitHub (Apple Silicon only, macOS 13 or newer):
 
