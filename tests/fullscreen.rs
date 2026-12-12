@@ -1103,3 +1103,34 @@ fn session_export_defaults_to_html_and_honors_a_markdown_extension() {
     assert!(md.contains("All **done**."));
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn mcp_picker_only_contacts_the_selected_server_and_shows_its_tools() {
+    let fake = serve(vec![]);
+    let mcp = serve(vec![
+        Reply::Status(200, json!({"id":1,"result":{}}).to_string()),
+        Reply::Status(202, String::new()),
+        Reply::Status(
+            200,
+            json!({"id":2,"result":{
+            "tools":[{"name":"read_file","description":"Read one file.\nMore information."}]}})
+            .to_string(),
+        ),
+    ]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("/mcp\r");
+    p.wait_for("No MCP servers.", 1);
+    let path = p.freehand_home.join("config.json");
+    let mut cfg = freehand::util::read_json(&path).unwrap();
+    cfg["mcp_servers"] = json!({"localtest":{"url":mcp.base},"other":{"command":"not-chosen"}});
+    freehand::util::write_json(&path, &cfg).unwrap();
+    p.send("/mcp\r");
+    p.wait_for("Enter asks a server for its tools", 1);
+    assert!(mcp.requests.lock().unwrap().is_empty());
+    p.send("localtest\r");
+    p.wait_for("Read one file.", 1);
+    assert!(!plain(&p.raw()).contains("More information."));
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert_eq!(mcp.requests.lock().unwrap().len(), 3);
+}

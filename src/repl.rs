@@ -4,6 +4,7 @@
 //! files across the command line, terminal and window.
 
 mod clipboard;
+mod mcp;
 mod models;
 mod recovery;
 mod sessions;
@@ -43,6 +44,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
     ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
     ("/logout", "remove the ChatGPT sign-in or a saved API key"),
+    ("/mcp", "your MCP servers and their tools"),
     ("/skills", "the skills a new session here is told about"),
     ("/theme", "dark or light colours, or auto (the terminal's)"),
     ("/vim", "vim keys in the input, or back to the usual ones"),
@@ -504,9 +506,14 @@ impl Repl {
         extra.push(plan.strip_prefix("Using ").unwrap_or(plan).to_string());
         let home = std::env::var("HOME").ok();
         let cwd = self.cwd.to_string_lossy().into_owned();
-        let banner = move |width| {
-            let room = tui::banner_room(width);
-            let lines = [tui::about_line(&parts, &extra, room), tui::short_place(&cwd, home.as_deref(), room)];
+        let room = tui::banner_room(width);
+        let about = tui::about_line(&parts, &extra, room);
+        let place = tui::short_place(&cwd, home.as_deref(), room);
+        // Like the original print, keep the chosen account, directory and logo layout across a resize.
+        let banner = move |cols: usize| {
+            let indent = if width >= tui::MARK_WIDTH + 24 { tui::MARK_WIDTH + 5 } else { 2 };
+            let remaining = cols.saturating_sub(indent);
+            let lines = [tui::fit(&about, remaining), tui::fit(&place, remaining)];
             let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
             tui::banner_rows(&version, &lines, width)
         };
@@ -833,6 +840,7 @@ impl Repl {
                     Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
                 }
             }
+            "/mcp" => self.mcp(arg),
             "/skills" => self.renderer.lock().unwrap().skills(&self.cwd, self.trusted()),
             _ => unknown(&mut self.renderer.lock().unwrap(), name),
         }

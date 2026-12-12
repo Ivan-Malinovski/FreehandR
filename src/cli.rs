@@ -176,6 +176,11 @@ pub enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Configure MCP servers, inspect tools or call one.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<crate::mcp::Action>,
+    },
     /// list the skills a session here is told about
     Skills,
     /// open the desktop window: projects, conversations and a composer, on the same sessions
@@ -185,7 +190,8 @@ pub enum Cmd {
     Run,
 }
 
-const COMMANDS: &[&str] = &["login", "logout", "status", "models", "sessions", "trace", "skills", "app", "run", "help"];
+const COMMANDS: &[&str] =
+    &["login", "logout", "status", "models", "sessions", "trace", "mcp", "skills", "app", "run", "help"];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
 /// `freehand "fix the failing test"`: a first word that is not a subcommand is the session's first message. Returns
@@ -286,6 +292,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 cmd_sessions(&action, id, all, limit, output, html, yes)
             }
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
+            Cmd::Mcp { action } => crate::mcp::run(action),
             Cmd::Skills => cmd_skills(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
             Cmd::Run => agent::container_main(),

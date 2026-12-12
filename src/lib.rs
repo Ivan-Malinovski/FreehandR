@@ -10,6 +10,7 @@ pub mod gui;
 pub mod hooks;
 pub mod inputs;
 pub mod markdown;
+pub mod mcp;
 pub mod meter;
 pub mod modelmetadata;
 pub mod models;

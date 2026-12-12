@@ -499,7 +499,7 @@ pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value>
 }
 
 /// Serialize config.json / models.json read-modify-write across concurrent processes.
-fn settings_lock() -> std::io::Result<FileLock> {
+pub(crate) fn settings_lock() -> std::io::Result<FileLock> {
     let home = auth::home();
     std::fs::create_dir_all(&home)?;
     FileLock::exclusive(&home.join("config.lock"))
@@ -1641,6 +1641,24 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
 /// Environment and instructions, sent once at the start of a session as part of the first message: the person's own
 /// AGENTS.md, the project's, and where the skills are. *project* is false in a folder the person does not trust.
 pub fn context_block(cwd: &Path, max_chars: usize, project: bool) -> String {
+    let names = crate::mcp::servers(&load_settings()).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    context_with_servers(cwd, max_chars, project, &names)
+}
+
+/// A source checkout may share PATH with an installed Python CLI. A model command must reach this binary.
+pub fn own_command() -> String {
+    let Ok(exe) = std::env::current_exe() else { return "freehand".into() };
+    if util::which("freehand").and_then(|p| p.canonicalize().ok()).as_ref() == Some(&exe) {
+        return "freehand".into();
+    }
+    let path = exe.to_string_lossy();
+    if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+        return path.into_owned();
+    }
+    format!("'{}'", path.replace('\'', "'\"'\"'"))
+}
+
+pub fn context_with_servers(cwd: &Path, max_chars: usize, project: bool, names: &[String]) -> String {
     let mut parts = vec![format!("<environment>\n{}\n</environment>", environment(cwd))];
     let mut files: Vec<(PathBuf, &str)> = user_file().map(|f| vec![(f, "user_instructions")]).unwrap_or_default();
     if project {
@@ -1665,6 +1683,9 @@ pub fn context_block(cwd: &Path, max_chars: usize, project: bool) -> String {
 task matches its description.\n{}\n</skills>",
             rows.join("\n")
         ));
+    }
+    if !names.is_empty() {
+        parts.push(crate::mcp::note(names, &format!("{} mcp", own_command())));
     }
     format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
 }

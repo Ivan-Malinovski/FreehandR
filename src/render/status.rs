@@ -87,10 +87,7 @@ impl Renderer {
             context += &format!(" of {} ({:.0}%)", commas(window), 100.0 * used as f64 / window as f64);
         }
         let settings = session::load_settings();
-        let servers = settings
-            .get("mcp_servers")
-            .and_then(Value::as_object)
-            .map_or(0, |map| map.values().filter(|s| truthy(s.get("command")) || truthy(s.get("url"))).count());
+        let servers = crate::mcp::servers(&settings).len();
         let skills = session::skills(cwd, cfg.get("project_instructions") != Some(&Value::Bool(false))).len();
         let suffix = |n| if n == 1 { "" } else { "s" };
         let extras =
@@ -164,6 +161,26 @@ impl Renderer {
             return;
         }
         self.directory(found.into_iter().map(|s| (clean(&s.name), clean(&s.description))).collect(), false);
+    }
+
+    pub fn tool_directory(&mut self, entries: Vec<(String, String)>) {
+        let lead = self.lead();
+        let widest = entries.iter().map(|(k, _)| rich::cell_len(k)).max().unwrap_or(0);
+        self.layout(false, move |width, _| {
+            let room = width.saturating_sub(rich::line_len(&lead));
+            let first = widest.min(room);
+            entries
+                .iter()
+                .map(|(name, description)| {
+                    let mut row = lead.clone();
+                    let key = tui::fit(name, first);
+                    row.push(seg(&key, "accent"));
+                    row.push(seg(" ".repeat((first + 2).saturating_sub(rich::cell_len(&key))), ""));
+                    row.push(seg(tui::fit(description, room.saturating_sub(first + 2)), "dim"));
+                    rich::truncate(row, width)
+                })
+                .collect()
+        });
     }
 
     fn directory(&mut self, entries: Vec<(String, String)>, keys: bool) {
