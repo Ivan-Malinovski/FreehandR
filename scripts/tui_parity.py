@@ -96,6 +96,12 @@ SCENARIOS: dict[str, dict] = {
         ("type", "?"), ("shot", "shortcuts"), ("key", "Escape"), ("shot", "closed"),
         ("key", "C-d"), ("exit", "exit"),
     ]),
+    "paste": dict(size=(90, 23), key=True, replies=[[say("Got it.")]], images=["one image.png"], steps=[
+        ("wait", r"Ask anything"), ("type", "inspect "), ("paste", "one image.png"), ("shot", "image"),
+        ("paste", "many lines\n"*23), ("type", "please"), ("shot", "long"),
+        ("key", "Enter"), ("wait", r"Worked for"), ("shot", "replied"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
     "files": dict(size=(84, 20), key=True, replies=[], files=["src/main.rs", "src/lib.rs", "notes.md"], steps=[
         ("wait", r"Ask anything"), ("type", "read @sr"), ("shot", "folder"),
         ("key", "Tab"), ("shot", "inside"), ("type", "mai"), ("shot", "match"),
@@ -250,6 +256,8 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
     for f in scenario.get("files", []):
         (work / f).parent.mkdir(parents=True, exist_ok=True)
         (work / f).touch()
+    for f in scenario.get("images", []):
+        (work / f).write_bytes(b"\x89PNG\r\n\x1a\nabc")
     entered, release = threading.Event(), threading.Event()
 
     def held(output):
@@ -275,6 +283,9 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
         for kind, *args in scenario["steps"]:
             if kind == "type":
                 pane.run("send-keys", "-t", "fh", "-l", args[0])
+            elif kind == "paste":
+                pane.run("set-buffer", "--", args[0])
+                pane.run("paste-buffer", "-p", "-t", "fh")
             elif kind == "resize":
                 pane.run("resize-window", "-t", "fh", "-x", str(args[0]), "-y", str(args[1]))
             elif kind == "key":

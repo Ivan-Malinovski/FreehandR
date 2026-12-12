@@ -38,7 +38,6 @@ egui_extras = { version = "0.38", optional = true, default-features = false, fea
 pulldown-cmark = { version = "0.13", default-features = false }
 rfd = { version = "0.18", optional = true }
 
-[dev-dependencies]
 tempfile = "3.10"
 
 [profile.release]

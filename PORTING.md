@@ -80,7 +80,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
-| `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs) (project file completion) and [src/process.rs](src/process.rs) (bounded subprocesses) |
+| `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
@@ -98,6 +98,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
+| Project file and folder completion, dragged or typed image paths, Ctrl-V image paste, long paste placeholders, shared per-folder history, private shell commands (`!!`) | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -107,7 +108,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | The rest of the full-screen TUI: rewind, the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
-| Image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |

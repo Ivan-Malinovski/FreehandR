@@ -597,3 +597,92 @@ fn the_footer_shows_current_usage_before_a_turn_ends() {
     p.send("\x04");
     assert_eq!(p.wait_exit(), 0);
 }
+
+#[test]
+fn shared_history_is_appended_without_overwriting_other_programs_edits() {
+    let fake = serve(vec![responses_text("got it")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    let history = pty.freehand_home.join("history");
+    let old = "\n# yesterday · /somewhere\n+other session\n";
+    std::fs::write(&history, old).unwrap();
+    pty.send("first\x1b\rsecond\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    let written = std::fs::read_to_string(history).unwrap();
+    assert!(written.starts_with(old));
+    assert!(written.contains(" · ") && written.ends_with("+first\n+second\n"), "{written:?}");
+}
+
+#[test]
+fn a_leading_space_makes_shell_text_literal_and_private_commands_stay_local() {
+    let fake = serve(vec![responses_text("ok")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("!!echo just_local\r");
+    pty.wait_for("just_local", 2);
+    pty.send(" !touch should_not_exist\r");
+    wait_until(
+        || !fake.requests.lock().unwrap().is_empty() || pty.work.join("should_not_exist").exists(),
+        "handled message",
+        &pty,
+    );
+    assert!(!pty.work.join("should_not_exist").exists());
+    pty.wait_input("Worked for", "Ask anything");
+    let input = fake.requests.lock().unwrap()[0].body["input"].to_string();
+    assert!(input.contains(" !touch should_not_exist"));
+    assert!(!input.contains("just_local"));
+}
+
+#[test]
+fn bracketed_paste_and_image_paths_reach_the_model_and_session_files() {
+    let fake = serve(vec![responses_text("received")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    let image = b"\x89PNG\r\n\x1a\nabc";
+    std::fs::write(pty.work.join("demo picture.png"), image).unwrap();
+    let body = "plenty of lines\n".repeat(23);
+    pty.send(&format!("inspect \x1b[200~demo picture.png\x1b[201~\x1b[200~{body}\x1b[201~please\r"));
+    pty.wait_input("Worked for", "Ask anything");
+    let reqs = fake.requests.lock().unwrap();
+    let content = &reqs[0].body["input"][0]["content"];
+    let parts = content.as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts[0]["text"].as_str().unwrap().ends_with(&format!("inspect [Image #1] {body} please")));
+    assert_eq!(parts[1], freehand::runtime::images::image_part(image).unwrap());
+    assert_eq!(std::fs::read(pty.session_dir().join("images/0001.png")).unwrap(), image);
+    let out = plain(&pty.raw());
+    assert!(out.contains("[Pasted text #1 +23 lines]") && out.contains("demo picture.png · 11 bytes"));
+    let history = std::fs::read_to_string(pty.freehand_home.join("history")).unwrap();
+    assert!(history.contains("demo picture.png") && history.contains("plenty of lines"));
+    assert!(!history.contains("[Image") && !history.contains("[Pasted text"));
+}
+
+#[test]
+fn queued_pastes_can_be_taken_back_and_images_wait_for_their_own_turn() {
+    let (first, release) = held("first reply");
+    let fake = serve(vec![first, responses_text("second reply"), responses_text("third reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    std::fs::write(pty.work.join("shot.png"), b"\x89PNG\r\n\x1a\nabc").unwrap();
+    pty.send("first\r");
+    pty.wait_for("enter queues a message", 1);
+    let body = "line\n".repeat(24);
+    pty.send(&format!("\x1b[200~{body}\x1b[201~question\r"));
+    pty.wait_for("↳ [Pasted text #1 +24 lines]", 1);
+    pty.send("\x1b[A");
+    pty.wait_input("↳ [Pasted text #1 +24 lines]", "[Pasted text #1 +24 lines] question");
+    pty.send(" again\r");
+    pty.wait_for("↳ [Pasted text #1 +24 lines] question again", 1);
+    pty.send("look at shot.png\r");
+    pty.wait_for("Images go with a new message", 1);
+    release.send(()).unwrap();
+    pty.wait_for("Worked for", 2);
+    assert_eq!(last_user_text(&fake.requests.lock().unwrap()[1]), format!("{body} question again"));
+    pty.send("\r");
+    pty.wait_for("Worked for", 3);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].body["input"].to_string().contains("data:image/png;base64,"));
+}

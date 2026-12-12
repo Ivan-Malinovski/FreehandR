@@ -158,3 +158,14 @@ mod tests {
         assert_eq!(idx.matches("vis").len(), 1);
     }
 }
+
+mod attachments;
+mod history;
+pub use attachments::{find_images, image_limit, size_text, span, store_image, Drafts, Message};
+pub use history::{append_history, history};
+
+impl FileIndex {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}

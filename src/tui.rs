@@ -80,6 +80,7 @@ pub enum Key {
     Redraw,
     Model,
     Paste(String),
+    Clipboard,
     Tab,
 }
 
@@ -103,6 +104,7 @@ pub fn key_of(ev: &Event) -> Option<Key> {
             'b' => Key::Left,
             'f' => Key::Find,
             'o' => Key::Expand,
+            'v' => Key::Clipboard,
             'p' => Key::Up,
             'n' => Key::Down,
             'h' => Key::Backspace,
@@ -163,6 +165,9 @@ pub struct Input {
     flash: Option<(String, Instant)>,
     /// The slash commands the menu offers: (name, what it does).
     pub commands: Vec<(String, String)>,
+    pub drafts: crate::inputs::Drafts,
+    pub image_limit: usize,
+    history_home: Option<std::path::PathBuf>,
     files: Option<crate::inputs::FileIndex>,
     paths: Vec<(String, String)>,
     /// The marked row of the menu.
@@ -195,6 +200,9 @@ impl Input {
             last_ctrl_c: None,
             flash: None,
             commands: vec![],
+            drafts: crate::inputs::Drafts::default(),
+            image_limit: 4_000_000,
+            history_home: None,
             files: None,
             paths: vec![],
             menu_at: 0,
@@ -241,6 +249,15 @@ impl Input {
     pub fn with_commands(mut self, commands: &[(&str, &str)]) -> Input {
         self.commands = commands.iter().map(|(c, about)| (c.to_string(), about.to_string())).collect();
         self
+    }
+
+    pub fn project(cwd: &std::path::Path, commands: &[(&str, &str)], limit: usize) -> Self {
+        let home = crate::runtime::auth::home();
+        let saved = crate::inputs::history(&home, cwd);
+        let mut input = Input::new(saved).with_commands(commands).with_files(cwd);
+        input.history_home = Some(home);
+        input.image_limit = limit;
+        input
     }
 
     pub fn with_files(mut self, root: &std::path::Path) -> Self {
@@ -483,9 +500,13 @@ impl Input {
             Key::CtrlD if self.text.is_empty() => return Outcome::Quit,
             Key::CtrlD | Key::Delete => {
                 let next = self.next_char();
-                self.text.replace_range(self.at..next, "");
+                self.remove(self.at..next);
             }
             Key::Model => return Outcome::Model,
+            Key::Enter if self.text[..self.at].ends_with('\\') => {
+                self.remove(self.at - 1..self.at);
+                self.insert("\n");
+            }
             Key::Enter => {
                 let text = std::mem::take(&mut self.text);
                 self.at = 0;
@@ -494,34 +515,55 @@ impl Input {
                 if text.trim().is_empty() {
                     return Outcome::Edit;
                 }
-                if self.history.last() != Some(&text) {
-                    self.history.push(text.clone());
+                let entry = self.drafts.for_history(&text);
+                if !entry.trim().is_empty() && self.history.last() != Some(&entry) {
+                    if let (Some(home), Some(files)) = (&self.history_home, &self.files) {
+                        if let Err(e) = crate::inputs::append_history(home, files.root(), &entry) {
+                            self.flash(&format!("Could not save history: {e}"), Duration::from_secs(3), now);
+                        }
+                    }
+                    self.history.push(entry);
                 }
                 return Outcome::Submit(text);
             }
             Key::NewLine => self.insert("\n"),
             Key::Char(c) => self.insert(c.encode_utf8(&mut [0; 4])),
-            Key::Paste(s) => self.insert(&s),
+            Key::Paste(s) => {
+                if let Some(index) = &self.files {
+                    match self.drafts.paste(&s, index.root(), self.image_limit) {
+                        Ok(text) => self.insert(&text),
+                        Err(e) => {
+                            self.insert(&s);
+                            self.flash(&e, Duration::from_secs(3), now);
+                        }
+                    }
+                } else {
+                    self.insert(&s);
+                }
+            }
+            Key::Clipboard if self.files.is_some() => match self.drafts.clipboard(self.image_limit) {
+                Ok(text) => self.insert(&text),
+                Err(e) => self.flash(&e, Duration::from_secs(3), now),
+            },
+            Key::Clipboard => {}
             Key::Backspace => {
                 let prev = self.prev_char();
-                self.text.replace_range(prev..self.at, "");
-                self.at = prev;
+                self.remove(prev..self.at);
             }
             Key::WordBack => {
                 let head = &self.text[..self.at];
                 let kept = head.trim_end_matches(|c: char| c.is_whitespace());
-                let start = kept.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-                self.text.replace_range(start..self.at, "");
-                self.at = start;
+                let start =
+                    kept.char_indices().rfind(|(_, c)| c.is_whitespace()).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+                self.remove(start..self.at);
             }
             Key::ToStart => {
                 let start = self.line_start();
-                self.text.replace_range(start..self.at, "");
-                self.at = start;
+                self.remove(start..self.at);
             }
             Key::ToEnd => {
                 let end = self.line_end();
-                self.text.replace_range(self.at..end, "");
+                self.remove(self.at..end);
             }
             Key::Left => self.at = self.prev_char(),
             Key::Right => self.at = self.next_char(),
@@ -544,7 +586,16 @@ impl Input {
         Outcome::Edit
     }
 
+    fn remove(&mut self, range: std::ops::Range<usize>) {
+        if !range.is_empty() {
+            let range = crate::inputs::span(&self.text, range);
+            self.at = range.start;
+            self.text.replace_range(range, "");
+        }
+    }
+
     fn insert(&mut self, s: &str) {
+        self.at = crate::inputs::span(&self.text, self.at..self.at).start;
         self.text.insert_str(self.at, s);
         self.at += s.len();
     }
@@ -2675,5 +2726,31 @@ mod file_tests {
         i.handle(Key::Enter, now);
         assert_eq!(i.text, "read @src/main.rs  after");
         assert_eq!(i.at, "read @src/main.rs ".len());
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    #[test]
+    fn partial_edits_do_not_break_tokens_or_unicode_space_boundaries() {
+        let now = Instant::now();
+        let mut i = Input::new(vec![]);
+        for key in [Key::Backspace, Key::Delete, Key::WordBack] {
+            i.put("a [Image #1] b");
+            i.at = 7;
+            i.handle(key, now);
+            assert_eq!((&*i.text, i.at), ("a  b", 2));
+        }
+        i.put("字 [Pasted text #2 +23 lines] word");
+        i.at = 10;
+        i.handle(Key::Char('!'), now);
+        assert_eq!(i.text, "字 [Pasted text #2 +23 lines]! word");
+        i.put("字\u{202f}word");
+        i.handle(Key::WordBack, now);
+        assert_eq!(i.text, "字\u{202f}");
+        i.put("a\\");
+        assert_eq!(i.handle(Key::Enter, now), Outcome::Edit);
+        assert_eq!(i.text, "a\n");
     }
 }
