@@ -1,0 +1,72 @@
+{
+  "name": "freehand-rust-workbench",
+  "productName": "Freehand Workbench",
+  "version": "0.1.5-r1",
+  "description": "The Freehand desktop workbench with the Rust runtime.",
+  "author": "Freehand Rust contributors",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "node scripts/smoke.js",
+    "test": "node --test scripts/test.js",
+    "app": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devDependencies": {
+    "electron": "45.3.4",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.1": "^11.0.10",
+    "tar@<=8.0.1": "^8.0.5"
+  },
+  "build": {
+    "appId": "org.freehand.rust.workbench",
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "icon.png",
+      "recovery.js",
+      "notice.js",
+      "notice-preload.js",
+      "notice-sound.js",
+      "notice.html"
+    ],
+    "extraResources": [
+      {
+        "from": "../target/release/freehand",
+        "to": "freehand/freehand"
+      },
+      {
+        "from": "../THIRD_PARTY_NOTICES.md",
+        "to": "THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "from": "../LICENSE",
+        "to": "LICENSE.freehand"
+      },
+      {
+        "from": "../assets/licenses/latex-rust.txt",
+        "to": "latex-rust.txt"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "../assets/icon-mac.png",
+      "identity": "-",
+      "notarize": false,
+      "hardenedRuntime": false
+    },
+    "linux": {
+      "executableName": "freehand-rust-workbench",
+      "icon": "icon.png",
+      "category": "Development"
+    },
+    "publish": null
+  }
+}

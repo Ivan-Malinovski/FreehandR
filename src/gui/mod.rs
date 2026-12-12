@@ -422,6 +422,19 @@ impl App {
         }
     }
 
+    fn open_workbench(&mut self, dir: Option<&Path>) {
+        match crate::cli::workbench::launch(dir) {
+            Ok(mut child) => {
+                let notify = self.notify.clone();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    notify();
+                });
+            }
+            Err(e) => self.say(e, true),
+        }
+    }
+
     fn open_settings(&mut self) {
         self.preferences = communication::Preferences::load();
         self.dialog = Some(Dialog::Settings);
@@ -638,6 +651,7 @@ impl App {
                 Err(e) => self.say(e, true),
             },
             MenuItem::Fork => self.open_branch(session::fork(dir)),
+            MenuItem::Workbench => self.open_workbench(Some(dir)),
             MenuItem::Export(html) => {
                 let ext = if html { "html" } else { "md" };
                 let name = format!("{}.{ext}", dir.file_name().unwrap_or_default().to_string_lossy());
@@ -1231,6 +1245,7 @@ enum MenuItem {
     Pin(bool),
     Archive(bool),
     Fork,
+    Workbench,
     Export(bool),
     Reveal,
     Trash,
@@ -1274,6 +1289,7 @@ fn session_menu(ui: &mut Ui, pinned: bool, archived: bool) -> Option<MenuItem> {
         ("Rename…", MenuItem::Rename),
         (if pinned { "Unpin" } else { "Pin" }, MenuItem::Pin(!pinned)),
         ("Fork into a new conversation", MenuItem::Fork),
+        ("Open in workbench", MenuItem::Workbench),
         ("Export as HTML…", MenuItem::Export(true)),
         ("Export as Markdown…", MenuItem::Export(false)),
         ("Show the session folder", MenuItem::Reveal),

@@ -4,6 +4,7 @@ mod check;
 mod harbor;
 mod maintenance;
 mod stats;
+pub(crate) mod workbench;
 
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
@@ -238,7 +239,11 @@ pub enum Cmd {
     /// update a Homebrew installation or show how to update this build
     Update,
     /// open the desktop window: projects, conversations and a composer, on the same sessions
-    App,
+    App {
+        /// open the full desktop workbench with the Rust service
+        #[arg(long)]
+        workbench: bool,
+    },
     /// run the session in $FREEHAND_SESSION (default /freehand) headless: the container mode of the runtime
     #[command(hide = true)]
     Run {
@@ -333,7 +338,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
-    if !matches!(args.command, Some(Cmd::Web { .. } | Cmd::Run { .. })) {
+    if !matches!(args.command, Some(Cmd::Web { .. } | Cmd::Run { .. } | Cmd::App { workbench: true })) {
         if let Err(e) = session::read_settings() {
             eprintln!("{e}"); // The browser can back up and repair invalid settings from Service health.
             return 2;
@@ -402,7 +407,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             Cmd::Stats { days, by_model } => stats::report(days, by_model),
             Cmd::Gc { days, dry_run } => maintenance::gc(days, dry_run),
             Cmd::Update => maintenance::update(),
-            Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
+            Cmd::App { workbench } => cmd_app(args.resume.as_deref(), args.cont, workbench),
             Cmd::Run { prepare_harbor: true } => harbor::prepare(),
             Cmd::Run { prepare_harbor: false } => agent::container_main(),
         };
@@ -1277,7 +1282,7 @@ fn cmd_models(provider: Option<String>) -> i32 {
 
 /// The window. With `--resume ID` or `-c` it opens on that session, as `-p` would go on in it; an unknown ID stops
 /// here, before a window opens.
-fn cmd_app(resume: Option<&str>, cont: bool) -> i32 {
+fn cmd_app(resume: Option<&str>, cont: bool, full: bool) -> i32 {
     let cwd = std::env::current_dir().ok();
     let session = match resume {
         Some(id) if !id.is_empty() => match session::find(id) {
@@ -1296,6 +1301,20 @@ fn cmd_app(resume: Option<&str>, cont: bool) -> i32 {
         }
         _ => None,
     };
+    if full {
+        return match workbench::launch(session.as_deref()).and_then(|mut child| child.wait().map_err(|e| e.to_string()))
+        {
+            Ok(status) if status.success() => 0,
+            Ok(_) => {
+                eprintln!("The desktop workbench exited with an error.");
+                1
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     #[cfg(feature = "gui")]
     {
         crate::gui::run(cwd, session)

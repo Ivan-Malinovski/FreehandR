@@ -36,6 +36,11 @@ fn package_version_is_the_upstream_version_or_a_rust_revision() {
             .is_some_and(|n| n >= 1 && !package.ends_with("-r0"));
     assert!(ok, "Cargo.toml version {package} is neither {upstream} nor {upstream}-r<N>");
     assert_eq!(freehand::runtime::agent::RUST_VERSION, package);
+    let manifest = freehand::util::read_json(std::path::Path::new("desktop/package.json")).unwrap();
+    let lock = freehand::util::read_json(std::path::Path::new("desktop/package-lock.json")).unwrap();
+    assert_eq!(manifest["version"], package);
+    assert_eq!(lock["version"], package);
+    assert_eq!(lock["packages"][""]["version"], package);
 }
 
 #[test]

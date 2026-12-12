@@ -5,3 +5,6 @@ __pycache__/
 .env.notarize
 build/
 dist/
+
+# Optional desktop workbench
+/desktop/node_modules/

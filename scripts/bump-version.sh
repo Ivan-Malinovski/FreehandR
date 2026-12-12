@@ -1,7 +1,7 @@
 #!/bin/bash
 # Set the version of the next release of the port.
 #
-#   scripts/bump-version.sh                         write the next version into Cargo.toml, Cargo.lock and agent.rs
+#   scripts/bump-version.sh                         update the Cargo, runtime and desktop versions
 #   scripts/bump-version.sh --print                 print the next version, change nothing
 #   scripts/bump-version.sh --next <current> <upstream>   print the next version after <current>
 #
@@ -48,4 +48,9 @@ sed -i '' -e "s|^pub const VERSION: &str = \".*\";|pub const VERSION: \&str = \"
 [[ "$(fh_version "$ROOT/Cargo.toml")" == "$next" ]] || fh_die "cannot write $next into Cargo.toml"
 grep -q "^pub const VERSION: &str = \"$upstream\";" "$ROOT/src/runtime/agent.rs" || fh_die "cannot write agent.rs"
 (cd "$ROOT" && cargo metadata --format-version 1 >/dev/null) || fh_die "cannot update Cargo.lock"
+# The two root entries in the npm lockfile precede the first dependency. Leave dependency versions alone.
+for manifest in "$ROOT"/desktop/package{,-lock}.json; do
+    sed -i '' -e "1,/\"devDependencies\"/ s|\"version\": \"[^\"]*\"|\"version\": \"$next\"|" "$manifest"
+    grep -Fq "\"version\": \"$next\"" "$manifest" || fh_die "cannot write $next into $manifest"
+done
 fh_say "Version $current -> $next (upstream $upstream)"

@@ -12,6 +12,7 @@ pub(super) enum Target {
     New,
     Filter,
     Settings,
+    Workbench,
     Activity,
     Changes,
     Context,
@@ -151,6 +152,7 @@ impl Search {
                 (Target::New, "New conversation", "Start without a project"),
                 (Target::Changes, "Changes", "View changes since the last message"),
                 (Target::Context, "Context", "Inspect the model's transcript"),
+                (Target::Workbench, "Open in workbench", "Files, Git, terminal and previews"),
                 (Target::Activity, "Activity", "Running, failed and unread conversations"),
                 (Target::Add, "Add a project", "Choose a folder"),
                 (Target::Settings, "Settings", "Appearance and sign-in"),
@@ -278,6 +280,7 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
             }
             Target::Settings => self.open_settings(),
+            Target::Workbench => self.open_workbench(self.chat().dir.clone().as_deref()),
             Target::Activity => self.open_activity(),
             Target::Changes => self.drawer.select(details::Tab::Changes),
             Target::Context => self.drawer.select(details::Tab::Context),

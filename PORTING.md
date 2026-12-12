@@ -11,13 +11,13 @@ Python version it follows, how the files map, what is ported, and what is not.
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
 | Ported from commit | `67a968330f376e5b3791e2778caf27cd908c5781` (2026-12-11, version 0.1.5) |
 
-The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
-read the original and to see what changed upstream since this port.
+The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
+Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
 
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 67a9683..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+2. `git log --oneline 67a9683..Upstream -- src/freehand desktop`
 3. `git diff 67a9683 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
@@ -93,6 +93,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
 | `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
+| `desktop/` | [Electron shell](desktop/main.js), [Rust launcher](src/cli/workbench.rs), [build and smoke test](desktop/scripts) |
 | `src/freehand/web/`, `server.py`, `daemon.py`, `workbench_state.py`, `control.py` | [bundled page](assets/web), [server](src/web.rs), [routes](src/web/routes.rs), [live sessions](src/web/live.rs), [recovery](src/web/live/recovery.rs), [documents](src/web/files/documents.rs), [isolated HTML](src/web/preview.rs), [background service](src/web/daemon.rs), [SQLite state](src/web/storage.rs) |
 | Desktop window and shared project list | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, [projects](src/projects.rs), [model names and icons](src/modelicons.rs), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/modelicons.rs](src/modelicons.rs); [assets/](assets) (copied) |
@@ -124,7 +125,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported, including [Harbor benchmarks](docs/harbor.md) with a Rust executable inside the task |
-| `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, following work in another process, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. See below for the remaining routes. |
+| `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, following work in another process, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. |
 | Linked documents, CSV and text preview, PDF, file actions, isolated HTML and static assets | Model-written pages use a separate loopback origin with sandboxed, folder-scoped grants. Downloads stay attachments. |
 | Workbench files, session Trash, workspaces, file export and promotion, service health and local usage | [routes](src/web/workbench.rs), [folders](src/web/workbench/folders.rs). A session keeps its workspace until removed from Trash. Invalid settings can be backed up and reset. |
 | Git status, history, staging, branches, worktrees, merge-back, remotes, pull requests, project scripts | [Git](src/web/workbench/git.rs), [header and workflow](src/web/workbench/git/flow.rs), [personal scripts](src/web/workbench/scripts.rs). Worktrees inherit the selected project's trust and appear under it. |
@@ -141,11 +142,15 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Desktop details | [Changes and Context](src/gui/details.rs) compare the last message with the current folder or a completed turn with its saved end. Select one file, copy a patch, add review feedback to the draft, wrap long lines or inspect transcript previews. A confirmed [restore](src/chat/recovery.rs) checks the diff, other sessions and the files again. A whole turn uses the merge-aware restore plan. Reverting a single file explicitly restores its earlier contents. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, progress updates, optional next questions, titles and sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
-## What is not ported
+## Desktop builds
 
-| Python feature | Python file | Note |
-| --- | --- | --- |
-| All workbench panels in the native window | `web/`, `desktop/` | `freehand web` has the complete upstream workspace, including integrated terminals, Git worktrees, project scripts, documents, previews and advanced settings. The native desktop app uses egui and has its own set of views. |
+The native egui app and the optional [desktop workbench](docs/desktop.md) use the same Rust executable.
+Use **Open in workbench** on a conversation to access the upstream panels, including Git worktrees, project
+scripts, terminals and document previews. `freehand web` provides the panels in a browser. The workbench
+packages the upstream Electron shell separately and shares its keyboard shortcuts, notifications, drafts
+and recovery behavior. The local build has no Microsoft release feed, automatic updater or installer.
+A busy older service keeps its turns and terminals until idle. If shutdown is refused, a second service
+will not start.
 
 ## Known differences
 

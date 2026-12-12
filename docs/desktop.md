@@ -1,0 +1,53 @@
+# Desktop workbench
+
+`freehand app` opens the native Rust window. The optional **Freehand Workbench** runs the upstream Electron
+shell with the same Rust command-line program and web service. It adds the file browser, document previews,
+Git worktrees and merge tools, saved project commands, integrated terminals, Inbox and Service Health.
+The same panels are available in a browser with `freehand web`.
+
+## Build and run
+
+From the checkout, with the Rust toolchain and Node.js 22.12 or later, run
+
+```sh
+cd desktop
+npm ci
+npm test
+npm run app
+npm run smoke
+cd ..
+target/release/freehand app --workbench
+```
+
+The first build downloads Electron and packages a locked Cargo release. It writes a local app under
+`build/workbench/`. It never publishes a release. On macOS the app is ad hoc signed for local use.
+You can keep **Freehand Workbench.app** beside **Freehand Rust.app**. On Linux keep the unpacked directory
+together. For another location, set `FREEHAND_WORKBENCH` to the absolute path of the workbench executable.
+There is no automatic updater. Rebuild the app when updating the checkout.
+
+Select **Open in workbench** on a conversation in the native window, or use
+`freehand --resume ID app --workbench`. A second launch brings the open window forward and selects the
+conversation. Without an ID the app restores its last selection. Edits in a draft stay in the window
+where you typed them. Send or save work before switching.
+
+## Local service
+
+The workbench asks the Rust executable for a private loopback service. It uses the same sessions,
+credentials and settings in `FREEHAND_HOME` as the CLI. Closing the window leaves running turns and terminals
+alone. The service stops after ten idle minutes. When the executable changes, an older service stays in
+use until it can safely stop. Service Health includes backup and recovery controls for broken settings.
+Keep the service address and `web.json` private.
+
+## Development
+
+`npm start` uses the release executable in this checkout, falling back to the debug build. Set
+`FREEHAND_BIN` to an absolute path to select a specific Rust build. The packaged app carries its own copy.
+The shell never searches the current project or the shell's search path for a CLI.
+
+`npm run smoke` opens a hidden window on a disposable profile, loads a conversation, checks the native bridge
+and waits for the temporary service to exit. It needs a graphical session and makes no model call.
+Pass an app executable to test a packaged build, for example on Apple Silicon from `desktop/`,
+
+```sh
+npm run smoke -- "../build/workbench/mac-arm64/Freehand Workbench.app/Contents/MacOS/Freehand Workbench"
+```
