@@ -159,7 +159,7 @@ mod tests {
     }
 }
 
-mod attachments;
+pub(crate) mod attachments;
 mod history;
 mod shell;
 pub use attachments::{find_images, image_limit, size_text, span, store_image, Drafts, Message};

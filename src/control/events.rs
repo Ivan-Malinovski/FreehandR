@@ -170,6 +170,18 @@ fn finished(data: &Value) -> Value {
     json!({"type":"tool_end","name":data["name"],"output":clip(output),"ok":ok,"status":status})
 }
 
+pub(crate) fn store_queued(dir: &Path, data: &Value) -> Vec<PathBuf> {
+    data["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            let (_, payload) = s(part, "image_url").split_once(',')?;
+            inputs::store_image(dir, &STANDARD.decode(payload).ok()?).ok()
+        })
+        .collect()
+}
+
 pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
     let mut tail = None;
     let mut retry = false;
@@ -207,15 +219,9 @@ pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
             "compaction" | "compaction_failed" => json!({"type":"compaction","note":render::compaction_note(data)}),
             "transcript_edit" => edit(data, data["when"] == "between turns"),
             "delivered" => {
-                let pictures = data["images"]
-                    .as_array()
+                let pictures = store_queued(&dir, data)
                     .into_iter()
-                    .flatten()
-                    .filter_map(|part| {
-                        let (_, payload) = s(part, "image_url").split_once(',')?;
-                        let p = inputs::store_image(&dir, &STANDARD.decode(payload).ok()?).ok()?;
-                        Some(p.file_name()?.to_string_lossy().into_owned())
-                    })
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .collect::<Vec<_>>();
                 json!({"type":"user","text":data["text"],"queued":true,"images":pictures.len(),"pictures":pictures})
             }

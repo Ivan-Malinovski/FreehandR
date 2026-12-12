@@ -2,9 +2,9 @@
 //! `.step`, `.say`, `#composer`).
 
 use super::icons;
-use super::md;
 use super::models;
 use super::theme::{self, Palette};
+use super::{md, media};
 use crate::chat::Chat;
 use crate::conversation::{Entry, Step, Work};
 use eframe::egui;
@@ -24,7 +24,8 @@ pub const COLUMN: f32 = 760.0;
 /// What the person asked for, applied by the app after drawing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Send(String),
+    Send,
+    Attach,
     Stop,
     Model(String),
     Effort(String),
@@ -116,6 +117,15 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                             None
                         };
                         user(ui, text, tag, *shared, &p);
+                        if let Some(pictures) = chat.conv.pictures.get(&i) {
+                            ui.add_space(5.);
+                            ui.horizontal_wrapped(|ui| {
+                                for file in pictures {
+                                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                                    media::picture(ui, chat, &file.to_string_lossy(), &name, true);
+                                }
+                            });
+                        }
                         ui.add_space(18.0);
                     }
                     Entry::Work(w) => {
@@ -124,7 +134,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                     }
                     Entry::Reply(text) => {
                         ui.add_space(12.0);
-                        md::show(ui, &parsed(cache, text));
+                        md::show(ui, &parsed(cache, text), chat);
                         let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
                         if ends_turn && !(busy && i + 1 == entries.len()) {
                             reply_foot(ui, text, chat.dir.clone(), ended, &p, actions);
@@ -462,7 +472,14 @@ pub fn composer_id() -> Id {
 }
 
 /// The message box (`#composer`) with the model chip and the send / stop button, and the hint under it.
-pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList, actions: &mut Vec<Action>) {
+pub fn composer(
+    ui: &mut Ui,
+    chat: &Chat,
+    draft: &mut crate::chat::Draft,
+    loading: bool,
+    models: &ModelList,
+    actions: &mut Vec<Action>,
+) {
     let p = theme::pal(ui);
     let busy = chat.busy();
     if let Some(problem) = chat.credentials_problem() {
@@ -496,12 +513,13 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
         .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(9) })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            media::strip(ui, draft, loading);
             let hint = RichText::new("Ask anything, or describe a task").color(p.faint);
             let max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
             ScrollArea::vertical().id_salt("composer-scroll").max_height(max).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
-                    let edit = TextEdit::multiline(draft)
+                    let edit = TextEdit::multiline(&mut draft.text)
                         .id(composer_id())
                         .hint_text(hint)
                         .font(theme::font(14.5))
@@ -514,24 +532,27 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
                     let r = ui.add(edit);
                     let enter = r.has_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.alt);
-                    if enter && !draft.trim().is_empty() {
-                        actions.push(Action::Send(std::mem::take(draft).trim().to_string()));
+                    if enter && !loading && !draft.is_empty() {
+                        actions.push(Action::Send);
                     }
                 },
             );
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let empty = draft.trim().is_empty();
+                    let empty = draft.is_empty() || loading;
                     let stop = busy && empty;
                     if send_button(ui, stop, empty && !busy, &p) {
                         if stop {
                             actions.push(Action::Stop);
                         } else if !empty {
-                            actions.push(Action::Send(std::mem::take(draft).trim().to_string()));
+                            actions.push(Action::Send);
                         }
                     }
                     model_chip(ui, chat, models, busy, actions, &p);
+                    if icon_button(ui, "attach", 17., 30., p.muted, "Attach files or images").clicked() {
+                        actions.push(Action::Attach);
+                    }
                 });
             });
         });
@@ -544,7 +565,7 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
         ui.add_space(6.0);
         ui.label(RichText::new(hint).font(theme::font(11.5)).color(p.faint));
     });
-    if busy && ui.input(|i| i.key_pressed(Key::Escape)) {
+    if busy && !media::showing(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
         actions.push(Action::Stop);
     }
 }

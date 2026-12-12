@@ -7,12 +7,13 @@ mod copilot;
 mod icons;
 mod jobs;
 mod md;
+mod media;
 use crate::modelicons as models;
 use crate::projects as store;
 mod theme;
 mod view;
 
-use crate::chat::{Chat, Notify};
+use crate::chat::{Chat, Draft, Notify};
 use crate::cli::KEY_SERVICES;
 use crate::runtime::auth;
 use crate::session::{self, Info};
@@ -58,14 +59,25 @@ pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
 /// An open conversation and what the person is typing in it.
 struct Open {
     chat: Chat,
-    draft: String,
+    draft: Draft,
+    imports: media::Imports,
     was_busy: bool,
+}
+
+impl Open {
+    fn new(chat: Chat) -> Self {
+        Self { chat, draft: Draft::default(), was_busy: false, imports: Default::default() }
+    }
+
+    fn has_draft(&self) -> bool {
+        self.imports.busy() || !self.draft.is_empty()
+    }
 }
 
 enum Dialog {
     Settings,
     Rename { dir: PathBuf, text: String },
-    Trust { cwd: PathBuf, message: String },
+    Trust { cwd: PathBuf },
     Delete { dir: PathBuf, title: String },
 }
 
@@ -128,7 +140,7 @@ impl App {
             settings,
             sessions,
             refreshed: util::now(),
-            open: vec![Open { chat, draft: String::new(), was_busy: false }],
+            open: vec![Open::new(chat)],
             current: 0,
             search: None,
             md: MdCache::new(),
@@ -178,8 +190,7 @@ impl App {
     /// Keep the conversations that are working or hold a draft, and the one shown; drop the others.
     fn tidy(&mut self) {
         let shown = self.chat().dir.clone();
-        self.open
-            .retain(|o| o.chat.busy() || !o.draft.trim().is_empty() || (o.chat.dir.is_some() && o.chat.dir == shown));
+        self.open.retain(|o| o.chat.busy() || o.has_draft() || (o.chat.dir.is_some() && o.chat.dir == shown));
     }
 
     fn show(&mut self, o: Open) {
@@ -196,7 +207,7 @@ impl App {
             return;
         }
         match Chat::open(dir) {
-            Ok(chat) => self.show(Open { chat, draft: String::new(), was_busy: false }),
+            Ok(chat) => self.show(Open::new(chat)),
             Err(e) => self.say(format!("Cannot open the session: {e}"), true),
         }
     }
@@ -208,10 +219,10 @@ impl App {
             None => Chat::new_loose(Default::default()),
         };
         // a new conversation that was not written in yet is replaced, not kept beside the new one
-        if self.chat().dir.is_none() && self.open[self.current].draft.trim().is_empty() && !self.chat().busy() {
-            self.open[self.current] = Open { chat, draft: String::new(), was_busy: false };
+        if self.chat().dir.is_none() && !self.open[self.current].has_draft() && !self.chat().busy() {
+            self.open[self.current] = Open::new(chat);
         } else {
-            self.show(Open { chat, draft: String::new(), was_busy: false });
+            self.show(Open::new(chat));
         }
         ctx.memory_mut(|m| m.request_focus(view::composer_id()));
     }
@@ -225,18 +236,21 @@ impl App {
         self.new_conversation(Some(&dir), ctx);
     }
 
-    fn send(&mut self, text: String) {
+    fn send(&mut self) {
         let o = &mut self.open[self.current];
+        if o.imports.busy() || o.draft.is_empty() {
+            return;
+        }
         if o.chat.dir.is_none() && !o.chat.is_loose() && session::trust(&o.chat.cwd).is_none() {
-            self.dialog = Some(Dialog::Trust { cwd: o.chat.cwd.clone(), message: text });
+            self.dialog = Some(Dialog::Trust { cwd: o.chat.cwd.clone() });
             return;
         }
         let first = o.chat.dir.is_none();
-        if let Err(e) = o.chat.send(&text, self.notify.clone()) {
-            o.draft = text;
+        if let Err(e) = o.chat.send_draft(&o.draft, self.notify.clone()) {
             self.say(e, true);
             return;
         }
+        o.draft = Draft::default();
         // worked in again: a folder taken off the list is a project of the sidebar again (as server.py)
         let cwd = o.chat.cwd.to_string_lossy().into_owned();
         if first && o.chat.project && self.settings.projects.hidden.contains(&cwd) {
@@ -267,16 +281,16 @@ impl App {
     fn poll(&mut self) {
         self.poll_copilot();
         let mut ended = false;
+        let mut attachment_error = None;
         let shown = self.current;
         for (i, o) in self.open.iter_mut().enumerate() {
-            o.chat.poll();
-            if !o.chat.unsent.is_empty() {
-                let mut back = std::mem::take(&mut o.chat.unsent);
-                if !o.draft.is_empty() {
-                    back.push(std::mem::take(&mut o.draft));
-                }
-                o.draft = back.join("\n\n");
+            if let Some(error) = o.imports.poll(&mut o.draft) {
+                attachment_error = Some(error);
             }
+            let old_title = o.chat.title.clone();
+            o.chat.poll();
+            ended |= old_title != o.chat.title;
+            o.chat.restore(&mut o.draft);
             if o.was_busy && !o.chat.busy() {
                 ended = true;
                 if i != shown {
@@ -286,6 +300,9 @@ impl App {
                 }
             }
             o.was_busy = o.chat.busy();
+        }
+        if let Some(error) = attachment_error {
+            self.say(error, true);
         }
         if ended || util::now() - self.refreshed > 5.0 {
             self.refresh();
@@ -320,7 +337,14 @@ impl App {
         for a in actions {
             let i = self.current;
             match a {
-                Action::Send(text) => self.send(text),
+                Action::Send => self.send(),
+                Action::Attach => {
+                    if let Some(files) = rfd::FileDialog::new().set_title("Attach files").pick_files() {
+                        let files = files.into_iter().map(media::Import::Selected).collect();
+                        self.open[i].imports.start(files, self.notify.clone());
+                        ctx.memory_mut(|m| m.request_focus(view::composer_id()));
+                    }
+                }
                 Action::Stop => self.open[i].chat.stop(),
                 Action::Model(m) => {
                     if let Err(e) = self.open[i].chat.set_model(&m) {
@@ -338,7 +362,19 @@ impl App {
                 }
                 Action::OpenSettings => self.open_settings(),
                 Action::Fork(dir) => self.fork(&dir),
-                Action::WorkIn(dir) => self.new_conversation(dir.as_deref(), ctx),
+                Action::WorkIn(dir) => {
+                    let previous = &mut self.open[i];
+                    if previous.chat.dir.is_none() && !previous.chat.busy() {
+                        previous.chat = if let Some(dir) = dir {
+                            Chat::new_in(&dir, true)
+                        } else {
+                            Chat::new_loose(Default::default())
+                        };
+                        ctx.memory_mut(|m| m.request_focus(view::composer_id()));
+                    } else {
+                        self.new_conversation(dir.as_deref(), ctx);
+                    }
+                }
                 Action::AddFolder => self.add_folder(ctx),
             }
         }
@@ -429,18 +465,30 @@ impl App {
             groups.push(g);
         }
         let mut clicked: Option<Click> = None;
+        let mut resume = None;
+        if query.is_empty() {
+            for (i, o) in self.open.iter().enumerate() {
+                if i != self.current && o.chat.dir.is_none() && o.has_draft() {
+                    let label = if o.imports.busy() { "Reading files…".into() } else { o.draft.label() };
+                    let name = util::clip(label.lines().next().unwrap_or(""), 24);
+                    if note_row(ui, &format!("Draft · {name}"), p).clicked() {
+                        resume = Some(i);
+                    }
+                }
+            }
+        }
+        if let Some(i) = resume {
+            self.current = i;
+            ctx.memory_mut(|m| m.request_focus(view::composer_id()));
+        }
         if section_head(ui, "Projects", p) {
             clicked = Some(Click::AddFolder);
         }
         let current = self.chat().dir.clone();
         let busy: HashSet<PathBuf> =
             self.open.iter().filter(|o| o.chat.busy()).filter_map(|o| o.chat.dir.clone()).collect();
-        let drafts: HashSet<PathBuf> = self
-            .open
-            .iter()
-            .filter(|o| !o.draft.trim().is_empty() && !o.chat.busy())
-            .filter_map(|o| o.chat.dir.clone())
-            .collect();
+        let drafts: HashSet<PathBuf> =
+            self.open.iter().filter(|o| o.has_draft() && !o.chat.busy()).filter_map(|o| o.chat.dir.clone()).collect();
         let now = util::now();
         let foot = 44.0;
         ScrollArea::vertical().max_height((ui.available_height() - foot).max(60.0)).auto_shrink([false, false]).show(
@@ -646,7 +694,7 @@ impl App {
         ui.add_space(26.0);
         view::column(ui, 32.0, |ui| {
             let o = &mut self.open[self.current];
-            view::composer(ui, &o.chat, &mut o.draft, models, actions);
+            view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, actions);
         });
     }
 
@@ -800,7 +848,7 @@ impl App {
                                             Some(c) => Chat::new_in(c, true),
                                             None => Chat::new_loose(Default::default()),
                                         };
-                                        self.open.push(Open { chat, draft: String::new(), was_busy: false });
+                                        self.open.push(Open::new(chat));
                                         self.current = self.open.len() - 1;
                                         self.refresh();
                                     }
@@ -816,7 +864,7 @@ impl App {
                 }
                 Dialog::Delete { dir, title: name }
             }
-            Dialog::Trust { cwd, message } => {
+            Dialog::Trust { cwd } => {
                 let mut answer: Option<bool> = None;
                 let r = modal.show(&ctx, |ui| {
                     ui.set_width(436.0);
@@ -860,11 +908,11 @@ impl App {
                 if let Some(trusted) = answer {
                     keep = false;
                     match session::set_trust(&cwd, trusted) {
-                        Ok(()) => self.send(message.clone()),
+                        Ok(()) => self.send(),
                         Err(e) => self.say(e, true),
                     }
                 }
-                Dialog::Trust { cwd, message }
+                Dialog::Trust { cwd }
             }
             Dialog::Settings => {
                 let r = modal.show(&ctx, |ui| self.settings_page(ui, &mut keep, p));
@@ -1535,11 +1583,16 @@ impl eframe::App for App {
         self.poll();
         let ctx = ui.ctx().clone();
         let p = theme::pal(ui);
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+        let modal = self.dialog.is_some() || media::showing(&ctx);
+        if !modal {
+            let o = &mut self.open[self.current];
+            media::input(&ctx, &mut o.draft, &mut o.imports, self.notify.clone());
+        }
+        if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             let here = self.here();
             self.new_conversation(here.as_deref(), &ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
             self.search = if self.search.is_some() { None } else { Some(String::new()) };
             ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
         }
@@ -1572,7 +1625,7 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     view::column(ui, 0.0, |ui| {
                         let o = &mut self.open[self.current];
-                        view::composer(ui, &o.chat, &mut o.draft, &models, &mut actions);
+                        view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), &models, &mut actions);
                     });
                 });
             let thinking = self.settings.thinking.clone();
@@ -1588,6 +1641,7 @@ impl eframe::App for App {
         self.models.insert(provider, models);
         self.act(actions, &ctx);
         self.dialogs(ui, &p);
+        media::modal(&ctx);
         if let Some(t) = &self.toast {
             if util::now() > t.until {
                 self.toast = None;

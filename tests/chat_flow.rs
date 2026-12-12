@@ -239,3 +239,94 @@ fn a_fork_at_a_past_message_uses_the_same_cut_in_the_journal_and_the_transcript(
     assert_eq!(Chat::open(&dir).unwrap().conv.last_reply(), Some("two"));
     assert!(freehand::session::transcript_items(&dir).len() > kept.len());
 }
+
+#[test]
+fn the_desktop_sends_an_image_and_replays_it_in_a_resumed_chat() {
+    use freehand::chat::{Attachment, Draft};
+    let fake = serve(vec![responses_text("![Plot](plot.png)")]);
+    let (_work, mut chat) = new_chat(&fake);
+    let data = b"\x89PNG\r\n\x1a\nimage";
+    let picture = Attachment::image("plot.png", data.to_vec()).unwrap();
+    let draft = Draft { text: String::new(), files: vec![picture] };
+    chat.send_draft(&draft, nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.as_ref().unwrap();
+    let prompt = std::fs::read_to_string(dir.join("prompt.md")).unwrap();
+    assert!(prompt.contains("## Displaying images"));
+    assert!(prompt.ends_with(freehand::session::INTERACTIVE_NOTE));
+    let sent = &fake.requests.lock().unwrap()[0].body;
+    assert!(sent["instructions"].as_str().unwrap().contains("## Displaying images"));
+    let parts = &sent["input"][0]["content"];
+    assert!(parts[0]["text"].as_str().unwrap().ends_with("(see the image)"));
+    assert_eq!(parts[1], freehand::runtime::images::image_part(data).unwrap());
+    assert_eq!(chat.conv.pictures[&0], [dir.join("images/0001.png")]);
+    assert_eq!(std::fs::read(&chat.conv.pictures[&0][0]).unwrap(), data);
+    let reopened = Chat::open(dir).unwrap();
+    assert_eq!(chat.conv.pictures, reopened.conv.pictures);
+    assert_eq!(untimed(&chat.conv.entries), untimed(&reopened.conv.entries));
+}
+
+#[test]
+fn images_sent_during_a_turn_are_only_saved_on_delivery_and_stay_with_their_entry() {
+    use freehand::chat::{Attachment, Draft};
+    let fake = serve(vec![responses_call("test", "sleep 1"), responses_text("Got it.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("start", nothing()).unwrap();
+    wait_for_command(&mut chat);
+    let data = b"GIF89asecond";
+    let picture = Attachment::image("more.gif", data.to_vec()).unwrap();
+    chat.send_draft(&Draft { text: "another".into(), files: vec![picture] }, nothing()).unwrap();
+    wait(&mut chat);
+    let saved = &chat.conv.pictures;
+    let index = chat.conv.entries.iter().position(|e| matches!(e, Entry::User { queued: true, .. })).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(std::fs::read(&saved[&index][0]).unwrap(), data);
+    assert_eq!(*saved, Chat::open(chat.dir.as_ref().unwrap()).unwrap().conv.pictures);
+    let seen = fake.requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let message = seen[1].body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["content"][1], freehand::runtime::images::image_part(data).unwrap());
+}
+
+#[test]
+fn a_stopped_turn_returns_an_entire_queued_draft_without_leaving_a_picture_on_disk() {
+    use freehand::chat::{Attachment, Draft};
+    let fake = serve(vec![responses_call("test", "sleep 30")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("start", nothing()).unwrap();
+    wait_for_command(&mut chat);
+    let img = Attachment::image("x.gif", b"GIF89asample".to_vec()).unwrap();
+    let path = Attachment::Local("folder/data file.pdf".into());
+    let draft = Draft { text: "next".into(), files: vec![img, path] };
+    chat.send_draft(&draft, nothing()).unwrap();
+    chat.stop();
+    wait(&mut chat);
+    let mut restored = Draft::default();
+    chat.restore(&mut restored);
+    assert_eq!(restored, draft);
+    assert!(!chat.dir.as_ref().unwrap().join("images").exists());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn attachments_waiting_after_the_last_model_call_start_a_new_turn_once() {
+    use freehand::chat::{Attachment, Draft};
+    let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("one", nothing()).unwrap();
+    let start = Instant::now();
+    while fake.requests.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let data = b"GIF89asample";
+    let img = Attachment::image("queued.gif", data.to_vec()).unwrap();
+    chat.send_draft(&Draft { text: "second".into(), files: vec![img] }, nothing()).unwrap();
+    wait(&mut chat);
+    assert_eq!(chat.conv.pictures.len(), 1);
+    assert_eq!(chat.conv.pictures, Chat::open(chat.dir.as_ref().unwrap()).unwrap().conv.pictures);
+    let seen = fake.requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let message = seen[1].body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["content"][1], freehand::runtime::images::image_part(data).unwrap());
+}

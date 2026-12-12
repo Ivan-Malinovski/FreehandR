@@ -133,6 +133,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Integrated terminals | [POSIX PTYs](src/web/terminals.rs) support input, resizing, interruption and bounded scrollback. Each belongs to one session. Commands and output stay out of the transcript. |
 | `stats`, `doctor`, `gc`, `update`, `check` | [usage reports](src/cli/stats.rs), [maintenance](src/cli/maintenance.rs), [live provider diagnostics](src/cli/check.rs). Cleanup skips locked sessions, locked snapshot repositories and linked directory trees. Update uses Homebrew for the cask and prints source or release instructions for other builds. |
 | Session names and next-message suggestions | A separate request can name a conversation after its first exchange. `session_titles` set to `off` disables this. The browser requests suggestions only with `next_question` enabled. A persisted attempt prevents repeat charges after a restart. Neither operation changes the conversation or its usage. |
+| Desktop attachments and local images | [Drafts](src/chat/draft.rs) and [native viewer](src/gui/media.rs). Select files, drop, Shift-drop paths or paste an image. New desktop sessions include the upstream display note. Queued images are saved on delivery and replay follows rewinds. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
@@ -140,7 +141,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
-| In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| In `freehand app`: Activity, the drawer (diffs, context), full-text search | `server.py`, `control.py`, `web/`, `desktop/` | available in `freehand web` |
 
 ## Known differences
 

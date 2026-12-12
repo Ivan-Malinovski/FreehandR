@@ -36,6 +36,10 @@ const PATHS: &[(&str, &str)] = &[
     ),
     ("pin", "M9 4h6M10 4v5.5L7 13h10l-3-3.5V4M12 13v7"),
     ("side", "M4 5h16v14H4zM9.5 5v14"),
+    (
+        "attach",
+        concat!("M20.5 11.6 12 20a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9.1 9.1", "a2 2 0 0 1-2.8-2.8l8.4-8.4"),
+    ),
     ("file", "M7 3h7l4 4v14H7zM14 3v4h4"),
     ("folder", "M3 7V5h6l2 2h10v13H3z"),
     ("folderOpen", "M3 20V5h6l2 2h8v3M3 20l3-10h15l-3 10z"),

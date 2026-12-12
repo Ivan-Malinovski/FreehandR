@@ -97,7 +97,7 @@ fn image_path(text: &str, cwd: &Path) -> Option<PathBuf> {
     resolve(raw, cwd, !quoted)
 }
 
-fn bounded_read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn bounded_read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));

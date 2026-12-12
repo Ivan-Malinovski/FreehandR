@@ -9,7 +9,8 @@ use crate::render::{compaction_note, edit_note, viewed_note};
 use crate::session;
 use crate::util::truthy;
 use serde_json::Value;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Lines of a command's output kept for display; the full output stays in log/outputs/.
 pub const OUTPUT_LINES: usize = 400;
@@ -120,6 +121,8 @@ fn edit_text(ev: &Value, before: &str, after: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Conversation {
     pub entries: Vec<Entry>,
+    /// Stored local images by message index, including those sent mid-turn.
+    pub pictures: HashMap<usize, Vec<PathBuf>>,
     /// The model is streaming text into the last entry, a Reply.
     replying: bool,
     /// Reasoning summary text that has not ended yet.
@@ -133,6 +136,7 @@ impl Conversation {
     pub fn load(dir: &Path) -> Conversation {
         let mut c = Conversation::default();
         let journal = crate::export::active_events(dir);
+        let mut pictures = crate::export::pictures(dir);
         let has_user = journal.iter().any(|ev| ev["kind"] == "user") || journal.iter().any(|e| e["kind"] == "rewind");
         if !has_user {
             if let Ok(task) = std::fs::read_to_string(dir.join("task.md")) {
@@ -149,6 +153,11 @@ impl Conversation {
                 "user" => {
                     c.end_work(ts);
                     let shared = truthy(ev.get("context_only"));
+                    if !shared {
+                        if let Some(paths) = pictures.next().filter(|p| !p.is_empty()) {
+                            c.pictures.insert(c.entries.len(), paths);
+                        }
+                    }
                     let text = if shared { s(&ev, "text").to_string() } else { session::user_text(s(&ev, "text")) };
                     c.entries.push(Entry::User { text, queued: truthy(ev.get("queued")), shared });
                     turn_start = Some(ts);

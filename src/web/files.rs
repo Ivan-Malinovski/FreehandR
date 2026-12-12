@@ -182,9 +182,13 @@ fn related(cwd: &Path, path: &Path) -> Option<bool> {
 }
 
 fn resolve(c: &Conversation, raw: &str) -> Result<PathBuf> {
-    let work = c.workdir().canonicalize().map_err(|_| Error::missing())?;
+    scoped(&c.workdir(), &c.dir, raw)
+}
+
+fn scoped(work: &Path, dir: &Path, raw: &str) -> Result<PathBuf> {
+    let work = work.canonicalize().map_err(|_| Error::missing())?;
     let path = work.join(sidebar::expand(raw)).canonicalize().map_err(|_| Error::missing())?;
-    let allowed = [work.clone(), c.dir.clone(), std::env::temp_dir(), PathBuf::from("/tmp")]
+    let allowed = [work.clone(), dir.to_owned(), std::env::temp_dir(), PathBuf::from("/tmp")]
         .into_iter()
         .filter_map(|p| p.canonicalize().ok())
         .any(|p| path.starts_with(p));
@@ -196,6 +200,14 @@ fn resolve(c: &Conversation, raw: &str) -> Result<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn local_image(work: &Path, dir: &Path, raw: &str) -> Option<Vec<u8>> {
+    let raw = documents::local_path(raw).ok()?;
+    let path = scoped(work, dir, &raw).ok()?;
+    let bytes = read(&path, 20_000_000, "The image is too large to show.").ok()?;
+    (!image_mime(&bytes).is_empty()).then_some(bytes)
 }
 
 pub(super) fn image(c: &Conversation, raw: &str) -> Result<Reply> {

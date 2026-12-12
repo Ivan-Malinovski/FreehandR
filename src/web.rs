@@ -3,6 +3,8 @@
 mod access;
 mod daemon;
 mod files;
+#[cfg(feature = "gui")]
+pub(crate) use files::local_image;
 mod http;
 mod live;
 mod preview;

@@ -7,7 +7,7 @@ use crate::runtime::{
 };
 use crate::snapshots::{Checkpoint, Snapshots};
 use crate::{hooks, inputs, mcp, session, util};
-pub(crate) use events::{clip, history, OUTPUT_MAX};
+pub(crate) use events::{clip, history, store_queued, OUTPUT_MAX};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 # The desktop window (`freehand app`). Build without it: cargo build --no-default-features
-gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
+gui = ["dep:eframe", "dep:egui_extras", "dep:rfd", "dep:image"]
 
 [dependencies]
 base64 = "0.22"
@@ -46,6 +46,7 @@ url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
 eframe = { version = "0.38", optional = true }
 egui_extras = { version = "0.38", optional = true, default-features = false, features = ["svg"] }
+image = { version = "0.25.10", optional = true, default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rfd = { version = "0.18", optional = true }
 

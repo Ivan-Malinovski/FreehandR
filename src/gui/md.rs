@@ -36,6 +36,7 @@ pub enum Block {
     Paragraph(Vec<Span>),
     Heading(u8, Vec<Span>),
     Code { lang: String, text: String },
+    Image { path: String, alt: String },
     List { start: Option<u64>, items: Vec<Item> },
     Quote(Vec<Block>),
     Table { head: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
@@ -60,6 +61,7 @@ struct Builder {
     style: Style,
     link: Option<String>,
     table: Option<TableParts>,
+    image: Option<(String, String, usize)>,
 }
 
 impl Builder {
@@ -91,6 +93,19 @@ impl Builder {
     }
 
     fn event(&mut self, ev: Event) {
+        if let Some((_, alt, depth)) = &mut self.image {
+            match ev {
+                Event::Text(t) | Event::Code(t) => alt.push_str(&t),
+                Event::Start(Tag::Image { .. }) => *depth += 1,
+                Event::End(TagEnd::Image) if *depth > 0 => *depth -= 1,
+                Event::End(TagEnd::Image) => {
+                    let (path, alt, _) = self.image.take().unwrap();
+                    self.push(Block::Image { path, alt });
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some((_, code)) = &mut self.code {
             match ev {
                 Event::Text(t) => code.push_str(&t),
@@ -107,6 +122,10 @@ impl Builder {
         }
         match ev {
             Event::Start(tag) => match tag {
+                Tag::Image { dest_url, .. } if self.heading.is_none() && self.table.is_none() => {
+                    self.flush();
+                    self.image = Some((dest_url.to_string(), String::new(), 0));
+                }
                 Tag::Paragraph => {
                     self.flush();
                     self.spans = Some(vec![]);
@@ -331,14 +350,14 @@ fn body(p: &Palette) -> Look {
 }
 
 /// Draw a reply's blocks.
-pub fn show(ui: &mut Ui, blocks: &[Block]) {
+pub fn show(ui: &mut Ui, blocks: &[Block], chat: &crate::chat::Chat) {
     let p = theme::pal(ui);
     ui.spacing_mut().item_spacing.y = 0.0;
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
             ui.add_space(gap(b));
         }
-        block(ui, b, &p, body(&p));
+        block(ui, b, &p, body(&p), chat);
     }
 }
 
@@ -350,9 +369,10 @@ fn gap(b: &Block) -> f32 {
     }
 }
 
-fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
+fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Chat) {
     match b {
         Block::Paragraph(spans) => text(ui, spans, look),
+        Block::Image { path, alt } => super::media::picture(ui, chat, path, alt, false),
         Block::Heading(level, spans) => {
             let size = match level {
                 1 => 19.0,
@@ -363,7 +383,7 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
             text(ui, spans, Look { size, color: p.ink, weight: 600 });
         }
         Block::Code { lang, text } => code(ui, lang, text, p),
-        Block::List { start, items } => list(ui, *start, items, p, look),
+        Block::List { start, items } => list(ui, *start, items, p, look, chat),
         Block::Quote(blocks) => {
             let r = ui.horizontal_top(|ui| {
                 ui.add_space(14.0);
@@ -372,7 +392,7 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
                         if i > 0 {
                             ui.add_space(gap(b));
                         }
-                        block(ui, b, p, Look { color: p.muted, ..look });
+                        block(ui, b, p, Look { color: p.muted, ..look }, chat);
                     }
                 });
             });
@@ -389,7 +409,7 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
     }
 }
 
-fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look) {
+fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look, chat: &crate::chat::Chat) {
     for (n, item) in items.iter().enumerate() {
         if n > 0 {
             ui.add_space(4.0);
@@ -424,7 +444,7 @@ fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look
                     if i > 0 {
                         ui.add_space(6.0);
                     }
-                    block(ui, b, p, look);
+                    block(ui, b, p, look, chat);
                 }
             });
         });

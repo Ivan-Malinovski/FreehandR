@@ -5,6 +5,9 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
+mod draft;
+pub use draft::{quote_path, Attachment, Draft, IMAGE_LIMIT};
+
 use crate::conversation::Conversation;
 use crate::render;
 use crate::runtime::agent::{Agent, Shared, TurnError};
@@ -24,7 +27,8 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 enum Msg {
     Event(String, Value),
-    Done(Box<Agent>, Result<(String, String), TurnError>, String, Notify),
+    Pictures(Vec<PathBuf>),
+    Done(Box<Agent>, Result<(String, String), TurnError>, Draft, Notify),
 }
 
 /// Write keys of the agent's config to the session's config.json, so a resumed session keeps them.
@@ -116,6 +120,8 @@ pub struct Chat {
     pub queued: Vec<String>,
     /// Put messages that a stop or error left unsent back in the composer.
     pub unsent: Vec<String>,
+    pending: std::collections::VecDeque<Draft>,
+    returned: Vec<Attachment>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
     agent: Option<Agent>,
@@ -149,6 +155,8 @@ impl Chat {
             named: None,
             queued: vec![],
             unsent: vec![],
+            pending: Default::default(),
+            returned: vec![],
             started: None,
             agent: None,
             shared: None,
@@ -199,6 +207,8 @@ impl Chat {
             named: None,
             queued: vec![],
             unsent: vec![],
+            pending: Default::default(),
+            returned: vec![],
             started: None,
             shared: Some(agent.shared.clone()),
             agent: Some(agent),
@@ -240,20 +250,45 @@ impl Chat {
 
     /// Send a message: start a turn, or queue the message while one runs.
     pub fn send(&mut self, text: &str, notify: Notify) -> Result<(), String> {
-        let text = text.trim();
-        if text.is_empty() {
+        self.send_draft(&Draft::plain(text), notify)
+    }
+
+    fn give_back(&mut self, draft: Draft) {
+        if !draft.text.is_empty() {
+            self.unsent.push(draft.text);
+        }
+        self.returned.extend(draft.files);
+    }
+
+    pub fn restore(&mut self, draft: &mut Draft) {
+        if !self.unsent.is_empty() {
+            if !draft.text.is_empty() {
+                self.unsent.push(std::mem::take(&mut draft.text));
+            }
+            draft.text = std::mem::take(&mut self.unsent).join("\n\n");
+        }
+        if !self.returned.is_empty() {
+            self.returned.append(&mut draft.files);
+            draft.files = std::mem::take(&mut self.returned);
+        }
+    }
+
+    pub fn send_draft(&mut self, draft: &Draft, notify: Notify) -> Result<(), String> {
+        if draft.is_empty() {
             return Ok(());
         }
+        let (asked, parts) = draft.parts()?;
         if self.busy() {
-            if let Some(shared) = &self.shared {
-                shared.queue_message(text, vec![]);
-                self.queued.push(text.to_string());
-            }
+            let shared = self.shared.as_ref().ok_or("the session is not open")?;
+            shared.queue_message(&asked, parts);
+            self.queued.push(draft.label());
+            self.pending.push_back(draft.clone());
             return Ok(());
         }
         if self.dir.is_none() {
             let cwd = (!self.loose).then_some(self.cwd.as_path());
-            let d = session::create(cwd, true, &self.overrides, self.project).map_err(|e| e.to_string())?;
+            let d =
+                session::create_for(cwd, true, &self.overrides, self.project, true, None).map_err(|e| e.to_string())?;
             let opened = Chat::open(&d)?;
             let conv = std::mem::take(&mut self.conv);
             *self = opened;
@@ -261,7 +296,7 @@ impl Chat {
         }
         let dir = self.dir.clone().unwrap();
         let mut agent = self.agent.take().ok_or("the session is not open")?;
-        let mut body = text.to_string();
+        let mut body = asked.clone();
         if agent.sync() {
             self.fresh = agent.items.is_empty();
         }
@@ -279,11 +314,10 @@ impl Chat {
                 .map(Path::new)
                 .unwrap_or(&self.cwd),
         );
-        let asked = text.to_string();
         if self.title.is_empty() {
-            self.title = session::clip_title(util::splitlines(text).next().unwrap_or(""), 80);
+            self.title = session::clip_title(util::splitlines(&asked).next().unwrap_or(""), 80);
         }
-        self.conv.sent(text, false);
+        self.conv.sent(&asked, false);
         let t0 = util::now();
         self.started = Some(t0);
         let work = self.cwd.clone();
@@ -291,26 +325,50 @@ impl Chat {
         let events = tx.clone();
         let wake = notify.clone();
         agent.observer = Some(Box::new(move |kind, data| {
-            let _ = events.send(Msg::Event(kind.to_string(), data.clone()));
+            let event = if kind == "delivered" {
+                let paths = crate::control::store_queued(&dir, data);
+                json!({"text":data["text"],"pictures":paths})
+            } else {
+                data.clone()
+            };
+            let _ = events.send(Msg::Event(kind.to_string(), event));
             wake();
         }));
         agent.reset_cancel();
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
+        let draft = draft.clone();
         std::thread::spawn(move || {
             let result = agent.submit_guarded(
                 &body,
-                vec![],
+                parts,
                 false,
                 Agent::interrupted_with_reply,
-                |a| Checkpoint::begin(a, snapshots, &asked),
+                |a| {
+                    let mut paths = Vec::new();
+                    for image in draft.images() {
+                        match crate::inputs::store_image(&a.h, image) {
+                            Ok(path) => paths.push(path),
+                            Err(e) => {
+                                for p in paths {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    if !paths.is_empty() {
+                        let _ = tx.send(Msg::Pictures(paths));
+                    }
+                    Checkpoint::begin(a, snapshots, &asked)
+                },
                 Checkpoint::finish,
             );
             if let Ok((status, _)) = &result {
                 crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)
             }
             agent.observer = None;
-            let _ = tx.send(Msg::Done(Box::new(agent), result, asked, notify.clone()));
+            let _ = tx.send(Msg::Done(Box::new(agent), result, draft, notify.clone()));
             notify();
         });
         Ok(())
@@ -350,11 +408,15 @@ impl Chat {
             };
             changed = true;
             match msg {
+                Msg::Pictures(paths) => {
+                    self.conv.pictures.insert(self.conv.entries.len() - 1, paths);
+                }
                 Msg::Event(kind, data) => {
-                    if kind == "delivered" {
-                        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
-                        if let Some(i) = self.queued.iter().position(|q| q == text) {
-                            self.queued.remove(i);
+                    if kind == "delivered" && self.pending.pop_front().is_some() {
+                        self.queued.remove(0);
+                        if let Some(pics) = data["pictures"].as_array().filter(|v| !v.is_empty()) {
+                            let paths = pics.iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+                            self.conv.pictures.insert(self.conv.entries.len(), paths);
                         }
                     }
                     self.conv.apply(&kind, &data, util::now());
@@ -364,7 +426,7 @@ impl Chat {
                         && !agent.shared.is_cancelled();
                     self.fresh = agent.items.is_empty();
                     if !agent.submitted {
-                        self.unsent.push(asked);
+                        self.give_back(asked);
                     }
                     self.rx = None;
                     self.started = None;
@@ -377,7 +439,8 @@ impl Chat {
                         Err(e) => self.conv.finished("error", &e.to_string(), now),
                     }
                     // The last call can already have started when more messages arrive.
-                    let pending = agent.shared.take_pending();
+                    agent.shared.take_pending();
+                    let pending = std::mem::take(&mut self.pending);
                     self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
@@ -391,9 +454,9 @@ impl Chat {
                         self.named = Some(rx);
                     }
                     self.agent = Some(*agent);
-                    for (text, _) in pending {
-                        if !replied || self.send(&text, notify.clone()).is_err() {
-                            self.unsent.push(text);
+                    for draft in pending {
+                        if !replied || self.send_draft(&draft, notify.clone()).is_err() {
+                            self.give_back(draft);
                         }
                     }
                 }

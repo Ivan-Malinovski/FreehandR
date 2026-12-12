@@ -9,6 +9,10 @@ use std::process::Command;
 use std::time::Duration;
 
 pub(in crate::web) fn linked(c: &Conversation, raw: &str) -> Result<PathBuf> {
+    resolve(c, &local_path(raw)?)
+}
+
+pub(super) fn local_path(raw: &str) -> Result<String> {
     let invalid = || Error::bad("That is not a local file path.");
     if raw.is_empty() || raw.chars().any(|v| v < ' ') {
         return Err(invalid());
@@ -42,7 +46,7 @@ pub(in crate::web) fn linked(c: &Conversation, raw: &str) -> Result<PathBuf> {
     if raw.starts_with("//") || raw.starts_with('\\') || raw.chars().any(|v| v < ' ') {
         return Err(invalid());
     }
-    resolve(c, &raw)
+    Ok(raw.into_owned())
 }
 
 fn info(path: &Path) -> Result<Value> {
