@@ -135,13 +135,14 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Session names and next-message suggestions | A separate request can name a conversation after its first exchange. `session_titles` set to `off` disables this. The browser requests suggestions only with `next_question` enabled. A persisted attempt prevents repeat charges after a restart. Neither operation changes the conversation or its usage. |
 | Desktop attachments and local images | [Drafts](src/chat/draft.rs) and [native viewer](src/gui/media.rs). Select files, drop, Shift-drop paths or paste an image. New desktop sessions include the upstream display note. Queued images are saved on delivery and replay follows rewinds. |
 | Desktop equations | [Native TeX](src/gui/math.rs) follows the browser's delimiter rules, including tables and multi-line displays. The app renders locally with STIX Two Math. Click an equation to copy its source. Unsupported or unusually large formulas stay readable as TeX. The browser uses upstream MathML, so spacing and command coverage can differ. |
+| Desktop search and export | [Search](src/gui/find.rs) with Ctrl or Cmd+K finds sessions, projects, actions and archived conversations. Both UIs search the same active messages and replies, excluding tool output. The session menu restores archives and exports HTML or Markdown. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| In `freehand app`: Activity, the drawer (diffs, context), full-text search | `server.py`, `control.py`, `web/`, `desktop/` | available in `freehand web` |
+| In `freehand app`: Activity and the drawer (diffs, context) | `server.py`, `control.py`, `web/`, `desktop/` | available in `freehand web` |
 
 ## Known differences
 

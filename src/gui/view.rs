@@ -76,7 +76,7 @@ pub fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// A row of text cut to one line with "…".
-fn line(text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
+pub(super) fn line(text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
     job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
     job

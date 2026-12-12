@@ -4,7 +4,7 @@ use crate::runtime::{
     providers,
 };
 use crate::{
-    export, modelmetadata, models, projects,
+    modelmetadata, models, projects,
     session::{self, Info},
     util::{self, s, truthy, Obj},
 };
@@ -57,10 +57,7 @@ pub(super) fn flag(info: &Info, key: &str) -> bool {
 }
 
 pub(super) fn row(info: &Info, busy: bool) -> Value {
-    let folder = info
-        .project()
-        .map(|p| Path::new(&p).file_name().unwrap_or_default().to_string_lossy().into_owned())
-        .unwrap_or_else(|| "No project".into());
+    let folder = projects::session_project(info);
     let branch = info.data.get("worktree").map(|v| s(v, "branch")).unwrap_or_default();
     json!({"id":info.id(),"title":info.title,"updated":info.updated,"asked":info.asked,
         "project":folder,"branch":branch,"calls":info.turns,"busy":busy,
@@ -206,20 +203,14 @@ impl Hub {
         }
         let infos = session::all_sessions();
         let rows = self.rows(&infos);
-        let mut hits = vec![];
-        for info in infos.iter().filter(|i| i.interactive() && i.cwd().is_some()) {
-            let mut item = rows[&info.path].clone();
-            let mut line = String::new();
-            if !info.title.to_lowercase().contains(&needle) && !s(&item, "project").to_lowercase().contains(&needle) {
-                let Some(l) = line_match(&info.path, &needle) else { continue };
-                line = l;
-            }
-            item["line"] = json!(line);
-            hits.push(item);
-            if hits.len() == 40 {
-                break;
-            }
-        }
+        let hits: Vec<_> = projects::search(&infos, &needle, true, || false)
+            .into_iter()
+            .map(|(info, line)| {
+                let mut item = rows[&info.path].clone();
+                item["line"] = json!(line);
+                item
+            })
+            .collect();
         let folders = projects::projects(&infos, &projects::Settings::load().projects, self.location(q)?.as_deref())
             .into_iter()
             .filter(|p| !p.missing && p.name.to_lowercase().contains(&needle))
@@ -228,23 +219,4 @@ impl Hub {
             .collect::<Vec<_>>();
         Ok(json!({"hits":hits,"projects":folders}))
     }
-}
-
-fn line_match(dir: &Path, needle: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join("log/journal.jsonl")).ok()?;
-    if !raw.to_lowercase().contains(needle) {
-        return None;
-    }
-    export::timeline(dir)
-        .iter()
-        .filter(|e| matches!(s(e, "kind"), "user" | "assistant"))
-        .flat_map(|e| s(e, "text").lines())
-        .map(str::trim)
-        .find_map(|line| {
-            let lower = line.to_lowercase();
-            let index = lower[..lower.find(needle)?].chars().count();
-            let mut snippet = if index > 40 { "…".to_string() } else { String::new() };
-            snippet.extend(line.chars().skip(index.saturating_sub(40)).take(80 + index.min(40)));
-            Some(snippet)
-        })
 }

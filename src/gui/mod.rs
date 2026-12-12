@@ -4,6 +4,7 @@
 //! files and the same settings (config.json's `web_theme`, `show_thinking` and `web_projects`).
 
 mod copilot;
+mod find;
 mod icons;
 mod jobs;
 mod math;
@@ -76,6 +77,7 @@ impl Open {
 }
 
 enum Dialog {
+    Search(find::Search),
     Settings,
     Rename { dir: PathBuf, text: String },
     Trust { cwd: PathBuf },
@@ -425,8 +427,7 @@ impl App {
         match self.search.as_mut() {
             None => {
                 if nav_row(ui, "search", "Search", "⌘K", NavLook::Plain, p).clicked() {
-                    self.search = Some(String::new());
-                    ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
+                    self.dialog = Some(Dialog::Search(Default::default()));
                 }
             }
             Some(q) => {
@@ -599,15 +600,18 @@ impl App {
                 Ok(()) => self.refresh(),
                 Err(e) => self.say(e, true),
             },
-            MenuItem::Archive => match set_flag(dir, "archived", true) {
+            MenuItem::Archive(on) => match set_flag(dir, "archived", on) {
                 Ok(()) => self.refresh(),
                 Err(e) => self.say(e, true),
             },
             MenuItem::Fork => self.fork(dir),
-            MenuItem::Export => {
-                let name = format!("{}.md", dir.file_name().unwrap_or_default().to_string_lossy());
+            MenuItem::Export(html) => {
+                let ext = if html { "html" } else { "md" };
+                let name = format!("{}.{ext}", dir.file_name().unwrap_or_default().to_string_lossy());
                 if let Some(target) = rfd::FileDialog::new().set_file_name(name).save_file() {
-                    match std::fs::write(&target, session::export_markdown(dir, 60)) {
+                    let contents =
+                        if html { crate::export::export_html(dir) } else { session::export_markdown(dir, 60) };
+                    match std::fs::write(&target, contents) {
                         Ok(()) => self.say(format!("Exported to {}", target.display()), false),
                         Err(e) => self.say(e.to_string(), true),
                     }
@@ -635,6 +639,7 @@ impl App {
         let title = if chat.title.is_empty() { "New conversation".to_string() } else { chat.title.clone() };
         let dir = chat.dir.clone();
         let pinned = dir.as_deref().is_some_and(|d| flag_of(d, "pinned"));
+        let archived = dir.as_deref().is_some_and(|d| flag_of(d, "archived"));
         let mut chosen: Option<MenuItem> = None;
         let rect = ui.max_rect();
         let mut left = rect.left();
@@ -652,7 +657,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let r = view::icon_button(ui, "moreVertical", 16.0, 28.0, p.muted, "");
                     view::menu(&r, p).width(220.0).show(|ui| {
-                        chosen = session_menu(ui, pinned);
+                        chosen = session_menu(ui, pinned, archived);
                     });
                 });
             }
@@ -917,6 +922,16 @@ impl App {
                 }
                 Dialog::Trust { cwd }
             }
+            Dialog::Search(mut search) => {
+                let r = modal.show(&ctx, |ui| self.find(&mut search, ui, p));
+                if r.should_close() {
+                    keep = false;
+                } else if let Some(target) = r.inner {
+                    keep = false;
+                    self.pick(target, &ctx);
+                }
+                Dialog::Search(search)
+            }
             Dialog::Settings => {
                 let r = modal.show(&ctx, |ui| self.settings_page(ui, &mut keep, p));
                 if r.should_close() {
@@ -1160,9 +1175,9 @@ fn listed_services(open: Option<usize>, has_key: impl Fn(usize) -> bool) -> Vec<
 enum MenuItem {
     Rename,
     Pin(bool),
-    Archive,
+    Archive(bool),
     Fork,
-    Export,
+    Export(bool),
     Reveal,
     Trash,
 }
@@ -1198,18 +1213,22 @@ enum NavLook {
 }
 
 /// A conversation's menu (rename, pin, fork, export, …); the item chosen, if any.
-fn session_menu(ui: &mut Ui, pinned: bool) -> Option<MenuItem> {
+fn session_menu(ui: &mut Ui, pinned: bool, archived: bool) -> Option<MenuItem> {
     let p = theme::pal(ui);
     let mut chosen = None;
-    let items: [(&str, MenuItem); 6] = [
+    let items = [
         ("Rename…", MenuItem::Rename),
         (if pinned { "Unpin" } else { "Pin" }, MenuItem::Pin(!pinned)),
         ("Fork into a new conversation", MenuItem::Fork),
-        ("Export as Markdown…", MenuItem::Export),
+        ("Export as HTML…", MenuItem::Export(true)),
+        ("Export as Markdown…", MenuItem::Export(false)),
         ("Show the session folder", MenuItem::Reveal),
-        ("Archive", MenuItem::Archive),
+        (if archived { "Unarchive" } else { "Archive" }, MenuItem::Archive(!archived)),
     ];
     for (text, item) in items {
+        if archived && matches!(item, MenuItem::Pin(_)) {
+            continue;
+        }
         if view::menu_row(ui, text, false, p.ink).clicked() {
             chosen = Some(item);
             ui.close();
@@ -1368,7 +1387,7 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
         let more = view::icon_button(&mut tools, "more", 15.0, 24.0, p.muted, "");
         let pinned = flag_of(&row.dir, "pinned");
         view::menu(&more, p).width(220.0).show(|ui| {
-            if let Some(item) = session_menu(ui, pinned) {
+            if let Some(item) = session_menu(ui, pinned, false) {
                 out = Some(Click::Menu(row.dir.clone(), row.title.clone(), item));
             }
         });
@@ -1596,8 +1615,7 @@ impl eframe::App for App {
             self.new_conversation(here.as_deref(), &ctx);
         }
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
-            self.search = if self.search.is_some() { None } else { Some(String::new()) };
-            ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
+            self.dialog = Some(Dialog::Search(Default::default()));
         }
         if self.sidebar {
             let top = if MAC { 46 } else { 16 };
@@ -1660,6 +1678,8 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
+        // Pick up turns from other Freehand processes even without local mouse or keyboard input.
+        ctx.request_repaint_after(Duration::from_secs(5));
         if self.status.is_some() || self.login.is_some() || !self.model_jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }

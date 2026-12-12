@@ -168,8 +168,58 @@ pub fn loose(sessions: &[Info]) -> Vec<Row> {
     out
 }
 
-/// What a search keeps: the sessions whose title or project name has *query* in it, ignoring case. The Python
-/// window also searches the conversations' text; this one looks at the names it lists.
+pub(crate) fn session_project(info: &Info) -> String {
+    info.project()
+        .map(|p| Path::new(&p).file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .unwrap_or_else(|| "No project".into())
+}
+
+/// Return the first visible line in the active conversation, skipping commands, private output and rewound turns.
+/// The palette shows title matches immediately and asks a worker to search journals after typing pauses.
+pub(crate) fn search<'a>(
+    sessions: &'a [Info],
+    needle: &str,
+    full: bool,
+    cancelled: impl Fn() -> bool,
+) -> Vec<(&'a Info, String)> {
+    sessions
+        .iter()
+        .take_while(|_| !cancelled())
+        .filter(|i| i.interactive() && i.cwd().is_some() && (full || !flag(i, "archived")))
+        .filter_map(|i| {
+            if i.title.to_lowercase().contains(needle) || session_project(i).to_lowercase().contains(needle) {
+                Some((i, String::new()))
+            } else if full {
+                line_match(&i.path, needle).map(|line| (i, line))
+            } else {
+                None
+            }
+        })
+        .take(40)
+        .collect()
+}
+
+fn line_match(dir: &Path, needle: &str) -> Option<String> {
+    use crate::{export, util::s};
+    let raw = std::fs::read_to_string(dir.join("log/journal.jsonl")).ok()?;
+    if !raw.to_lowercase().contains(needle) {
+        return None;
+    }
+    export::timeline(dir)
+        .iter()
+        .filter(|e| matches!(s(e, "kind"), "user" | "assistant"))
+        .flat_map(|e| s(e, "text").lines())
+        .map(str::trim)
+        .find_map(|line| {
+            let lower = line.to_lowercase();
+            let index = lower[..lower.find(needle)?].chars().count();
+            let mut snippet = if index > 40 { "…".to_string() } else { String::new() };
+            snippet.extend(line.chars().skip(index.saturating_sub(40)).take(80 + index.min(40)));
+            Some(snippet)
+        })
+}
+
+/// Filter the sidebar by session or project name.
 pub fn filter(projects: Vec<Project>, query: &str) -> Vec<Project> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
