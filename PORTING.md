@@ -47,15 +47,18 @@ This matters for three reasons:
 ## Reproducing the compatibility checks
 
 Build the Rust binary with `cargo build --locked --release`. Set `FREEHAND_PY` to the absolute path of the
-upstream checkout at the commit above. Install the upstream test dependencies in its `.venv`. From the Rust
-checkout, run the following commands.
+upstream checkout at the commit above. Install the Python checkout with its `dev` and `vertex` extras
+in its `.venv`. The terminal tests also need `tmux`. From the Rust checkout, run the following commands.
 
 ```sh
 cargo test --locked
+cargo test --release --locked
 cargo test --locked --no-default-features
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
 python3 -B -m unittest tests/test_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py
+"$FREEHAND_PY/.venv/bin/python" scripts/service_parity.py
 "$FREEHAND_PY/.venv/bin/python" scripts/session_handoff.py
 "$FREEHAND_PY/.venv/bin/python" scripts/tui_parity.py
 scripts/parity.sh "$HOME/.freehand"
@@ -74,11 +77,16 @@ scripts/parity.sh "$HOME/.freehand"
   dependency to run the Messages cases. A separate test alternates the two local workbench services on a
   disposable profile and checks that delayed saves cannot overwrite a new draft or restore a deleted one.
 - [Terminal comparison](scripts/tui_parity.py) sends the same keys to both programs in a private tmux server
-  with a fake model. It normalizes timestamps, identifiers, ports and versions and compares text, colors, the
-  cursor and terminal modes. [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output
+  with a fake model. It compares visible text, foreground and background colors, emphasis, cursor position
+  and terminal modes. It masks timestamps, identifiers, ports, versions and animation phases.
+  [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output
   excerpts, summaries, retries, images, context edits and interrupted or redirected turns.
 - [Provider comparison](scripts/provider_parity.py) checks synthetic requests and transcript conversions
   across model families, streaming options, reasoning efforts, tools and images without contacting a provider.
+- [Service comparison](scripts/service_parity.py) uses temporary homes and generated values. It signs in
+  with one program, checks status and signs out with the other, then repeats in reverse. It checks file
+  permissions, configuration and invalid inputs. A loopback server compares model requests, error messages
+  and cache updates.
 - [Model-visible checks](AGENTS.md) compare `tool_specs("root")` and `DEFAULT_CONFIG` with
   `cargo run --locked -q --example dump_specs`. Use `cmp src/prompt.md "$FREEHAND_PY/src/freehand/prompt.md"`
   to check the base prompt. The MCP tests also examine the first request received by a local fake provider.
@@ -86,6 +94,25 @@ scripts/parity.sh "$HOME/.freehand"
 Earlier interoperability checks on 2026-12-07 confirmed that Python could list, start, export and verify a
 Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
 JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
+
+### Verification on 2026-12-13
+
+These checks used Rust 1.100.1 and the Python reference above. Local test servers simulated the providers.
+Live account sign-in, subscription limits and billing remain untested.
+
+- On Apple Silicon, the default debug and release builds each passed 559 tests. All 50 full-screen tests
+  passed in three additional release runs. The CLI-only build passed 520 tests on both macOS and ARM64
+  Alpine Linux. Both macOS feature sets passed Clippy with warnings treated as errors.
+- All 1,128 provider cases, 52 service setup cases, 32 model-list cases and 104 terminal captures matched.
+  The base prompt, root tool definitions, default configuration, 25 web assets, model catalog and icons
+  matched upstream.
+- Session handoff passed in both directions for all three providers with the standalone CLI and the
+  executable in each Mac application. Switching workbench services preserved draft revisions and deletions.
+- The native window started with an isolated home, initialized the activity database and quit normally.
+  The packaged workbench opened the requested conversation, connected to its local service and released it
+  on exit. These checks cover startup and handoff. Other desktop interactions still need manual testing.
+- An offline Harbor trial ran the Linux executable as an unprivileged user in Docker. The verifier awarded
+  a reward of 1.0. Token and cost reporting matched the simulated response.
 
 ## File map
 
@@ -122,7 +149,7 @@ JSON round trip byte for byte. The transcript hash matched, and both programs re
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
 | `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`) with the current palette |
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
-| `src/freehand/terminal_theme.py`, `style.py` | [terminal input](src/tui/reader.rs), [appearance notifications](src/tui/appearance.rs), [palettes](src/theme.rs) |
+| `src/freehand/terminal_theme.py`, `style.py` | [terminal input](src/tui/reader.rs), [appearance notifications](src/tui/appearance.rs), [palettes](src/theme.rs), [palette conversion](src/tui/color.rs) |
 | `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `desktop/` | [Electron shell](desktop/main.js), [Rust launcher](src/cli/workbench.rs), [build and smoke test](desktop/scripts) |
@@ -189,12 +216,23 @@ will not start.
 ## Terminal behavior
 
 The terminal uses crossterm and terminput. The shared `mouse` setting controls wheel scrolling and drag-to-copy.
-`/mouse off` restores terminal selection. Page Up, Page Down, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
+`/mouse off` restores terminal selection. Ctrl+F searches the log. Page Up, Page Down, End and Alt/Ctrl
+arrows navigate it. Ctrl+O expands grouped shell commands and follows their output as it arrives.
 The `@` menu respects Git ignores. `/status`, `/usage`, `/copy` and `/diff` work while a turn runs. A local
 shell command shows live output and Esc or Ctrl-C stops just that command. Prefix it with `!!` to keep it local.
 
 `/theme auto` queries the terminal on entry, resize and explicit refresh. Terminals supporting mode 2031 can
 also report appearance changes while a picker is open. Exit restores the original terminal mode.
+`PROMPT_TOOLKIT_COLOR_DEPTH` accepts `DEPTH_1_BIT`, `DEPTH_4_BIT`, `DEPTH_8_BIT` and `DEPTH_24_BIT`.
+A nonempty `NO_COLOR` overrides the color depth.
+
+`/model` uses the connection’s saved list when available. Otherwise the terminal starts discovery in the
+background and shares the request with the picker. For the official ChatGPT plan, a catalog older than
+24 hours can update the automatic context window between turns. An explicit window or a change to the
+connection or model takes precedence over a delayed response.
+
+The terminal warns at 85% context usage. After a turn of at least 30 seconds, the default notification
+is a bell. Set `notify` to `off` to silence it or `system` for a macOS notification.
 
 Interrupting a response saves the streamed text under the session lock. The desktop window returns undelivered
 messages to the draft on Stop. After a normal reply, remaining messages start the next turn. A branch copies
@@ -221,3 +259,5 @@ HTML and omits images reached through symbolic links or viewed outside the proje
    that turn does. Python's `Renderer.interrupted` keeps the call, so its activity line says "Running" through the
    next turn until another command ends. Quitting while a turn's end waits for the context bar's slam cuts the
    slam short and prints its line at once; Python waits for the slam to play out first.
+7. The Rust CLI uses Clap. Invalid invocations such as a missing option value can produce different usage
+   text on stderr. Both programs exit with status 2 in these cases.
