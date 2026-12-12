@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod export;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod hooks;
 pub mod inputs;
 pub mod markdown;
 pub mod meter;
@@ -21,4 +22,5 @@ pub mod runtime;
 pub mod session;
 pub mod snapshots;
 pub mod tui;
+pub mod usercommands;
 pub mod util;

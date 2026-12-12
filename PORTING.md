@@ -76,6 +76,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `json.dumps` | [src/pyjson.rs](src/pyjson.rs) |
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
 | `src/freehand/modelmetadata.py`, `model-metadata.json` | [catalog](src/modelmetadata.rs), [bundled data](assets/model-metadata.json), [discovery](src/models.rs), [picker](src/repl/models.rs) |
+| `src/freehand/hooks.py`, `usercommands.py` | [lifecycle hooks](src/hooks.rs), [slash commands](src/usercommands.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/export.py` (timeline), `ui.py` (replay and recovery) | [src/export.rs](src/export.rs), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
@@ -106,6 +107,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
 | Project file and folder completion, dragged or typed image paths, Ctrl-V image paste, long paste placeholders, shared per-folder history, private shell commands (`!!`) | ported |
+| Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -118,8 +120,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
-| Lifecycle hooks | `hooks.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
-| User slash commands (Markdown files) | `usercommands.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
 | HTML export | `export.py`, `html_preview.py` | Markdown export is ported |

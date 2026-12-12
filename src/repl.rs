@@ -27,25 +27,25 @@ use std::time::{Duration, Instant};
 
 pub const HELP: &[(&str, &str)] = &[
     ("/diff", "file changes since your last message (/diff all: since the first; /diff PATH: one file)"),
-    ("/copy", "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)"),
     ("/undo", "put the files back as they were before your last message"),
-    ("/new", "start a new session in this directory"),
-    ("/resume", "switch to an earlier session (/resume ID)"),
+    ("/copy", "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)"),
     ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
+    ("/context", "open the model's editable transcript in $EDITOR"),
+    ("/thinking", "show the model's reasoning summaries (full) or leave them out"),
+    ("/export", "save this session as Markdown (/export notes.md)"),
+    ("/new", "start a new session in this directory"),
+    ("/resume", "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)"),
     ("/rename", "give this session a title"),
     ("/status", "model, credentials, context and cost of this session"),
-    ("/model", "switch the model: pick from a list, or /model NAME"),
-    ("/effort", "reasoning effort: none, low, medium, high, xhigh or max"),
-    ("/usage", "this session's tokens and cost"),
-    ("/thinking", "show the model's reasoning summaries: off, titles or full"),
-    ("/context", "open the model's editable transcript in $EDITOR"),
-    ("/export", "save this session as Markdown (/export notes.md)"),
+    ("/quit", "leave (Ctrl-D also works)"),
+    ("/model", "switch the model"),
+    ("/effort", "reasoning effort, among those the model takes"),
+    ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
     ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
     ("/logout", "remove the ChatGPT sign-in or a saved API key"),
     ("/skills", "the skills a new session here is told about"),
     ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
     ("/help", "commands and keys"),
-    ("/quit", "leave (Ctrl-D or Ctrl-C twice also work)"),
 ];
 
 /// The first time in a folder: whether the person trusts what is in it. None when they backed out.
@@ -422,6 +422,7 @@ impl Repl {
         agent.log_to_stderr = false;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
+        crate::hooks::attach(&mut agent, cwd);
         let (r2, q2, s2) = (renderer.clone(), queued.clone(), stage.clone());
         agent.observer = Some(Box::new(move |k, v| {
             let mut delivery;
@@ -462,6 +463,15 @@ impl Repl {
 
     fn say(&self, text: &str) {
         self.renderer.lock().unwrap().dim(text);
+    }
+
+    fn input(&self) -> tui::Input {
+        let mut input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg));
+        input.commands.extend(crate::usercommands::available(&self.cwd, self.trusted()).into_iter().map(|cmd| {
+            let suffix = if cmd.kind == "skill" { " (skill)" } else { "" };
+            (format!("/{}", cmd.name), format!("{}{suffix}", render::clean(&cmd.description)))
+        }));
+        input
     }
 
     fn trusted(&self) -> bool {
@@ -526,7 +536,7 @@ impl Repl {
             return Live::run(self, first);
         }
         self.banner();
-        let mut input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg));
+        let mut input = self.input();
         let mut pending = first;
         loop {
             let line = match pending.take() {
@@ -548,20 +558,24 @@ impl Repl {
             if text.is_empty() {
                 continue;
             }
+            let expansion = expand_message(&self.cwd, self.trusted(), &line);
             if let Some(rest) = line.strip_prefix('!') {
                 self.shell(rest);
-            } else if is_command(&line) {
+            } else if is_command(&line) && expansion.is_none() {
                 self.renderer.lock().unwrap().command(text);
                 let previous = self.dir.clone();
                 match self.command(text) {
                     Flow::Quit => break,
-                    Flow::Go if previous != self.dir => {
-                        input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg))
-                    }
+                    Flow::Go if previous != self.dir => input = self.input(),
                     Flow::Go => {}
                 }
             } else {
-                let message = input.drafts.compose(&line, &line, &self.cwd, image_limit(&self.agent.cfg));
+                let message = input.drafts.compose(
+                    &line,
+                    expansion.as_deref().unwrap_or(&line),
+                    &self.cwd,
+                    image_limit(&self.agent.cfg),
+                );
                 self.send_message(&message, true);
             }
         }
@@ -681,6 +695,7 @@ impl Repl {
         self.stage.wait(&self.renderer, result.is_err());
         match result {
             Ok((status, summary)) => {
+                crate::hooks::post_turn(&self.dir, &self.cwd, &status, elapsed);
                 let mut r = self.renderer.lock().unwrap();
                 let replied = status == "replied" || status == "done";
                 if replied {
@@ -882,9 +897,22 @@ fn unknown(r: &mut Renderer, name: &str) {
     r.dim(&format!("Unknown command {name}; /help lists them."));
 }
 
-/// A command by its name in HELP, for the names that are another's.
+fn expand_message(cwd: &Path, trusted: bool, line: &str) -> Option<String> {
+    if !is_command(line) {
+        return None;
+    }
+    let name = line.split_whitespace().next().unwrap_or("");
+    if HELP.iter().any(|(key, _)| *key == canonical(name)) {
+        return None;
+    }
+    crate::usercommands::expand(cwd, line, trusted)
+}
+
 fn is_command(line: &str) -> bool {
     let Some(word) = line.strip_prefix('/').and_then(|s| s.split_whitespace().next()) else { return false };
+    if line[1..].starts_with(char::is_whitespace) {
+        return false;
+    }
     word == "?" || word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
@@ -1014,7 +1042,7 @@ impl Live {
         if session::credentials_problem(&repl.agent.cfg).is_some() {
             repl.login();
         }
-        let input = tui::Input::project(&repl.cwd, HELP, image_limit(&repl.agent.cfg));
+        let input = repl.input();
         let mut live = Live {
             renderer: repl.renderer.clone(),
             queued: repl.queued.clone(),
@@ -1216,9 +1244,25 @@ impl Live {
             }
             return Flow::Go;
         }
-        if is_command(line) {
+        let expansion = match (&self.repl, &self.turn) {
+            (Some(r), _) => expand_message(&r.cwd, r.trusted(), line),
+            (_, Some(t)) => expand_message(&t.was.cwd, t.was.trusted, line),
+            _ => None,
+        };
+        if is_command(line) && expansion.is_none() {
             self.renderer.lock().unwrap().command(text);
             let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+            if !HELP.iter().any(|(key, _)| *key == canonical(name)) {
+                let commands: Vec<_> = self.input.commands.iter().map(|r| r.0.clone()).collect();
+                let near = models::close(name, &commands, 0.6)
+                    .first()
+                    .map(|m| format!(" Did you mean {m}?"))
+                    .unwrap_or_default();
+                let note = format!("No command {name}.{near} /help lists them; a space first sends it to the model.");
+                self.renderer.lock().unwrap().info(&note, "warn");
+                self.input.put(text);
+                return Flow::Go;
+            }
             if name == "/mouse" {
                 let enabled = match arg.trim() {
                     "on" => true,
@@ -1244,7 +1288,7 @@ impl Live {
                     let before = repl.dir.clone();
                     let flow = repl.command(text);
                     if repl.dir != before {
-                        self.input = tui::Input::project(&repl.cwd, HELP, image_limit(&repl.agent.cfg));
+                        self.input = repl.input();
                     }
                     flow
                 }
@@ -1265,7 +1309,8 @@ impl Live {
             (_, Some(t)) => &t.was.cwd,
             _ => return Flow::Go,
         };
-        let message = self.input.drafts.compose(line, line, cwd, self.input.image_limit);
+        let message =
+            self.input.drafts.compose(line, expansion.as_deref().unwrap_or(line), cwd, self.input.image_limit);
         if self.repl.is_some() {
             self.start(message);
         } else if !message.images.is_empty() {

@@ -47,7 +47,7 @@ fn matched(a: &[char], b: &[char]) -> usize {
     best + matched(&a[..i], &b[..j]) + matched(&a[i + best..], &b[j + best..])
 }
 
-fn close(wanted: &str, available: &[String]) -> Vec<String> {
+pub(super) fn close(wanted: &str, available: &[String], cutoff: f64) -> Vec<String> {
     let a: Vec<_> = wanted.chars().take(256).collect();
     let mut scored = vec![];
     for name in available {
@@ -56,7 +56,7 @@ fn close(wanted: &str, available: &[String]) -> Vec<String> {
             continue;
         }
         let score = 2.0 * matched(&b, &a) as f64 / (a.len() + b.len()).max(1) as f64;
-        if score >= 0.4 {
+        if score >= cutoff {
             scored.push((score, name))
         }
     }
@@ -173,7 +173,7 @@ impl Repl {
         }
         if !models.is_empty() && !models.iter().any(|m| m == arg) {
             let log = self.log.as_ref()?;
-            let similar = close(arg, &models);
+            let similar = close(arg, &models, 0.4);
             let mut rows: Vec<_> = similar.iter().map(|s| (s.clone(), String::new())).collect();
             rows.push((format!("Use {arg} anyway"), "the service did not list it".into()));
             rows.push((format!("Keep {current}"), String::new()));
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn typo_suggestions_prioritize_the_closest_model_and_efforts_use_toggle_labels() {
         let list = vec!["gpt-6".into(), "unrelated".into(), "gpt-6.1-sol".into()];
-        assert_eq!(close("gpt-6.1-so", &list), ["gpt-6.1-sol", "gpt-6"]);
+        assert_eq!(close("gpt-6.1-so", &list, 0.4), ["gpt-6.1-sol", "gpt-6"]);
         assert_eq!(names(&["none", "high"]), "off or on");
         assert_eq!(names(&["none", "low", "high"]), "off, low or high");
     }

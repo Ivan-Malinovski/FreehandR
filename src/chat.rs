@@ -174,6 +174,7 @@ impl Chat {
         agent.start()?;
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
+        crate::hooks::attach(&mut agent, &cwd);
         let project = info.as_ref().map(|i| i.project().is_some()).unwrap_or(false);
         let title = info.map(|i| i.title).unwrap_or_default();
         let fresh = agent.items.is_empty();
@@ -262,7 +263,9 @@ impl Chat {
             self.title = session::clip_title(util::splitlines(text).next().unwrap_or(""), 80);
         }
         self.conv.sent(text, false);
-        self.started = Some(util::now());
+        let t0 = util::now();
+        self.started = Some(t0);
+        let work = self.cwd.clone();
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let wake = notify.clone();
@@ -281,6 +284,9 @@ impl Chat {
                 |a| Checkpoint::begin(a, snapshots, &asked),
                 Checkpoint::finish,
             );
+            if let Ok((status, _)) = &result {
+                crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)
+            }
             agent.observer = None;
             let _ = tx.send(Msg::Done(Box::new(agent), result));
             notify();

@@ -405,7 +405,9 @@ pub fn run_print(
                 }
                 return 2;
             }
-            let body = format!("{}{}\n", session::context_block(cwd, 40000, trusted), task.trim());
+            let expanded = crate::usercommands::expand(cwd, task.trim(), trusted).filter(|s| !s.is_empty());
+            let text = expanded.as_deref().unwrap_or_else(|| task.trim());
+            let body = format!("{}{}\n", session::context_block(cwd, 40000, trusted), text);
             if let Err(e) = std::fs::write(d.join("task.md"), body) {
                 eprintln!("Cannot write the task: {e}");
                 return 2;
@@ -431,6 +433,8 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         Ok(a) => a,
         Err(e) => return (2, format!("cannot open {}: {e}", d.display())),
     };
+    let workdir = crate::hooks::workdir(d);
+    crate::hooks::attach(&mut agent, &workdir);
     agent.log_to_stderr = false;
     let events: Option<Arc<Mutex<JsonEvents<std::io::Stdout>>>> =
         as_json.then(|| Arc::new(Mutex::new(JsonEvents { out: std::io::stdout() })));
@@ -475,13 +479,26 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
                 }
                 return (2, problem);
             }
-            record_message(d, agent.items.len(), text);
-            // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
-            // turn another process started on this session after the lock was let go.
-            agent.submit_with(text, vec![], false, stopped).map(|(status, summary)| {
-                let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
-                (status, summary, rc)
-            })
+            let trusted = agent.cfg.get("project_instructions") != Some(&Value::Bool(false));
+            let expanded = crate::usercommands::expand(&workdir, text, trusted).filter(|s| !s.is_empty());
+            let message = expanded.as_deref().unwrap_or(text);
+            // The message index and cancellation cleanup belong to the same locked turn.
+            agent
+                .submit_guarded(
+                    message,
+                    vec![],
+                    false,
+                    stopped,
+                    |a| {
+                        record_message(d, a.items.len(), message);
+                        Ok(())
+                    },
+                    |_, _| {},
+                )
+                .map(|(status, summary)| {
+                    let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
+                    (status, summary, rc)
+                })
         }
     };
     let (status, summary, rc) = match result {

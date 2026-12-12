@@ -495,6 +495,8 @@ impl Shared {
     }
 }
 
+pub type PreBash = Box<dyn Fn(&str) -> Option<String> + Send>;
+pub type PostBash = Box<dyn Fn(&str, i64, f64) + Send>;
 pub type Observer = Box<dyn FnMut(&str, &Value) + Send>;
 
 /// The summary request of compaction: its own items, prompt, tools and settings over the agent's transports.
@@ -537,6 +539,8 @@ pub struct Agent {
     pub trace: Trace,
     pub request_ends: Vec<usize>,
     pub observer: Option<Observer>,
+    pub pre_bash_hook: Option<PreBash>,
+    pub post_bash_hook: Option<PostBash>,
     pub log_to_stderr: bool,
     /// How the person signs in again where they are (the interface: /login).
     pub login_hint: String,
@@ -686,6 +690,8 @@ impl Agent {
             trace: Trace::new(&trace_dir(root)),
             request_ends: vec![],
             observer: None,
+            pre_bash_hook: None,
+            post_bash_hook: None,
             log_to_stderr: true,
             login_hint: "`freehand login`".into(),
             user,
@@ -1847,6 +1853,10 @@ because waiting does not start a server"),
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let mut env = shellenv::filter_env(&env, self.cfg.get("shell_environment_policy"));
         env.insert("FREEHAND_SESSION".into(), self.h.to_string_lossy().into_owned());
+        if let Some(why) = self.pre_bash_hook.as_ref().and_then(|hook| hook(&cmd)).filter(|s| !s.is_empty()) {
+            return Ok(format!("bash: blocked by hook: {why}"));
+        }
+        self.check_cancel()?;
         let t1 = Instant::now();
         let shell = util::which("bash").or_else(|| util::which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
         let mut f = std::fs::File::create(&outfile)?;
@@ -1899,6 +1909,10 @@ because waiting does not start a server"),
         use std::os::unix::process::ExitStatusExt;
         let rc: i64 = status.code().map(i64::from).or_else(|| status.signal().map(|s| -(s as i64))).unwrap_or(-1);
         let dur = t1.elapsed().as_secs_f64();
+        self.check_cancel()?;
+        if let Some(hook) = &self.post_bash_hook {
+            hook(&cmd, rc, dur);
+        }
         let size = std::fs::metadata(&outfile)?.len();
         let mut raw = vec![];
         let mut fh = std::fs::File::open(&outfile)?;

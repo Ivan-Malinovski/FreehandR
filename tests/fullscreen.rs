@@ -965,3 +965,37 @@ fn effort_follows_the_service_and_an_older_session_cannot_rewrite_new_connection
     p.wait_for("The reasoning effort of fixed cannot be set.", 1);
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn project_command_expands_for_the_model_and_preserves_what_was_typed_in_the_log() {
+    let fake = serve(vec![responses_text("answer"), responses_text("literal")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    let folder = p.work.join(".freehand/commands");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("greet.md"), "---\ndescription: a greeting\n---\nHello $ARGUMENTS").unwrap();
+    let path = p.freehand_home.join("config.json");
+    let mut cfg = freehand::util::read_json(&path).unwrap();
+    cfg["hooks"] = json!({"post_turn":"cat >> events"});
+    freehand::util::write_json(&path, &cfg).unwrap();
+    p.send("/new\r");
+    p.wait_input("New session", "Ask anything");
+    p.send("/greett friend\r");
+    p.wait_for("Did you mean /greet?", 1);
+    assert!(fake.requests.lock().unwrap().is_empty());
+    p.send("\x15/greet");
+    p.wait_for("a greeting", 1);
+    p.send(" my friend\r");
+    p.wait_input("Worked for", "Ask anything");
+    assert!(plain(&p.raw()).contains("› /greet my friend"));
+    let events = std::fs::read_to_string(p.work.join("events")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&events).unwrap();
+    assert_eq!(event["event"], "post_turn");
+    assert_eq!(event["status"], "replied");
+    p.send(" /greet literal\r");
+    p.wait_for("Worked for", 2);
+    let calls = fake.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(last_user_text(&calls[0]).ends_with("Hello my friend"));
+    assert!(last_user_text(&calls[1]).ends_with("/greet literal"));
+}
