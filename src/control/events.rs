@@ -6,7 +6,6 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -61,28 +60,19 @@ fn tool(dir: &Path, e: &Value) -> Value {
 
 /// Match pictures before filtering out rewound turns. A rewind preserves the old files for branch replay.
 pub(crate) fn history(dir: &Path) -> Vec<Value> {
-    let mut stored = export::stored_images(dir).into_iter();
-    let mut pictures = HashMap::new();
-    for e in export::journal(dir) {
-        if e["kind"] == "user" {
-            let n = e["images"].as_u64().unwrap_or_default() as usize;
-            if n > 0 {
-                let files = stored
-                    .by_ref()
-                    .take(n)
-                    .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
-                    .collect::<Vec<_>>();
-                pictures.insert(e["ts"].to_string(), files);
-            }
-        }
-    }
+    let mut pictures = export::pictures(dir);
     let mut out: Vec<Value> = vec![];
     let mut asked = 0;
     for e in export::timeline(dir) {
         let at = &e["ts"];
         let event = match s(&e, "kind") {
             "user" => {
-                let pictures = pictures.get(&at.to_string()).map(Vec::as_slice).unwrap_or_default();
+                let pictures = pictures
+                    .next()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>();
                 let mut item = json!({"type":"user","text":e["text"],"queued":e["queued"],"at":at,
                     "images":e["images"],"pictures":pictures});
                 if e["queued"] != true {

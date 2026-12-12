@@ -7,7 +7,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 pub fn journal(dir: &Path) -> Vec<Value> {
@@ -20,6 +20,10 @@ pub fn journal(dir: &Path) -> Vec<Value> {
 
 /// Rewind counts only messages that started turns. Keep the original records on disk for tracing.
 pub(crate) fn active_events(dir: &Path) -> Vec<Value> {
+    active(dir, |ev| ev)
+}
+
+fn active<T>(dir: &Path, mut map: impl FnMut(Value) -> T) -> Vec<T> {
     let mut events = Vec::new();
     let mut starts = Vec::new();
     for ev in journal(dir) {
@@ -35,9 +39,28 @@ pub(crate) fn active_events(dir: &Path) -> Vec<Value> {
             "user" if !truthy(ev.get("queued")) && !truthy(ev.get("context_only")) => starts.push(events.len()),
             _ => {}
         }
-        events.push(ev);
+        events.push(map(ev));
     }
     events
+}
+
+/// Allocate files in original journal order, then remove rewound turns. Old images stay on disk for forks.
+/// Include empty lists for messages with no pictures. Timestamps in old journals are not necessarily unique.
+pub(crate) fn pictures(dir: &Path) -> impl Iterator<Item = Vec<PathBuf>> {
+    let stored = stored_images(dir);
+    let mut files = stored.into_iter();
+    let messages = if files.len() == 0 {
+        Vec::new()
+    } else {
+        active(dir, |e| {
+            if e["kind"] != "user" || truthy(e.get("context_only")) {
+                return None;
+            }
+            let n = e["images"].as_u64().unwrap_or_default() as usize;
+            Some(files.by_ref().take(n).collect())
+        })
+    };
+    messages.into_iter().flatten()
 }
 
 const OLD_TEXT_CUT: usize = 4000;

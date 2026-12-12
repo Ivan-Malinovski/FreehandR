@@ -254,18 +254,14 @@ pub fn export_html(dir: &Path) -> String {
     let cwd = PathBuf::from(info.as_ref().and_then(|s| s.cwd()).unwrap_or_default());
     let started = info.as_ref().and_then(|s| s.data.get("created")).and_then(Value::as_str).unwrap_or("");
     let started = escape(&util::clip(&started.replace('T', " "), 16));
-    let mut images = stored_images(dir).into_iter();
+    let mut images = super::pictures(dir);
     let mut entries = vec![];
     for e in timeline(dir) {
         let text = s(&e, "text");
         let item = match s(&e, "kind") {
             "user" => {
                 let label = if e["queued"] == true { "You · sent while the model worked" } else { "You" };
-                let pics: String = images
-                    .by_ref()
-                    .take(e["images"].as_u64().unwrap_or(0) as usize)
-                    .filter_map(|p| image(&p))
-                    .collect();
+                let pics: String = images.next().into_iter().flatten().filter_map(|p| image(&p)).collect();
                 format!(
                     "<div class=\"entry\"><div class=\"label\">{label}</div>\
                     <div class=\"you\">{}</div>{pics}</div>",

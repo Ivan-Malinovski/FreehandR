@@ -187,3 +187,23 @@ fn cli_exports_a_self_contained_page_with_escaped_text_local_images_and_command_
     let md = cli(&[]);
     assert!(md.status.success() && !md.stdout.starts_with(b"<!doctype"));
 }
+
+#[test]
+fn a_rewind_keeps_only_the_replacement_messages_own_picture() {
+    let tmp = session();
+    let dir = tmp.path();
+    for contents in [b"GIF89afirst", b"GIF89aother"] {
+        freehand::inputs::store_image(dir, contents).unwrap();
+    }
+    record(
+        dir,
+        &[
+            json!({"kind":"user","text":"discard","images":1,"ts":5}),
+            json!({"kind":"rewind","users":0,"ts":6}),
+            json!({"kind":"user","text":"replacement","images":1,"ts":7}),
+        ],
+    );
+    let html = freehand::export::export_html(dir);
+    assert!(html.contains("0002.gif"));
+    assert!(!html.contains("0001.gif"));
+}
