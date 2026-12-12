@@ -1,4 +1,5 @@
 /target
+__pycache__/
 
 # release: notary credentials (never commit), the app and the disk image
 .env.notarize

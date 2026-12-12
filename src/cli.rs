@@ -1,6 +1,7 @@
 //! Command line entry point: the interactive session, headless runs and the subcommands.
 
 mod check;
+mod harbor;
 mod maintenance;
 mod stats;
 
@@ -240,7 +241,11 @@ pub enum Cmd {
     App,
     /// run the session in $FREEHAND_SESSION (default /freehand) headless: the container mode of the runtime
     #[command(hide = true)]
-    Run,
+    Run {
+        /// Build the benchmark files from a single JSON object on stdin.
+        #[arg(long)]
+        prepare_harbor: bool,
+    },
 }
 
 const COMMANDS: &[&str] = &[
@@ -328,7 +333,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
-    if !matches!(args.command, Some(Cmd::Web { .. })) {
+    if !matches!(args.command, Some(Cmd::Web { .. } | Cmd::Run { .. })) {
         if let Err(e) = session::read_settings() {
             eprintln!("{e}"); // The browser can back up and repair invalid settings from Service health.
             return 2;
@@ -398,7 +403,8 @@ pub fn main(argv: Vec<String>) -> i32 {
             Cmd::Gc { days, dry_run } => maintenance::gc(days, dry_run),
             Cmd::Update => maintenance::update(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
-            Cmd::Run => agent::container_main(),
+            Cmd::Run { prepare_harbor: true } => harbor::prepare(),
+            Cmd::Run { prepare_harbor: false } => agent::container_main(),
         };
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
