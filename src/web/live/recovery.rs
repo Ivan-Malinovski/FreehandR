@@ -68,13 +68,7 @@ impl Conversation {
         inner.refresh(&session);
         inner.session = Some(session);
         if change && result.is_ok() {
-            inner.suggestion = Value::Null;
-            let path = self.dir.join(".state/workbench.json");
-            if let Ok(mut v) = util::read_json(&path) {
-                if v.as_object_mut().and_then(|m| m.remove("turn_id")).is_some() {
-                    let _ = util::write_json(&path, &v);
-                }
-            }
+            self.invalidate_suggestion(&mut inner, true);
         }
         result
     }

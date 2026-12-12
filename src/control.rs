@@ -24,6 +24,7 @@ pub(crate) struct Session {
     pub fresh: bool,
     pub names: Option<Vec<String>>,
     pub refresh: bool,
+    pub titling: crate::background::Titling,
 }
 
 impl Session {
@@ -35,7 +36,7 @@ impl Session {
         let fresh = !agent.start()? || agent.items.is_empty();
         let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);
         let snaps = Snapshots::new(dir, work);
-        Ok(Self { agent, cwd: cwd.into(), snaps, fresh, names: None, refresh: false })
+        Ok(Self { agent, cwd: cwd.into(), snaps, fresh, names: None, refresh: false, titling: Default::default() })
     }
 
     fn context(&self) -> String {
@@ -97,6 +98,9 @@ impl Session {
         }
         if let Ok((status, _)) = &result {
             hooks::post_turn(&self.agent.h, &self.cwd, status, util::round(begin.elapsed().as_secs_f64(), 1));
+            if matches!(status.as_str(), "replied" | "done") {
+                self.titling.start(&self.agent.h, move |title| emit(json!({"type":"title","title":title})));
+            }
         }
         result
     }

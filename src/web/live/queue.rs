@@ -109,7 +109,7 @@ impl Conversation {
         }
         let session = v.session.take().unwrap();
         session.agent.reset_cancel();
-        v.suggestion = Value::Null;
+        self.invalidate_suggestion(&mut v, true);
         v.since = util::now();
         v.stopping = false;
         let n = self.asked();
@@ -151,9 +151,17 @@ impl Conversation {
 
     fn work(self: Arc<Self>, mut session: Session, mut text: String, mut images: Images) {
         loop {
-            let streamed = self.clone();
+            let streamed = Arc::downgrade(&self);
             let begin = Instant::now();
-            let result = session.turn(&text, images, Arc::new(move |e| streamed.receive(e)));
+            let result = session.turn(
+                &text,
+                images,
+                Arc::new(move |e| {
+                    if let Some(conversation) = streamed.upgrade() {
+                        conversation.receive(e);
+                    }
+                }),
+            );
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
             v.refresh(&session);
@@ -184,6 +192,7 @@ impl Conversation {
             if ok && !v.stopping {
                 if let Some(next) = v.next(&self.shared) {
                     self.emit(&mut v, event);
+                    self.invalidate_suggestion(&mut v, true);
                     text = next.text;
                     images = next.images;
                     let pics = parts(&images).into_iter().map(|p| p["image_url"].clone()).collect::<Vec<_>>();

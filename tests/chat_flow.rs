@@ -10,6 +10,14 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+fn isolated_home() {
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| {
+        let path = setup().join("config.json");
+        freehand::util::write_json(&path, &json!({"session_titles":"off"})).unwrap();
+    });
+}
+
 fn overrides(fake: &Fake) -> Map<String, Value> {
     let v = json!({"api_base": format!("{}/v1", fake.base), "api_key_env": KEY_ENV, "model": "gpt-6.1-sol",
                    "reasoning_effort": "low"});
@@ -17,7 +25,7 @@ fn overrides(fake: &Fake) -> Map<String, Value> {
 }
 
 fn new_chat(fake: &Fake) -> (tempfile::TempDir, Chat) {
-    setup();
+    isolated_home();
     let work = tempfile::tempdir().unwrap();
     let cwd = work.path().canonicalize().unwrap();
     freehand::session::set_trust(&cwd, true).unwrap();
@@ -161,7 +169,7 @@ fn model_and_effort_chosen_before_the_first_message_are_used() {
 #[test]
 fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
     let fake = serve(vec![responses_text("Done.")]);
-    setup();
+    isolated_home();
     let mut chat = Chat::new_loose(overrides(&fake));
     chat.send("hello", nothing()).unwrap();
     wait(&mut chat);

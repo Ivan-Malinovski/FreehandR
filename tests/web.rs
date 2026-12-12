@@ -81,6 +81,16 @@ impl App {
         Self { _tmp: tmp, cwd, home, token: token.into(), base: base.into(), proc, client }
     }
 
+    fn restart(mut self) -> Self {
+        let tmp = std::mem::replace(&mut self._tmp, tempfile::tempdir().unwrap());
+        let cwd = self.cwd.clone();
+        let home = self.home.clone();
+        drop(self);
+        let (_, _, _, mut cmd) = sandbox();
+        cmd.current_dir(&cwd).env("HOME", home.parent().unwrap()).env("FREEHAND_HOME", &home);
+        Self::launch(tmp, cwd, home, cmd)
+    }
+
     fn req(&self, path: &str) -> ureq::Request {
         self.client.get(&format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", self.token))
     }
@@ -941,4 +951,207 @@ print(json.dumps({"result":{"authenticated":op["operation"]!="logout","login":"d
     app.ok("/api/logout", json!({"service":"copilot"}));
     assert_eq!(std::fs::read_to_string(app.home.join("invoked")).unwrap(), "login\nlogout\n");
     assert!(!app.home.join("auth.json").exists());
+}
+
+fn naming_app(server: &Fake) -> App {
+    let (tmp, cwd, home, cmd) = sandbox();
+    util::write_json(
+        &home.join("config.json"),
+        &json!({"model":"offline","auth":"none","api_base":server.base,
+        "progress_updates":true,"request_max_retries":0,"stream_max_retries":0}),
+    )
+    .unwrap();
+    App::launch(tmp, cwd, home, cmd)
+}
+
+fn until(mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(9);
+    while !check() {
+        assert!(Instant::now() < end, "timed out waiting for a local operation");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_background_title_uses_just_the_first_exchange_without_changing_the_main_session() {
+    let server = serve(vec![
+        responses_text("Use a bisect."),
+        responses_text("“Finding a slow commit.”"),
+        responses_text("Again."),
+    ]);
+    let app = naming_app(&server);
+    let id = app.create();
+    let api = format!("/api/sessions/{id}");
+    let send = format!("{api}/message");
+    let dir = app.home.join("sessions").join(id);
+    app.ok(&send, json!({"text":"Find a slow commit"}));
+    app.wait_idle(&api);
+    until(|| app.get(&api)["state"]["title"] == "Finding a slow commit");
+    let record = util::read_json(&dir.join(".state/meta.json")).unwrap();
+    assert_eq!(record["model_calls"], 1);
+    assert_eq!(record["input_tokens"], 1000);
+    assert!(!std::fs::read_to_string(dir.join("transcript.json")).unwrap().contains("Finding a slow commit"));
+    app.ok(&send, json!({"text":"and then?"}));
+    app.wait_idle(&api);
+    let seen = server.requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let title = &seen[1].body;
+    assert!(title["instructions"].as_str().unwrap().starts_with("You name conversations."));
+    assert!(!title["instructions"].as_str().unwrap().contains("Progress updates"));
+    assert_eq!(title["reasoning"]["effort"], "low");
+    assert_eq!(
+        title["input"][0]["content"][0]["text"],
+        "The person wrote:\nFind a slow commit\n\nThe reply began:\nUse a bisect."
+    );
+}
+
+#[test]
+fn a_late_title_does_not_overwrite_a_rename_or_a_pin() {
+    let (release, wait) = std::sync::mpsc::channel();
+    let held = Reply::Raw(Box::new(move |socket| {
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        let Reply::Sse(data) = responses_text("Late title") else { unreachable!() };
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}");
+    }));
+    let server = serve(vec![responses_text("answer"), held, responses_text("again")]);
+    let app = naming_app(&server);
+    let id = app.create();
+    let api = format!("/api/sessions/{id}");
+    app.ok(&format!("{api}/message"), json!({"text":"question"}));
+    app.wait_idle(&api);
+    until(|| server.requests.lock().unwrap().len() == 2);
+    app.ok(&format!("{api}/title"), json!({"title":"Personal name"}));
+    app.ok(&format!("{api}/flag"), json!({"name":"pinned","on":true}));
+    release.send(()).unwrap();
+    app.ok(&format!("{api}/message"), json!({"text":"another"}));
+    let state = app.wait_idle(&api)["state"].clone();
+    assert_eq!(state["title"], "Personal name");
+    assert_eq!(state["pinned"], true);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn suggestions_are_opt_in_public_text_only_and_once_per_turn() {
+    let fake = serve(vec![
+        responses_call("show", "echo private-output"),
+        responses_text("Add a test?"),
+        responses_text("“Yes, add one.”"),
+        responses_text("done"),
+    ]);
+    let app = App::start(Some(&fake));
+    std::fs::write(app.cwd.join("AGENTS.md"), "private-instructions").unwrap();
+    let id = app.create();
+    let api = format!("/api/sessions/{id}");
+    let path = format!("{api}/suggestion");
+    let dir = app.home.join("sessions").join(&id);
+    app.ok(&format!("{api}/message"), json!({"text":"Fix this failure"}));
+    let turn = app.wait_idle(&api)["state"]["suggestion_turn"].clone();
+    assert!(turn.is_string());
+    assert_eq!(app.ok(&path, json!({"turn":"wrong"}))["status"], "stale");
+    let req = json!({"turn":turn});
+    assert_eq!(app.ok(&path, req.clone())["status"], "disabled");
+    app.ok(&format!("{api}/config"), json!({"key":"next_question","value":true}));
+    let read =
+        || ["transcript.json", ".state/meta.json", "log/journal.jsonl"].map(|p| std::fs::read(dir.join(p)).unwrap());
+    let before = read();
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    assert_eq!(app.ok(&path, req.clone())["status"], "pending");
+    until(|| app.ok(&path, req.clone())["status"] != "pending");
+    let result = json!({"turn":turn,"status":"ready","text":"Yes, add one."});
+    assert_eq!(app.ok(&path, req.clone()), result);
+    assert_eq!(util::read_json(&dir.join(".state/suggestion.json")).unwrap(), result);
+    assert!(read() == before);
+    {
+        let seen = fake.requests.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let suggestion = &seen[2].body;
+        assert_eq!(suggestion["tools"], json!([]));
+        assert_eq!(suggestion["max_output_tokens"], 512);
+        assert_eq!(suggestion["reasoning"]["effort"], "low");
+        let packed = suggestion["input"][0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(packed).unwrap(),
+            json!([
+            {"role":"user","text":"Fix this failure"},{"role":"assistant","text":"Add a test?"}])
+        );
+        assert!(!suggestion.to_string().contains("private-"));
+    }
+    app.ok(&format!("{api}/message"), json!({"text":"next"}));
+    let next = app.wait_idle(&api)["state"]["suggestion_turn"].clone();
+    assert_ne!(next, turn);
+    assert_eq!(app.ok(&path, req)["status"], "stale");
+    assert_eq!(app.ok(&path, json!({"turn":next,"cancel":true}))["status"], "cancelled");
+    assert_eq!(app.ok(&path, json!({"turn":next}))["status"], "cancelled");
+    assert_eq!(fake.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn suggestion_failure_is_silent_and_a_returned_command_never_runs() {
+    for (response, status) in [
+        (Reply::Status(503, "unavailable".into()), "failed"),
+        (responses_call("bad", "touch unwanted"), "empty"),
+        (responses_text("one\ntwo"), "empty"),
+    ] {
+        let fake = serve(vec![responses_text("answer"), response]);
+        let app = App::start(Some(&fake));
+        let api = format!("/api/sessions/{}", app.create());
+        app.ok(&format!("{api}/config"), json!({"key":"next_question","value":true}));
+        app.ok(&format!("{api}/message"), json!({"text":"first"}));
+        let turn = app.wait_idle(&api)["state"]["suggestion_turn"].clone();
+        let ask = || app.ok(&format!("{api}/suggestion"), json!({"turn":turn}));
+        until(|| ask()["status"] != "pending");
+        assert_eq!(ask(), json!({"turn":turn,"status":status,"text":""}));
+        assert!(!app.cwd.join("unwanted").exists());
+        assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_restarted_service_reuses_ready_predictions_and_never_retries_an_interrupted_one() {
+    let fake = serve(vec![responses_text("answer"), responses_text("Tell me more")]);
+    let app = App::start(Some(&fake));
+    let id = app.create();
+    let api = format!("/api/sessions/{id}");
+    app.ok(&format!("{api}/config"), json!({"key":"next_question","value":true}));
+    app.ok(&format!("{api}/message"), json!({"text":"first"}));
+    let turn = app.wait_idle(&api)["state"]["suggestion_turn"].clone();
+    let ask = |app: &App| app.ok(&format!("{api}/suggestion"), json!({"turn":turn}));
+    until(|| ask(&app)["status"] == "ready");
+    let app = app.restart();
+    assert_eq!(ask(&app), json!({"turn":turn,"status":"ready","text":"Tell me more"}));
+    let cache = app.home.join("sessions").join(id).join(".state/suggestion.json");
+    util::write_json(&cache, &json!({"turn":turn,"status":"pending","text":""})).unwrap();
+    let app = app.restart();
+    assert_eq!(ask(&app), json!({"turn":turn,"status":"cancelled","text":""}));
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_in_flight_suggestion_stays_cancelled_even_if_the_service_replies() {
+    let (release, wait) = std::sync::mpsc::channel();
+    let (sent, ready) = std::sync::mpsc::channel();
+    let held = Reply::Raw(Box::new(move |socket| {
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+        let Reply::Sse(data) = responses_text("too late") else { unreachable!() };
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}");
+        let _ = sent.send(());
+    }));
+    let fake = serve(vec![responses_text("answer"), held]);
+    let app = App::start(Some(&fake));
+    let api = format!("/api/sessions/{}", app.create());
+    app.ok(&format!("{api}/config"), json!({"key":"next_question","value":true}));
+    app.ok(&format!("{api}/message"), json!({"text":"first"}));
+    let turn = app.wait_idle(&api)["state"]["suggestion_turn"].clone();
+    let ask = |cancel| app.ok(&format!("{api}/suggestion"), json!({"turn":turn,"cancel":cancel}));
+    assert_eq!(ask(false)["status"], "pending");
+    until(|| fake.requests.lock().unwrap().len() == 2);
+    assert_eq!(ask(false)["status"], "pending");
+    let cancelled = json!({"turn":turn,"status":"cancelled","text":""});
+    assert_eq!(ask(true), cancelled);
+    release.send(()).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(ask(false), cancelled);
+    let app = app.restart();
+    assert_eq!(app.ok(&format!("{api}/suggestion"), json!({"turn":turn})), cancelled);
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }

@@ -66,6 +66,7 @@ impl Conversation {
             _ => return Err(Error::refused(format!("{key} cannot be set here."))),
         }
         if let Some(mut session) = v.session.take() {
+            self.cancel_prediction(&mut v);
             let result = change(&mut session, key, value);
             v.refresh(&session);
             v.session = Some(session);
@@ -81,6 +82,7 @@ impl Conversation {
             return Err(Error::bad("A session is pinned or archived."));
         }
         let mut v = self.inner.lock().unwrap();
+        let _metadata = FileLock::directory(&self.dir)?;
         let path = self.dir.join("session.json");
         let mut info = util::read_json(&path)?;
         let map = info.as_object_mut().ok_or_else(Error::missing)?;

@@ -4,6 +4,7 @@ mod context;
 mod queue;
 mod recovery;
 mod settings;
+mod suggestions;
 use super::{sidebar, Error, Result};
 use crate::control::Session;
 use crate::runtime::agent::Shared;
@@ -57,6 +58,7 @@ struct Inner {
     queue: Vec<queue::FollowUp>,
     pending: Obj,
     suggestion: Value,
+    prediction: Option<Arc<Shared>>,
     seq: u64,
     events: VecDeque<Arc<Value>>,
 }
@@ -160,6 +162,7 @@ impl Conversation {
             queue: vec![],
             pending: Obj::new(),
             suggestion,
+            prediction: None,
             seq: 0,
             events: VecDeque::new(),
         };
@@ -272,7 +275,7 @@ impl Conversation {
         if size == v.journal_size && was == now {
             return;
         }
-        v.suggestion = Value::Null;
+        self.invalidate_suggestion(v, false);
         if !now {
             let mut session = v.session.take().unwrap();
             session.agent.sync();
@@ -313,6 +316,13 @@ impl Conversation {
     }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        {
+            let mut v = self.inner.lock().unwrap();
+            self.cancel_prediction(&mut v);
+            if let Some(session) = &v.session {
+                session.titling.cancel();
+            }
+        }
         self.interrupt();
         self.shared.cancel();
         self.changed.notify_all();

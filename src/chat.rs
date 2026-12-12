@@ -110,6 +110,8 @@ pub struct Chat {
     /// "gpt-6.1-sol · high · context 1.0K/500.0K (0%) · …" after a turn.
     pub status: String,
     pub title: String,
+    titling: crate::background::Titling,
+    named: Option<Receiver<String>>,
     /// Messages queued while the model works, until the runtime delivers them.
     pub queued: Vec<String>,
     /// Put messages that a stop or error left unsent back in the composer.
@@ -143,6 +145,8 @@ impl Chat {
             cfg: session::new_config(cwd, true, &overrides),
             status: String::new(),
             title: String::new(),
+            titling: Default::default(),
+            named: None,
             queued: vec![],
             unsent: vec![],
             started: None,
@@ -191,6 +195,8 @@ impl Chat {
             cfg: agent.cfg.clone(),
             status,
             title,
+            titling: Default::default(),
+            named: None,
             queued: vec![],
             unsent: vec![],
             started: None,
@@ -320,6 +326,17 @@ impl Chat {
     /// Take what the worker reported. True when something changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(names) = &self.named {
+            match names.try_recv() {
+                Ok(title) => {
+                    self.title = self.dir.as_deref().and_then(session::info).map(|i| i.title).unwrap_or(title);
+                    self.named = None;
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => self.named = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         loop {
             let Some(rx) = &self.rx else { return changed };
             let msg = match rx.try_recv() {
@@ -364,6 +381,15 @@ impl Chat {
                     self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
+                    if replied && self.named.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        let wake = notify.clone();
+                        self.titling.start(&agent.h, move |name| {
+                            let _ = tx.send(name);
+                            wake();
+                        });
+                        self.named = Some(rx);
+                    }
                     self.agent = Some(*agent);
                     for (text, _) in pending {
                         if !replied || self.send(&text, notify.clone()).is_err() {

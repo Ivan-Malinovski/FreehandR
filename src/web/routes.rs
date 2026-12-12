@@ -287,6 +287,7 @@ impl Hub {
                         Ok(json!({"ok":true}))
                     }
                     "shell" => c.shell(s(d, "command"), d["share"] != false),
+                    "suggestion" => c.suggest(s(d, "turn"), d["cancel"] == true),
                     "config" => Ok(json!({"state":c.configure(s(d,"key"),&d["value"])?})),
                     "title" => {
                         let title = s(d, "title").split_whitespace().collect::<Vec<_>>().join(" ");

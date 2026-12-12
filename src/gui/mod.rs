@@ -1515,6 +1515,7 @@ fn flag_of(dir: &Path, key: &str) -> bool {
 /// Pin a session to the top of its project, or archive it out of the list, in its session.json (as server.py's
 /// `flag`: archiving takes the pin off).
 fn set_flag(dir: &Path, key: &str, on: bool) -> Result<(), String> {
+    let _metadata = util::FileLock::directory(dir).map_err(|e| e.to_string())?;
     let path = dir.join("session.json");
     let mut data = util::read_json(&path).map_err(|e| e.to_string())?;
     let Some(map) = data.as_object_mut() else { return Err("session.json is not an object".into()) };

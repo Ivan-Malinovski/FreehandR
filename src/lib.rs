@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod acp;
+mod background;
 pub mod chat;
 pub mod cli;
 mod control;

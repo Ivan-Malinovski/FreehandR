@@ -200,6 +200,7 @@ pub struct Repl {
     pub agent: Agent,
     pub snapshots: Snapshots,
     snap_warned: bool,
+    titling: crate::background::Titling,
     hidden_steps: usize,
     overrides: Map<String, Value>,
     renderer: Arc<Mutex<Renderer>>,
@@ -461,6 +462,7 @@ impl Repl {
             stage,
             snapshots,
             snap_warned: false,
+            titling: Default::default(),
             hidden_steps: 0,
             overrides: Map::new(),
         })
@@ -721,6 +723,7 @@ impl Repl {
                 let replied = status == "replied" || status == "done";
                 if replied {
                     r.finish_reply(&summary);
+                    self.titling.start(&self.dir, |_| {});
                 }
                 r.end_turn(&status, &summary, elapsed);
                 replied

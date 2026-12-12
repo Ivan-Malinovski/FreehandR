@@ -1282,6 +1282,7 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())?
         .ok_or("the model is working in that session in another Freehand; stop it there first")?;
     let name = d.file_name().unwrap().to_string_lossy().into_owned();
+    let _metadata = FileLock::directory(d).map_err(|e| e.to_string())?;
     let mut target = auth::home().join("trash").join(&name);
     std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
     if target.exists() {
@@ -1293,10 +1294,22 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn set_title(d: &Path, title: &str) -> std::io::Result<()> {
+    write_title(d, title, false).map(|_| ())
+}
+
+pub(crate) fn name_if_untitled(d: &Path, title: &str) -> std::io::Result<bool> {
+    write_title(d, title, true)
+}
+
+fn write_title(d: &Path, title: &str, automatic: bool) -> std::io::Result<bool> {
+    let _metadata = FileLock::directory(d)?;
     let path = d.join("session.json");
     let mut data = util::read_json(&path)?;
+    if automatic && truthy(data.get("title")) {
+        return Ok(false);
+    }
     data["title"] = json!(title);
-    util::write_json(&path, &data).map(|_| ())
+    util::write_json(&path, &data).map(|_| true)
 }
 
 pub fn clean_title(reply: &str) -> String {

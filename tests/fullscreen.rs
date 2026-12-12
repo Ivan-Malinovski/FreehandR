@@ -1134,3 +1134,23 @@ fn mcp_picker_only_contacts_the_selected_server_and_shows_its_tools() {
     assert!(fake.requests.lock().unwrap().is_empty());
     assert_eq!(mcp.requests.lock().unwrap().len(), 3);
 }
+
+#[test]
+fn the_first_successful_terminal_turn_names_the_conversation_once() {
+    let fake = serve(vec![responses_text("Welcome."), responses_text("Greeting the model"), responses_text("Again.")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    let file = pty.freehand_home.join("config.json");
+    let mut cfg = freehand::util::read_json(&file).unwrap();
+    cfg.as_object_mut().unwrap().remove("session_titles");
+    freehand::util::write_json(&file, &cfg).unwrap();
+    pty.send("hello there\r");
+    pty.wait_input("Worked for", "Ask anything");
+    let dir = pty.session_dir();
+    wait_until(|| freehand::session::info(&dir).is_some_and(|i| i.title == "Greeting the model"), "the title", &pty);
+    pty.send("and then?\r");
+    pty.wait_for("Worked for", 2);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+}

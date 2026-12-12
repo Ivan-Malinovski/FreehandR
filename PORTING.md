@@ -81,6 +81,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/hooks.py`, `usercommands.py` | [lifecycle hooks](src/hooks.rs), [slash commands](src/usercommands.rs) |
 | `src/freehand/acp.py`, `acp_mcp.py`, `control.py` | [ACP](src/acp.rs), [frames](src/acp/wire.rs), [content and replay](src/acp/content.rs), [private connections](src/acp/broker.rs), [sessions](src/control.rs), [events](src/control/events.rs) |
 | `src/freehand/mcp.py` | [client and results](src/mcp.rs), [stdio and HTTP](src/mcp/transport.rs), [persistent proxy](src/mcp/proxy.rs), [commands](src/mcp/command.rs), [terminal](src/repl/mcp.rs) |
+| `src/freehand/suggestions.py`, `session.auto_title` | [isolated model calls](src/background.rs), [per-turn cache and cancellation](src/web/live/suggestions.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
@@ -130,6 +131,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Plan limits | [plan reader](src/web/workbench/limits.rs) asks the local Codex CLI for actual windows, with a one-minute cache. Browser errors omit third-party diagnostic text and raw npm output. |
 | Integrated terminals | [POSIX PTYs](src/web/terminals.rs) support input, resizing, interruption and bounded scrollback. Each belongs to one session. Commands and output stay out of the transcript. |
 | `stats`, `doctor`, `gc`, `update`, `check` | [usage reports](src/cli/stats.rs), [maintenance](src/cli/maintenance.rs), [live provider diagnostics](src/cli/check.rs). Cleanup skips locked sessions, locked snapshot repositories and linked directory trees. Update uses Homebrew for the cask and prints source or release instructions for other builds. |
+| Session names and next-message suggestions | A separate request can name a conversation after its first exchange. `session_titles` set to `off` disables this. The browser requests suggestions only with `next_question` enabled. A persisted attempt prevents repeat charges after a restart. Neither operation changes the conversation or its usage. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
@@ -138,7 +140,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
-| Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Harbor benchmark integration | `integrations/harbor.py` | |
 
 ## Known differences
