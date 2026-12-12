@@ -1155,3 +1155,34 @@ fn an_in_flight_suggestion_stays_cancelled_even_if_the_service_replies() {
     assert_eq!(app.ok(&format!("{api}/suggestion"), json!({"turn":turn})), cancelled);
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn a_refused_shutdown_never_starts_a_second_service() {
+    for code in [409, 403, 500] {
+        let (_tmp, _cwd, home, mut cmd) = sandbox();
+        let old = serve(vec![
+            Reply::Status(200, json!({"build":"old","busy":false,"version":"0.1"}).to_string()),
+            Reply::Status(code, "private detail".into()),
+        ]);
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let saved = json!({"url":format!("{}/?token={token}",old.base),"token":token});
+        let path = home.join("web.json");
+        util::write_json(&path, &saved).unwrap();
+        let out =
+            cmd.arg("--background").env("FREEHAND_WEB_BUILD", "new").env("FREEHAND_WEB_IDLE_S", "1").output().unwrap();
+        if code == 409 {
+            assert!(out.status.success());
+            let value = line(&out.stdout[..]);
+            assert!(value["url"] == saved["url"] && value["reused"] == true && value["stale"] == true);
+        } else {
+            assert!(!out.status.success(), "replaced an existing server after HTTP {code}");
+            let message = String::from_utf8_lossy(&out.stderr);
+            assert!(message.contains(&format!("HTTP {code}")));
+            assert!(!message.contains("private detail") && !message.contains(&token));
+        }
+        assert!(util::read_json(&path).unwrap() == saved);
+        let calls = old.requests.lock().unwrap();
+        let routes: Vec<_> = calls.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(routes, ["/api/ping", "/api/shutdown"]);
+    }
+}

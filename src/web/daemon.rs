@@ -31,22 +31,21 @@ fn state() -> Option<Value> {
         return None;
     }
     let v = util::read_json(&path).ok()?;
-    let url = url::Url::parse(s(&v, "url")).ok()?;
-    if url.scheme() != "http"
-        || url.host_str() != Some("127.0.0.1")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_none()
-        || url.path() != "/"
-        || s(&v, "token").is_empty()
-    {
-        return None;
-    }
-    Some(v)
+    valid_address(&v).then_some(v)
 }
 
-fn call(v: &Value, shutdown: bool) -> Option<Value> {
-    let base = s(v, "url").split_once("/?")?.0;
+fn valid_address(v: &Value) -> bool {
+    let token = s(v, "token");
+    let address = s(v, "url");
+    let Some(port) = url::Url::parse(address).ok().and_then(|url| url.port()) else { return false };
+    port != 0
+        && !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && address == format!("http://127.0.0.1:{port}/?token={token}")
+}
+
+fn call(v: &Value, shutdown: bool) -> io::Result<Option<Value>> {
+    let Some((base, _)) = s(v, "url").split_once("/?") else { return Ok(None) };
     let client =
         ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false).timeout(Duration::from_secs(3)).build();
     let req =
@@ -55,12 +54,22 @@ fn call(v: &Value, shutdown: bool) -> Option<Value> {
             .set("Content-Type", "application/json");
     let mut raw = vec![];
     let resp = match if shutdown { req.send_string("{}") } else { req.call() } {
-        Ok(response) => response,
-        Err(ureq::Error::Status(409, _)) if shutdown => return Some(json!({"busy":true})),
-        Err(_) => return None,
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        // A service can exit while writing its shutdown reply. Check again before replacing it.
+        Err(_) => return Ok(None),
     };
-    resp.into_reader().take(65536).read_to_end(&mut raw).ok()?;
-    serde_json::from_slice(&raw).ok()
+    match resp.status() {
+        200..=299 => {}
+        409 if shutdown => return Ok(Some(json!({"busy":true}))),
+        code if shutdown => {
+            return Err(io::Error::other(format!("The earlier server refused to stop (HTTP {code}).")));
+        }
+        _ => return Ok(None),
+    }
+    if resp.into_reader().take(65536).read_to_end(&mut raw).is_err() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&raw).ok())
 }
 
 pub(super) fn ensure() -> io::Result<Value> {
@@ -70,13 +79,13 @@ pub(super) fn ensure() -> io::Result<Value> {
     let build = build()?;
     let wait = Duration::from_millis(70);
     if let Some(old) = state() {
-        if let Some(hello) = call(&old, false) {
+        if let Some(hello) = call(&old, false)? {
             let stale = hello["build"] != build;
-            if !stale || hello["busy"] == true || call(&old, true).is_some_and(|r| r["busy"] == true) {
+            if !stale || hello["busy"] == true || call(&old, true)?.is_some_and(|r| r["busy"] == true) {
                 return Ok(json!({"url":old["url"],"version":hello["version"],"reused":true,"stale":stale}));
             }
             let deadline = Instant::now() + Duration::from_secs(10);
-            while call(&old, false).is_some() {
+            while call(&old, false)?.is_some() {
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("The earlier server is still running."));
                 }
@@ -100,7 +109,7 @@ pub(super) fn ensure() -> io::Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline && child.try_wait()?.is_none() {
         if let Some(v) = state().filter(|v| v["build"] == build && v["pid"] == child.id()) {
-            if call(&v, false).is_some() {
+            if call(&v, false)?.is_some() {
                 return Ok(json!({"url":v["url"],"version":VERSION,"reused":false,"stale":false}));
             }
         }
@@ -129,6 +138,26 @@ impl Drop for Published {
     fn drop(&mut self) {
         if state().is_some_and(|v| v["pid"] == std::process::id()) {
             let _ = fs::remove_file(auth::home().join("web.json"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_requires_a_single_consistent_loopback_address() {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let url = format!("http://127.0.0.1:9876/?token={token}");
+        assert!(valid_address(&json!({"url":url,"token":token})));
+        for bad in [
+            format!("{url}#different"),
+            format!("{url}&token={token}"),
+            url.replace("127.0.0.1", "example.invalid"),
+            url.replace(&token, &uuid::Uuid::new_v4().simple().to_string()),
+        ] {
+            assert!(!valid_address(&json!({"url":bad,"token":token})));
         }
     }
 }
