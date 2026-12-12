@@ -71,7 +71,8 @@ scripts/parity.sh "$HOME/.freehand"
   from each implementation. It uses upstream's local Responses, Chat Completions and Anthropic test servers.
   It resumes from a different directory, exercises Bash in the saved project and checks the conversation,
   MCP instructions, Markdown and HTML exports, request bodies and trace hashes. Install the upstream Anthropic
-  dependency to run the Messages cases.
+  dependency to run the Messages cases. A separate test alternates the two local workbench services on a
+  disposable profile and checks that delayed saves cannot overwrite a new draft or restore a deleted one.
 - [Terminal comparison](scripts/tui_parity.py) sends the same keys to both programs in a private tmux server
   with a fake model. It normalizes timestamps, identifiers, ports and versions and compares text, colors, the
   cursor and terminal modes. [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output

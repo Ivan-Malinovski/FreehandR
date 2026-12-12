@@ -1,17 +1,20 @@
-"""Check that a Python session can continue in Rust and vice versa, using offline model servers.
+"""Check conversation and workbench handoff between Python and Rust using offline model servers.
 
 Run with the upstream checkout's virtual environment, as for scripts/tui_parity.py.
     "$FREEHAND_PY/.venv/bin/python" scripts/session_handoff.py
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +96,71 @@ def exercise(root: Path, first: Path, second: Path, server, provider: str, model
         assert saved == original, f"unexpected wire body for {provider} request {n}"
 
 
+def drafts(root: Path):
+    """Alternate real background services on one private profile, checking saved edits and tombstones."""
+    home = root / ".freehand"
+    home.mkdir(mode=0o700)
+    address = home / "web.json"
+    env = dict(HOME=str(root), FREEHAND_HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+               FREEHAND_WEB_IDLE_S="12", LANG="en_US.UTF-8")
+
+    def start(program):
+        cmd = subprocess.run([program, "web", "--background"], env=env, cwd=root, stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=60, check=True)
+        assert address.stat().st_mode & 0o777 == 0o600
+        launch = json.loads(cmd.stdout)
+        assert not launch["stale"] and launch["url"] == json.loads(address.read_bytes())["url"]
+        return launch["reused"]
+
+    def request(body=None, path="/api/workbench/state"):
+        service = json.loads(address.read_bytes())
+        url = urlsplit(service["url"])
+        assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+        headers = {"Authorization": "Bearer " + service["token"], "Content-Type": "application/json"}
+        with closing(http.client.HTTPConnection(url.hostname, url.port, timeout=5)) as client:
+            if body is None:
+                client.request("GET", path, headers=headers)
+            else:
+                client.request("POST", path, json.dumps(body), headers)
+            reply = client.getresponse()
+            assert reply.status == 200, (path, reply.status)
+            return json.loads(reply.read())
+
+    def switch(program):
+        assert not start(program)
+        assert start(program)
+
+    def patch(seq, edits):
+        assert request({"client": "window1", "seq": seq, "changes": {"freehand.drafts": edits}})["ok"]
+
+    def check(expected):
+        assert json.loads(request()["freehand.drafts"]) == expected
+        assert (home / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
+
+    try:
+        switch(PYTHON)
+        patch(3, {"a": "unsent – 東京"})
+        switch(RUST)
+        check({"a": "unsent – 東京"})
+        patch(2, {"a": "older", "b": {"content": "hello"}})
+        switch(PYTHON)
+        check({"a": "unsent – 東京", "b": {"content": "hello"}})
+        patch(4, {"b": None})
+        switch(RUST)
+        patch(3, {"b": "stale edit"})
+        check({"a": "unsent – 東京"})
+    finally:
+        if address.exists():
+            try:
+                request({}, "/api/shutdown")
+            except (http.client.HTTPException, OSError):
+                pass  # The service can finish shutting down before its response arrives.
+            end = time.monotonic() + 30
+            while address.exists() and time.monotonic() < end:
+                time.sleep(0.1)
+            assert not address.exists(), "temporary service did not shut down"
+
+
 def main():
     if not __debug__:
         raise SystemExit("Run the handoff checks without Python optimization so assertions are active.")
@@ -115,6 +183,9 @@ def main():
             with tempfile.TemporaryDirectory() as tmp, closing(serve(script)) as server:
                 exercise(Path(tmp).resolve(), first, second, server, provider, model)
             print(provider, "Python → Rust → Python" if first == PYTHON else "Rust → Python → Rust", "passed")
+    with tempfile.TemporaryDirectory() as tmp:
+        drafts(Path(tmp).resolve())
+    print("Workbench draft handoff passed")
 
 
 if __name__ == "__main__":
