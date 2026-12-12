@@ -243,6 +243,21 @@ impl Chat {
         self.cfg.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES).to_string()
     }
 
+    /// Another window may have advanced or rewound this session since the last turn.
+    pub fn refresh(&mut self) -> bool {
+        let Some(agent) = self.agent.as_mut() else { return false };
+        if !agent.sync() {
+            return false;
+        }
+        self.fresh = agent.items.is_empty();
+        self.conv = Conversation::load(&agent.h);
+        self.status = if self.fresh { String::new() } else { render::status_text(agent) };
+        if let Some(info) = session::info(&agent.h) {
+            self.title = info.title;
+        }
+        true
+    }
+
     /// Why a call would fail now (no sign-in, no key), for a banner.
     pub fn credentials_problem(&self) -> Option<String> {
         session::credentials_problem(&self.cfg)
@@ -295,11 +310,9 @@ impl Chat {
             self.conv = conv;
         }
         let dir = self.dir.clone().unwrap();
+        self.refresh();
         let mut agent = self.agent.take().ok_or("the session is not open")?;
         let mut body = asked.clone();
-        if agent.sync() {
-            self.fresh = agent.items.is_empty();
-        }
         if self.fresh {
             let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
             body = session::context_block(&self.cwd, 40000, trusted) + &body;
@@ -426,6 +439,15 @@ impl Chat {
                         && !agent.shared.is_cancelled();
                     self.fresh = agent.items.is_empty();
                     if !agent.submitted {
+                        // A lock error or an early stop precedes the first journal entry. Remove only the
+                        // optimistic bubble, leaving any previous messages and the draft in the window.
+                        if matches!(self.conv.entries.last(), Some(crate::conversation::Entry::User { .. })) {
+                            self.conv.entries.pop();
+                            self.conv.pictures.remove(&self.conv.entries.len());
+                        }
+                        if self.fresh {
+                            self.title = session::info(&agent.h).map(|i| i.title).unwrap_or_default();
+                        }
                         self.give_back(asked);
                     }
                     self.rx = None;

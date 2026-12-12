@@ -330,3 +330,51 @@ fn attachments_waiting_after_the_last_model_call_start_a_new_turn_once() {
     let message = seen[1].body["input"].as_array().unwrap().last().unwrap();
     assert_eq!(message["content"][1], freehand::runtime::images::image_part(data).unwrap());
 }
+
+#[test]
+fn a_busy_session_returns_the_whole_draft_without_showing_it_as_accepted() {
+    use freehand::chat::{Attachment, Draft};
+    let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("one", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.as_ref().unwrap().clone();
+    let lock = freehand::util::FileLock::exclusive(&dir.join(".state/session.lock")).unwrap();
+    let img = Attachment::image("second.gif", b"GIF89asample".to_vec()).unwrap();
+    let draft = Draft { text: "blocked".into(), files: vec![img] };
+    chat.send_draft(&draft, nothing()).unwrap();
+    wait(&mut chat);
+    let mut restored = Draft::default();
+    chat.restore(&mut restored);
+    assert_eq!(restored, draft);
+    assert!(!dir.join("images").exists());
+    assert!(chat.conv.pictures.is_empty());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert!(matches!(chat.conv.entries.last(), Some(Entry::Note { error: true, .. })));
+    let shown = &chat.conv.entries[..chat.conv.entries.len() - 1];
+    assert_eq!(untimed(shown), untimed(&Chat::open(&dir).unwrap().conv.entries));
+    drop(lock);
+    chat.send_draft(&restored, nothing()).unwrap();
+    wait(&mut chat);
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    assert_eq!(chat.conv.pictures.len(), 1);
+    assert_eq!(chat.conv.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count(), 2);
+}
+
+#[test]
+fn continuing_after_another_window_adds_a_turn_refreshes_the_display_and_the_model_input() {
+    let fake = serve(vec![responses_text("one"), responses_text("two"), responses_text("three")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("first", nothing()).unwrap();
+    wait(&mut chat);
+    let dir = chat.dir.as_ref().unwrap().clone();
+    let mut second = Chat::open(&dir).unwrap();
+    second.send("from another window", nothing()).unwrap();
+    wait(&mut second);
+    chat.send("back here", nothing()).unwrap();
+    wait(&mut chat);
+    let requests = fake.requests.lock().unwrap();
+    let input = requests[2].body["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| item["content"][0]["text"] == "from another window"));
+    assert_eq!(untimed(&chat.conv.entries), untimed(&Chat::open(&dir).unwrap().conv.entries));
+}

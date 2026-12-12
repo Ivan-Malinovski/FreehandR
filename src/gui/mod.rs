@@ -174,6 +174,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.open[self.current].chat.refresh();
         self.sessions = session::all_sessions();
         self.refreshed = util::now();
     }
@@ -205,6 +206,7 @@ impl App {
         self.unread.remove(dir);
         if let Some(i) = self.open.iter().position(|o| o.chat.dir.as_deref() == Some(dir)) {
             self.current = i;
+            self.open[i].chat.refresh();
             return;
         }
         match Chat::open(dir) {
