@@ -82,7 +82,7 @@ fn start_at(pos: usize, count: usize, page: usize) -> usize {
 
 fn styled(line: &str, selected: bool, width: usize) -> String {
     if selected {
-        paint("36;1;48;2;34;38;44", &pad(line, width))
+        paint("selected", &pad(line, width))
     } else {
         line.to_string()
     }

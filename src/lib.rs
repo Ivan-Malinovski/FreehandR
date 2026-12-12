@@ -21,6 +21,7 @@ pub mod rich;
 pub mod runtime;
 pub mod session;
 pub mod snapshots;
+mod theme;
 pub mod tui;
 pub mod usercommands;
 pub mod util;

@@ -44,6 +44,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
     ("/logout", "remove the ChatGPT sign-in or a saved API key"),
     ("/skills", "the skills a new session here is told about"),
+    ("/theme", "dark or light colours, or auto (the terminal's)"),
+    ("/vim", "vim keys in the input, or back to the usual ones"),
     ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
     ("/help", "commands and keys"),
 ];
@@ -467,6 +469,13 @@ impl Repl {
 
     fn input(&self) -> tui::Input {
         let mut input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg));
+        let settings = session::load_settings();
+        input.set_vim(settings.get("editor_mode").and_then(Value::as_str) == Some("vim"));
+        input.bar_kind = settings
+            .get("context_bar")
+            .and_then(Value::as_str)
+            .and_then(|s| meter::KINDS.into_iter().find(|kind| *kind == s))
+            .unwrap_or("wide");
         input.commands.extend(crate::usercommands::available(&self.cwd, self.trusted()).into_iter().map(|cmd| {
             let suffix = if cmd.kind == "skill" { " (skill)" } else { "" };
             (format!("/{}", cmd.name), format!("{}{suffix}", render::clean(&cmd.description)))
@@ -563,6 +572,10 @@ impl Repl {
                 self.shell(rest);
             } else if is_command(&line) && expansion.is_none() {
                 self.renderer.lock().unwrap().command(text);
+                if text.split_whitespace().next() == Some("/vim") {
+                    vim(&mut input, &self.renderer, text[4..].trim());
+                    continue;
+                }
                 let previous = self.dir.clone();
                 match self.command(text) {
                     Flow::Quit => break,
@@ -761,7 +774,7 @@ impl Repl {
         let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
         match name {
             "/quit" | "/exit" | "/q" => return Flow::Quit,
-            "/help" | "/?" => help(&mut self.renderer.lock().unwrap()),
+            "/help" | "/?" => self.renderer.lock().unwrap().help(HELP),
             "/login" => {
                 self.login();
             }
@@ -788,6 +801,7 @@ impl Repl {
             "/usage" => self.renderer.lock().unwrap().usage(&self.agent.meta),
             "/model" => self.set_model(arg),
             "/effort" => self.set_effort(arg),
+            "/theme" => theme(&self.renderer, self.log.as_deref(), arg),
             "/thinking" => thinking(&self.renderer, self.log.as_deref(), arg),
             "/copy" => clipboard::copy(&self.dir, self.log.as_deref(), &self.renderer, arg),
             "/diff" => self.diff(arg),
@@ -804,7 +818,7 @@ impl Repl {
                     Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
                 }
             }
-            "/skills" => skills(&mut self.renderer.lock().unwrap(), &self.cwd, self.trusted()),
+            "/skills" => self.renderer.lock().unwrap().skills(&self.cwd, self.trusted()),
             _ => unknown(&mut self.renderer.lock().unwrap(), name),
         }
         Flow::Go
@@ -838,12 +852,62 @@ impl Repl {
     }
 }
 
-/// /help: the commands, and what `!` does.
-fn help(r: &mut Renderer) {
-    for (c, about) in HELP {
-        r.dim(&format!("  {c:<10} {about}"));
+fn vim(input: &mut tui::Input, renderer: &Mutex<Renderer>, arg: &str) {
+    let on = match arg {
+        "on" => true,
+        "off" => false,
+        _ => !input.vim(),
+    };
+    input.set_vim(on);
+    let mut r = renderer.lock().unwrap();
+    if let Err(e) = session::save_setting("editor_mode", json!(if on { "vim" } else { "emacs" })) {
+        r.error(&e);
     }
-    r.dim("  !command   run a command here and share its output with the model");
+    let msg = if on {
+        "Vim keys in the input: Esc for normal mode (Esc there stops the model), i to type again. /vim turns them off."
+    } else {
+        "The usual keys in the input again."
+    };
+    r.info(msg, "dim");
+}
+
+fn theme(renderer: &Mutex<Renderer>, log: Option<&tui::ScreenLog>, arg: &str) {
+    let names = crate::theme::NAMES;
+    let settings = session::load_settings();
+    let mut current = settings.get("theme").and_then(Value::as_str).filter(|s| names.contains(s)).unwrap_or("auto");
+    let mut value = arg;
+    if arg.is_empty() {
+        let rows = names
+            .iter()
+            .map(|&n| {
+                let mut notes = vec![];
+                if current == n {
+                    notes.push("current");
+                }
+                if n == "auto" {
+                    notes.push("follow terminal appearance; /theme auto refreshes the background");
+                }
+                (n.to_string(), notes.join(" · "))
+            })
+            .collect();
+        let index = names.iter().position(|m| *m == current).unwrap_or_default();
+        let picker = tui::Choices::new("Theme", rows).initial(index).fixed();
+        value = log.and_then(|l| picker.pick(l)).map(|i| names[i]).unwrap_or("");
+    }
+    let mut r = renderer.lock().unwrap();
+    if names.contains(&value) {
+        crate::theme::select(value);
+        current = value;
+        if let Err(e) = session::save_setting("theme", json!(value)) {
+            r.error(&e);
+        }
+        if log.is_some() {
+            tui::appearance::refresh();
+        }
+    } else if !value.is_empty() {
+        r.info("/theme takes one of: auto, dark, light", "err");
+    }
+    r.info(&format!("Theme: {current}"), "");
 }
 
 fn thinking_setting() -> String {
@@ -880,17 +944,6 @@ fn thinking(renderer: &Mutex<Renderer>, log: Option<&tui::ScreenLog>, arg: &str)
         r.error(&e)
     }
     r.info(&format!("Reasoning summaries: {value} (the full text is always kept in the transcript)"), "");
-}
-
-/// /skills: the skills a new session in *cwd* is told about.
-fn skills(r: &mut Renderer, cwd: &Path, trusted: bool) {
-    let found = session::skills(cwd, trusted);
-    if found.is_empty() {
-        r.dim("No skills.");
-    }
-    for s in found {
-        r.dim(&format!("{}  {}", s.name, s.description));
-    }
 }
 
 fn unknown(r: &mut Renderer, name: &str) {
@@ -1036,7 +1089,10 @@ impl Live {
         };
         // A signal should stop a turn without leaving the alternate screen up.
         watch_interrupts(&repl.agent.shared);
-        tui::mouse(session::load_settings().get("mouse") != Some(&Value::Bool(false)));
+        let settings = session::load_settings();
+        tui::mouse(settings.get("mouse") != Some(&Value::Bool(false)));
+        crate::theme::select(settings.get("theme").and_then(Value::as_str).unwrap_or("auto"));
+        tui::appearance::refresh();
         log.reflow(screen.size().0);
         repl.banner();
         if session::credentials_problem(&repl.agent.cfg).is_some() {
@@ -1263,6 +1319,10 @@ impl Live {
                 self.input.put(text);
                 return Flow::Go;
             }
+            if name == "/vim" {
+                vim(&mut self.input, &self.renderer, arg.trim());
+                return Flow::Go;
+            }
             if name == "/mouse" {
                 let enabled = match arg.trim() {
                     "on" => true,
@@ -1343,6 +1403,10 @@ impl Live {
             }
             return Flow::Go;
         }
+        if name == "/theme" {
+            theme(&self.renderer, Some(&self.log), arg);
+            return Flow::Go;
+        }
         if name == "/thinking" {
             thinking(&self.renderer, Some(&self.log), arg);
             return Flow::Go;
@@ -1358,9 +1422,9 @@ impl Live {
         let mut r = self.renderer.lock().unwrap();
         match name {
             "/quit" => return Flow::Quit,
-            "/help" => help(&mut r),
+            "/help" => r.help(HELP),
 
-            "/skills" => skills(&mut r, &t.was.cwd, t.was.trusted),
+            "/skills" => r.skills(&t.was.cwd, t.was.trusted),
             _ if HELP.iter().any(|(c, _)| *c == name) => {
                 r.info(
                     &format!("{name} runs once the model is done; it is back in the input (esc stops the model)"),

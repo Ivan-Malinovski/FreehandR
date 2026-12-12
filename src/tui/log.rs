@@ -30,6 +30,7 @@ struct Log {
     top: usize,
     offset: usize,
     expanded: bool,
+    palette: &'static str,
     query: String,
     found: Option<Pos>,
     selection: Option<Selection>,
@@ -180,7 +181,9 @@ impl ScreenLog {
 
     pub fn reflow(&self, width: usize) {
         let mut log = self.lock();
-        if log.width != width {
+        let palette = crate::theme::current().text;
+        if log.width != width || log.palette != palette {
+            log.palette = palette;
             log.width = width.max(1);
             log.selection = None;
             log.pressed = None;

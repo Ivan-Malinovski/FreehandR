@@ -17,8 +17,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub mod appearance;
 mod drafts;
 mod modal;
+mod vim;
 pub use modal::{ask, wait, Choice, Choices};
 
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -167,6 +169,7 @@ pub enum Outcome {
 
 /// The text being written, its history and the state of the keys that act twice (Ctrl-C) or toggle (`?`).
 pub struct Input {
+    vim: vim::Vim,
     pub text: String,
     /// The cursor, as a byte offset into `text`.
     pub at: usize,
@@ -209,6 +212,7 @@ pub struct Input {
 impl Input {
     pub fn new(history: Vec<String>) -> Input {
         Input {
+            vim: vim::Vim::default(),
             text: String::new(),
             at: 0,
             help: false,
@@ -246,6 +250,7 @@ impl Input {
 
     pub fn rewind_key(&mut self, key: &Key, now: Instant) -> bool {
         if key == &Key::Esc
+            && (!self.vim.on || self.vim.normal)
             && !self.busy
             && !self.help
             && self.text.is_empty()
@@ -344,7 +349,7 @@ impl Input {
     }
 
     pub fn menu_visible(&self) -> bool {
-        self.find.is_none() && !self.menu_closed && !self.menu().is_empty()
+        self.find.is_none() && !self.vim.normal && !self.menu_closed && !self.menu().is_empty()
     }
 
     /// The marked command in place of what was typed before the cursor.
@@ -442,6 +447,9 @@ impl Input {
     }
 
     pub fn handle(&mut self, key: Key, now: Instant) -> Outcome {
+        if self.vi_handle(&key) {
+            return Outcome::Edit;
+        }
         if self.menu_visible() {
             let rows = self.menu().len();
             match key {
@@ -568,6 +576,7 @@ impl Input {
                 if text.trim().is_empty() {
                     return Outcome::Edit;
                 }
+                self.vim.submitted();
                 self.remember(&text, now);
                 return Outcome::Submit(text);
             }
@@ -680,7 +689,21 @@ fn paint(code: &str, text: &str) -> String {
     if text.is_empty() {
         String::new()
     } else {
-        format!("\x1b[{code}m{text}\x1b[0m")
+        let role = match code {
+            "2" => "dim",
+            "36;1" => "accent.bold",
+            "36" => "accent",
+            "35;1" => "shell.bold",
+            "33" => "warn",
+            "31" => "err",
+            "32" => "ok",
+            "3;2" => "dim",
+            _ => code,
+        };
+        let sgr = crate::theme::sgr(role);
+        let style = sgr.as_deref().unwrap_or(code);
+        let italic = if code == "3;2" { "3;" } else { "" };
+        format!("\x1b[{italic}{style}m{text}\x1b[0m")
     }
 }
 
@@ -821,7 +844,7 @@ fn footer_row(
             right.push(piece("2", label.clone()));
         }
         if n > 0 {
-            let cells = meter::footer(footer.level.unwrap_or(0.0), n, &meter::DARK, kind);
+            let cells = meter::footer(footer.level.unwrap_or(0.0), n, crate::theme::current(), kind);
             if slam {
                 right.push(piece("", " ".repeat(cells.len())));
             } else {
@@ -956,11 +979,12 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
-    let rule = paint("2", &"─".repeat(width));
+    let rule = paint("rule", &"─".repeat(width));
     let find_hint = input.find.as_ref().map(|f| f.hint());
     let (hint, flash) = match input.flash_text(now) {
         _ if find_hint.is_some() => (find_hint.as_deref().unwrap(), false),
         Some(f) => (f, true),
+        None if input.vim.normal => ("-- NORMAL -- · i or a to type", false),
         None if input.text.starts_with('!') => ("! shell · the model sees the output · !! keeps it private", false),
         None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
     };
@@ -971,7 +995,8 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     let mut rows = match &input.slam {
         Some(slam) => {
             let mut rows = vec![if input.busy { paint("2", " ┆") } else { String::new() }];
-            let stage = meter::stage(slam, width, &meter::DARK, origin, Some(meter::mono_of(now)), input.bar_kind);
+            let stage =
+                meter::stage(slam, width, crate::theme::current(), origin, Some(meter::mono_of(now)), input.bar_kind);
             rows.extend(stage.iter().map(|row| meter::paint(row)));
             rows
         }
@@ -983,7 +1008,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     let shell = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
     let start = shell.min(input.at);
     let (lines, (crow, ccol)) = wrap(&input.text[shell..], input.at - start, width - 3);
-    let prompt = if shell == 0 { paint("36;1", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
+    let prompt = if shell == 0 { paint("2", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
     let indent = if shell == 0 || crow > 0 {
         2
     } else if input.at < shell {
@@ -1098,7 +1123,7 @@ fn plain_line(line: &str) -> String {
 /// has streamed and the key that stops it (a narrow screen gives up the key, then the count). Under it a running
 /// command with its own clock and the last lines it has written. *now* (seconds on any clock) moves the light.
 pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
-    let p = &meter::DARK;
+    let p = crate::theme::current();
     let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
     let mut line = colour(" ● ", &meter::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0));
     let mut parts = vec![crate::render::duration(d.elapsed)];
@@ -1119,7 +1144,7 @@ pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
     if !doing.ends_with('…') {
         doing.push('…');
     }
-    let light = meter::shimmer(doing.chars().count(), now, p, true);
+    let light = meter::shimmer(doing.chars().count(), now, p, meter::is_dark(p));
     line += &meter::paint(&doing.chars().zip(light).map(|(c, fg)| meter::Cell::fg(c, fg)).collect::<Vec<_>>());
     line += &paint("2", &tail);
     let mut rows = vec![line];
@@ -1299,20 +1324,20 @@ const MARK: [&str; 6] = ["   ⢰⠋⢳", "   ⢸ ⡼", "   ⣼⠞⠁", "⣠⠴�
 const ALONG: [&str; 6] = ["   eca", "   g 7", "   i55", "123wwxyzz", " tvv", " ro"];
 pub const MARK_WIDTH: usize = 9;
 const SCALE: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
-/// The dark palette's s1..s8 (style.py); the light one is not ported.
-const SPECTRUM: [u32; 8] = [0xFFC42E, 0xFF8A2A, 0xFF4A4A, 0xFF4D8D, 0xD43DD0, 0x7A4DFF, 0x3A78FF, 0x22C3F3];
-const DIM: (u8, u8, u8) = (0x9C, 0x9C, 0xA1);
 pub const SLOGAN: &str = "Give the model a freehand!";
 
 /// The colour at *t* (0..1) along the spectrum, its stops spread evenly (meter.ramp).
 fn ramp(t: f64) -> (u8, u8, u8) {
-    let t = t.clamp(0.0, 1.0) * (SPECTRUM.len() - 1) as f64;
-    let i = (t as usize).min(SPECTRUM.len() - 2);
+    let colors = &crate::theme::current().spectrum;
+    let t = t.clamp(0.0, 1.0) * (colors.len() - 1) as f64;
+    let i = (t as usize).min(colors.len() - 2);
     let f = t - i as f64;
-    let part = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f64;
-    let mix =
-        |shift| (part(SPECTRUM[i], shift) + (part(SPECTRUM[i + 1], shift) - part(SPECTRUM[i], shift)) * f).round();
-    (mix(16) as u8, mix(8) as u8, mix(0) as u8)
+    let part = |c: &str, j| u8::from_str_radix(&c[j..j + 2], 16).unwrap() as f64;
+    let mix = |j| {
+        let a = part(colors[i], j);
+        (a + (part(colors[i + 1], j) - a) * f).round() as u8
+    };
+    (mix(1), mix(3), mix(5))
 }
 
 fn rgb(code: &str, (r, g, b): (u8, u8, u8), text: &str) -> String {
@@ -1336,7 +1361,7 @@ fn mark_row(i: usize) -> String {
 /// beside it. A terminal too narrow for the drawing gets the same text alone.
 pub fn banner_rows(version: &str, lines: &[String], width: usize) -> Vec<String> {
     let head = paint("1", "Freehand") + &paint("2", &format!("  v{version}"));
-    let mut beside = vec![String::new(), head, rgb("3;", DIM, SLOGAN), String::new()];
+    let mut beside = vec![String::new(), head, paint("3;2", SLOGAN), String::new()];
     beside.extend(lines.iter().map(|l| paint("2", l)));
     if width < MARK_WIDTH + 24 {
         return beside[1..].iter().map(|row| format!("  {row}")).collect();
@@ -1495,12 +1520,7 @@ impl Screen {
 
     /// The next key, or None when *wait* passed first.
     pub fn key(&self, wait: Option<Duration>) -> io::Result<Option<Key>> {
-        if let Some(w) = wait {
-            if !event::poll(w)? {
-                return Ok(None);
-            }
-        }
-        Ok(key_of(&event::read()?))
+        appearance::key(wait)
     }
 }
 
@@ -1790,12 +1810,7 @@ impl FullScreen {
 
     /// The next key, or None when *wait* passed first.
     pub fn key(&self, wait: Option<Duration>) -> io::Result<Option<Key>> {
-        if let Some(w) = wait {
-            if !event::poll(w)? {
-                return Ok(None);
-            }
-        }
-        Ok(key_of(&event::read()?))
+        appearance::key(wait)
     }
 }
 

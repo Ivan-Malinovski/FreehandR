@@ -106,6 +106,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
+| Terminal palettes, OSC 11 background detection, saved context bar, grouped /help and /skills, Vim input | [theme](src/theme.rs), [appearance](src/tui/appearance.rs), [normal mode](src/tui/vim.rs) |
 | Project file and folder completion, dragged or typed image paths, Ctrl-V image paste, long paste placeholders, shared per-folder history, private shell commands (`!!`) | ported |
 | Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
@@ -116,7 +117,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| The rest of the full-screen TUI: the light theme and the `context_bar` setting | `tui.py`, `inputs.py`, `style.py`, `terminal_theme.py`, `ui.py` | the full screen is drawn in the dark palette with the wide bar |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
@@ -140,6 +140,9 @@ types the same keys into both and compares the screens. Its docstring says how t
    An interruption saves the streamed part of a reply under the session lock. The desktop window also returns
    undelivered messages to the draft on Stop. After a normal reply, remaining messages start the next turn.
    Branches keep a local copy of regular command output files so replay survives moving the original to trash.
+   /theme auto queries the terminal on entry, resize and explicit refresh. The port does not subscribe to
+   mode 2031 appearance notifications. Vim input supports normal and insert modes, counts, named registers,
+   word and line operations and undo. It does not emulate every prompt_toolkit binding.
    The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
    A command prefixed with !! stays local. A panic in the program
    is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.
@@ -157,7 +160,7 @@ types the same keys into both and compares the screens. Its docstring says how t
    waiting to be sent.
 6. The theme of a headless run's activity line comes from the `theme` setting, or for `auto` from `COLORFGBG`;
    Python first asks the terminal for its background (OSC 11) when stdin and stdout are terminals. Its other lines
-   are faint or in plain ANSI colours (`render::sgr`), where Python uses the theme's colours. Python also leaves a
+   use the palette for styled blocks and ANSI for simple status lines. Python also leaves a
    blank line before the status line that ends a headless run (`Renderer.gap`), also when stderr is not a
    terminal; this port does not.
 7. A bash call that a stop cuts off (or a turn that breaks off) is over: the next turn's activity line says what

@@ -52,17 +52,35 @@ pub struct Palette {
     pub text: &'static str,
     pub dim: &'static str,
     pub rule: &'static str,
+    pub ok: &'static str,
+    pub err: &'static str,
+    pub warn: &'static str,
+    pub code: &'static str,
+    pub add_bg: &'static str,
+    pub del_bg: &'static str,
+    pub add: &'static str,
+    pub del: &'static str,
+    pub band: &'static str,
     pub shell: &'static str,
     /// The logo's ribbon, s1..s8, from its left tip to its right one.
     pub spectrum: [&'static str; 8],
 }
 
-/// The dark theme's palette, which the full screen always uses (it does not ask the terminal for its colours).
+/// The dark theme's palette.
 pub const DARK: Palette = Palette {
     accent: "#A48BFF",
     text: "#F5F5F2",
     dim: "#9C9CA1",
     rule: "#55555C",
+    ok: "#5CC98B",
+    err: "#FF6B6B",
+    warn: "#F2B84B",
+    code: "#8FB6FF",
+    add_bg: "#14361F",
+    del_bg: "#451A20",
+    add: "#7EE2A8",
+    del: "#FFA8B4",
+    band: "#26262B",
     shell: "#FF4D8D",
     spectrum: ["#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3"],
 };
@@ -74,13 +92,21 @@ pub const LIGHT: Palette = Palette {
     text: "#0B0B0C",
     dim: "#66666B",
     rule: "#B4B4AE",
+    ok: "#1A7F37",
+    err: "#CF222E",
+    warn: "#8F5F00",
+    code: "#2A5FD1",
+    add_bg: "#DCF3E0",
+    del_bg: "#FBE2E0",
+    add: "#1A7F37",
+    del: "#CF222E",
+    band: "#E9E9E4",
     shell: "#D92A5E",
     spectrum: ["#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6"],
 };
 
 /// The palette for the theme *setting* (Python's `style.detect`): dark or light as named, else (`auto`, or none) by
-/// the terminal's background as COLORFGBG gives it, dark when it does not. Python first asks the terminal itself
-/// (OSC 11); this port does not.
+/// COLORFGBG, defaulting to dark. The terminal can override this fallback with its OSC 11 response.
 pub fn palette(setting: Option<&str>, colorfgbg: Option<&str>) -> &'static Palette {
     match setting {
         Some("dark") => &DARK,

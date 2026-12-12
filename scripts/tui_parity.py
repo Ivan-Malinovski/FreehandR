@@ -132,6 +132,24 @@ SCENARIOS: dict[str, dict] = {
         ("type","/model exampel"), ("key","Enter"), ("wait","Did you mean one"), ("shot","typo"),
         ("key","Escape"), ("key","C-d"), ("exit","exit"),
     ]),
+    "vim": dict(size=(100, 28),key=True, replies=[],steps=[
+        ("wait", "Ask anything"), ("type", "/vim"), ("key","Enter"), ("wait", "Vim keys in the input"),
+        ("type","hello world"), ("key","Escape"), ("wait", "NORMAL"), ("shot","normal"),
+        ("type","0xx"), ("wait","llo world"), ("shot","delete"), ("type","A!"), ("shot","append"),
+        ("key","Escape"), ("wait","NORMAL"), ("type","0d$"), ("type","i/vim"), ("key","Enter"),
+        ("wait","The usual keys"), ("shot","exit-mode"), ("key","C-d"), ("exit","exit"),
+    ]),
+    "theme": dict(size=(100, 35), key=True, settings={"context_bar": "line"}, replies=[], steps=[
+        ("wait", "Ask anything"), ("type", "/theme"), ("key", "Enter"), ("wait", "follow terminal appearance"),
+        ("shot", "choices"), ("key", "Down", "Enter"), ("wait", "Theme: light"), ("shot", "light"),
+        ("type", "/theme dark"), ("key", "Enter"), ("wait", "Theme: dark"), ("shot", "dark"),
+        ("type", "/skills"), ("key", "Enter"), ("wait", "No skills"), ("shot", "skills"),
+        ("key", "C-d"), ("exit", "exit"),
+    ]),
+    "help": dict(size=(116, 57), key=True, replies=[], steps=[
+        ("wait", "Ask anything"), ("type", "/help"), ("key", "Enter"), ("wait", "these keys"),
+        ("shot", "wide"), ("resize", 66, 38), ("shot", "narrow"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     "menus": dict(size=(100, 30), key=True, replies=[], steps=[
         ("wait", r"Ask anything"),
         ("type", "/"), ("shot", "commands"), ("key", "BSpace"),

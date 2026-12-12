@@ -133,3 +133,90 @@ impl Renderer {
         });
     }
 }
+
+impl Renderer {
+    /// Rebuild the two-column command list and the keyboard columns when the terminal changes width.
+    pub fn help(&mut self, commands: &'static [(&'static str, &'static str)]) {
+        let mut entries = vec![];
+        for &(cmd, about) in commands {
+            let title = match cmd {
+                "/diff" => Some("Conversation"),
+                "/new" => Some("Session"),
+                "/model" => Some("Model"),
+                "/login" => Some("Setup"),
+                _ => None,
+            };
+            if let Some(title) = title {
+                if !entries.is_empty() {
+                    entries.push((String::new(), String::new()));
+                }
+                entries.push((title.to_string(), String::new()));
+            }
+            entries.push((format!("  {cmd}"), about.to_string()));
+        }
+        self.directory(entries, true);
+    }
+
+    pub fn skills(&mut self, cwd: &Path, trusted: bool) {
+        let found = session::skills(cwd, trusted);
+        if found.is_empty() {
+            self.info("No skills: `freehand skills` says where they go.", "dim");
+            return;
+        }
+        self.directory(found.into_iter().map(|s| (clean(&s.name), clean(&s.description))).collect(), false);
+    }
+
+    fn directory(&mut self, entries: Vec<(String, String)>, keys: bool) {
+        self.close_line();
+        self.in_reply = false;
+        self.printed = true;
+        let lead = self.lead();
+        let widest = entries.iter().map(|(k, _)| rich::cell_len(k)).max().unwrap_or(0);
+        self.layout(false, move |width, _| {
+            let room = width.saturating_sub(rich::line_len(&lead)).max(1);
+            let col = widest.min(room.saturating_sub(4));
+            let mut lines = vec![];
+            for (name, about) in &entries {
+                if keys && about.is_empty() {
+                    let mut row = lead.clone();
+                    row.push(seg(name, "title"));
+                    lines.push(rich::truncate(row, width));
+                    continue;
+                }
+                let label = tui::fit(name, col);
+                let descriptions = rich::wrap_tabs(&[seg(about, "dim")], room.saturating_sub(col + 2).max(1), 8);
+                for (i, line) in descriptions.into_iter().enumerate() {
+                    let mut row = lead.clone();
+                    let key = if i == 0 { label.as_str() } else { "" };
+                    row.push(seg(key, "accent"));
+                    row.push(seg(" ".repeat((col + 2).saturating_sub(rich::cell_len(key))), ""));
+                    row.extend(line);
+                    lines.push(rich::truncate(row, width));
+                }
+            }
+            if keys {
+                lines.push(lead.clone());
+                let mut heading = lead.clone();
+                heading.push(seg("Keys", "title"));
+                lines.push(rich::truncate(heading, width));
+                let mut all = tui::SHORTCUTS.to_vec();
+                all.extend([("\\ enter", "new line"), ("?", "these keys")]);
+                let kw = all.iter().map(|(k, _)| rich::cell_len(k)).max().unwrap_or(0);
+                let ww = all.iter().map(|(_, w)| rich::cell_len(w)).max().unwrap_or(0);
+                let cols = (width.saturating_sub(2) / (kw + ww + 4)).clamp(1, 3);
+                let rows = all.len().div_ceil(cols);
+                for r in 0..rows {
+                    let mut row = lead.clone();
+                    for c in 0..cols {
+                        let Some(&(key, what)) = all.get(c * rows + r) else { break };
+                        row.push(seg("  ", ""));
+                        row.push(seg(format!("{key:<kw$}"), "accent"));
+                        row.push(seg(format!("  {what:<ww$}"), "dim"));
+                    }
+                    lines.push(rich::truncate(row, width));
+                }
+            }
+            lines
+        });
+    }
+}

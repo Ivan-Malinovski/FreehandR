@@ -265,25 +265,6 @@ fn shaded(style: &str) -> bool {
     style.split(' ').any(|name| name == "band")
 }
 
-/// The terminal code of a style of the theme, until the Python themes are ported.
-fn sgr(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "rule" | "dim" => "2",
-        "italic" | "markdown.em" => "3",
-        "bold" | "markdown.strong" | "markdown.h1" | "markdown.h2" | "markdown.h3" => "1",
-        "diff.hunk" => "36",
-        "diff.add" => "32;48;5;22",
-        "diff.del" => "31;48;5;52",
-        "err" => "31",
-        "ok" => "32",
-        "warn" => "33",
-        "accent.bold" => "1;36",
-        "markdown.code" => "36",
-        "band" => "48;5;236",
-        _ => return None,
-    })
-}
-
 /// *body* laid out beside *mark* (before its first line) and *rest* (before the others; spaces by default), as the
 /// Python `gutter` does: no spaces at the ends of lines and no blank lines above or below. The body is laid out for
 /// the width that is left.
@@ -649,7 +630,8 @@ impl Renderer {
     pub fn stderr(theme: Option<&str>) -> Self {
         let mut r = Renderer::new(Box::new(std::io::stderr()), is_tty(2));
         let env = |k: &str| std::env::var(k).ok();
-        let palette = crate::meter::palette(theme, env("COLORFGBG").as_deref());
+        crate::theme::select(theme.unwrap_or("auto"));
+        let palette = crate::theme::current();
         let paint = paint_spinner(palette, rich::color_system(env));
         r.spinner = Spinner::new(Box::new(std::io::stderr()), is_tty(2), paint);
         r
@@ -686,8 +668,11 @@ impl Renderer {
     fn draw(line: &[Seg], color: bool) -> String {
         line.iter()
             .map(|s| {
-                let codes: Vec<&str> = s.style.split(' ').filter_map(sgr).collect();
-                if codes.is_empty() || !color {
+                if !color {
+                    return s.text.clone();
+                }
+                let codes: Vec<_> = s.style.split(' ').filter_map(crate::theme::sgr).collect();
+                if codes.is_empty() {
                     s.text.clone()
                 } else {
                     format!("\x1b[{}m{}\x1b[0m", codes.join(";"), s.text)

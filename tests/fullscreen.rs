@@ -1034,3 +1034,52 @@ fn a_reply_interrupted_in_mid_sentence_is_saved_once_for_the_next_turn() {
     assert_eq!(said.len(), 1);
     assert_eq!(said[0]["content"][0], json!({"type":"output_text", "text":"This is halfway done."}));
 }
+
+#[test]
+fn the_theme_changes_existing_lines_and_background_replies_do_not_go_into_the_input() {
+    let fake = serve(vec![responses_text("got it")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    let before = p.raw().len();
+    p.send("/theme light\r");
+    p.wait_input("Theme: light", "Ask anything");
+    assert!(p.raw()[before..].contains("\x1b[3;38;2;102;102;107mGive the model"));
+    let path = p.freehand_home.join("config.json");
+    assert_eq!(freehand::util::read_json(&path).unwrap()["theme"], "light");
+    p.send("/theme\r");
+    p.wait_for("follow terminal appearance", 1);
+    p.send("\x1b[A\x1b[A\r");
+    p.wait_input("Theme: auto", "Ask anything");
+    assert!(p.raw().contains("\x1b]11;?\x1b\\"));
+    let mark = p.raw().len();
+    p.send("one \x1b]11;rgb:ffff/ffff/ffff\x1b\\two");
+    p.wait_for("› one two", 1);
+    assert!(p.raw()[mark..].contains("\x1b[3;38;2;102;102;107mGive the model"));
+    p.send("\x1b]11;rgb:00/00/00\x07 three\r");
+    p.wait_for("Worked for", 1);
+    assert_eq!(freehand::util::read_json(&path).unwrap()["theme"], "auto");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(last_user_text(&requests[0]).ends_with("one two three"));
+}
+
+#[test]
+fn vim_mode_edits_before_submitting_and_the_choice_is_saved() {
+    let fake = serve(vec![responses_text("done")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    p.send("/vim\r");
+    p.wait_input("Vim keys in the input", "Ask anything");
+    let path = p.freehand_home.join("config.json");
+    assert_eq!(freehand::util::read_json(&path).unwrap()["editor_mode"], "vim");
+    p.send("hello world\x1b");
+    p.wait_for("NORMAL", 1);
+    p.send("0xxA!\r");
+    p.wait_input("Worked for", "Ask anything");
+    p.send("/vim off\r");
+    p.wait_for("The usual keys", 1);
+    assert_eq!(freehand::util::read_json(&path).unwrap()["editor_mode"], "emacs");
+    let calls = fake.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(last_user_text(&calls[0]).ends_with("llo world!"));
+}
