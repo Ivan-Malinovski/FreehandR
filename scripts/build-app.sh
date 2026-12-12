@@ -62,6 +62,7 @@ cp "$icon_cache" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.freehand"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$ROOT/assets/licenses/latex-rust.txt" "$APP/Contents/Resources/latex-rust.txt"
+cp "$ROOT/assets/licenses/syntax.txt" "$APP/Contents/Resources/syntax.txt"
 
 fh_say "Signing ($([[ "$identity" == "-" ]] && echo ad-hoc || echo "Developer ID"))"
 if [[ "$identity" == "-" ]]; then

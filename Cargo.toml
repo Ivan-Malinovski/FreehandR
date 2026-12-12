@@ -49,6 +49,7 @@ egui_extras = { version = "0.38", optional = true, default-features = false, fea
 latex-rust = { version = "2.1.1", optional = true }
 image = { version = "0.25.10", optional = true, default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 rfd = { version = "0.18", optional = true }
 
 tempfile = "3.10"

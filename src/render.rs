@@ -817,12 +817,10 @@ impl Renderer {
             self.in_reply = true;
             vec![seg(BRANCH, "rule")]
         };
-        let text = clean(text);
+        let document = markdown::parse(&clean(text), self.color.is_some());
         let marked = self.log.is_some();
         let (mark, rest) = leads(mark, Some(rest), marked);
-        self.layout(false, move |width, _| {
-            gutter(width, &mark, Some(&rest), |w| markdown::render_for(&text, w, marked))
-        });
+        self.layout(false, move |width, _| gutter(width, &mark, Some(&rest), |w| document.render(w, marked)));
         if let (Some(log), Some(first)) = (&self.log, before) {
             self.attempt.push(first..log.mark());
         }

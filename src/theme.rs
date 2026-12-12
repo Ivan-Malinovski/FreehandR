@@ -96,6 +96,11 @@ pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
         "ok" => fg(p.ok),
         "warn" => fg(p.warn),
         "code" | "markdown.code" => fg(p.code),
+        "syntax.str" => fg(p.string),
+        "syntax.num" => fg(p.number),
+        "syntax.add" => fg(p.add),
+        "syntax.del" => fg(p.del),
+        "markdown.s" => "9".into(),
         _ => return None,
     })
 }
@@ -103,6 +108,11 @@ pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn markdown_strikes_deleted_text() {
+        assert_eq!(sgr_for("markdown.s", ColorSystem::TrueColor).as_deref(), Some("9"));
+    }
+
     #[test]
     fn parse_terminal_background() {
         assert_eq!(background("rgb:0/FF/000"), Some(true));

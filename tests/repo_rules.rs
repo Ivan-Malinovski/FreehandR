@@ -66,3 +66,14 @@ fn version_flag_prints_the_package_version() {
     let printed = String::from_utf8(out.stdout).unwrap();
     assert_eq!(printed.trim(), format!("freehand {}", env!("CARGO_PKG_VERSION")));
 }
+
+#[test]
+fn syntax_notices_cover_the_bundled_grammars() {
+    let notices = include_str!("../assets/licenses/syntax.txt");
+    for item in two_face::acknowledgement::listing().for_syntaxes() {
+        if item.needs_acknowledgement() {
+            let text = item.text.trim_end().lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+            assert!(notices.contains(&text), "missing notice for {}", item.rel_path.display());
+        }
+    }
+}

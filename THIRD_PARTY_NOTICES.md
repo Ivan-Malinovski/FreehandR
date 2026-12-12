@@ -11,6 +11,9 @@ Corporation. The [license](LICENSE) is included with both applications. The Rust
 Rust service and omits the upstream release and update channels.
 The native app embeds STIX Two Math through `latex-rust`. Its [notices](assets/licenses/latex-rust.txt) are also
 included in the macOS bundle.
+The terminal uses [syntect](https://github.com/trishume/syntect) and syntax definitions from
+[two-face](https://codeberg.org/CosmicHarper/two-face). Both macOS applications include their
+[notices](assets/licenses/syntax.txt).
 The remaining paths refer to the Python Freehand (`Upstream` branch). Rust crates are governed by their own licenses (`Cargo.lock` lists them).
 
 ---

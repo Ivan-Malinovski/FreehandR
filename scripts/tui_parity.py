@@ -84,6 +84,15 @@ SCENARIOS: dict[str, dict] = {
         ("wait", "line 14"), ("shot", "bottom"), ("key", *(["Up"] * 13)), ("shot", "top"),
         ("key", "C-c", "C-d"), ("exit", "exit"),
     ]),
+    "code": dict(size=(74, 34), key=True, replies=[[say(
+        "**Python** and `Rust` ~~old~~\n\n```python\ndef join(name):\n    return 'hello ' + name  # greeting\n```\n\n"
+        "```rust\nfn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n```\n\n"
+        "```diff\n-old line\n+new line\n```"
+    )]], steps=[
+        ("wait", r"Ask anything"), ("type", "sample"), ("key", "Enter"),
+        ("wait", r"Worked for"), ("shot", "dark"), ("type", "/theme light"), ("key", "Enter"),
+        ("wait", r"light"), ("shot", "light"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     "markdown": dict(size=(70, 33), key=True, replies=[[say(
         "## Changes\n\nCheck the command 执行完成后，请检查所有文件的内容（包括子文件夹），然后保存。\n\n"
         "| Folder | Status message | Size |\n|:---|:---:|---:|\n"

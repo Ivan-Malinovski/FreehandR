@@ -3,6 +3,8 @@
 //! "-" and "1.", tables sit in full boxes and a rule is "---". pulldown-cmark parses it, with the two extensions
 //! rich turns on in markdown-it: tables and strikethrough.
 
+mod syntax;
+
 use crate::rich::{self, seg, under, Line, Seg};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::iter::Peekable;
@@ -13,8 +15,8 @@ enum Block {
     /// A paragraph or a heading: its text, wrapped to the width.
     Text(Vec<Seg>),
     Code {
-        lang: String,
-        code: String,
+        runs: Line,
+        tab_size: usize,
     },
     Quote {
         style: String,
@@ -66,6 +68,7 @@ fn is_inline(ev: &Event) -> bool {
 
 struct Reader<'a> {
     events: Peekable<Parser<'a>>,
+    color: bool,
     /// rich's style stack: the styles entered so far, outermost first.
     styles: Vec<String>,
 }
@@ -110,7 +113,14 @@ impl Reader<'_> {
                             CodeBlockKind::Fenced(info) => info.trim().split(' ').next().unwrap_or("").to_string(),
                             CodeBlockKind::Indented => String::new(),
                         };
-                        out.push(Block::Code { lang, code: self.code() });
+                        let code = self.code();
+                        let code = code.trim_end();
+                        if matches!(lang.as_str(), "" | "text" | "default" | "plaintext") {
+                            out.push(Block::Code { runs: vec![seg(code, "markdown.code")], tab_size: 8 });
+                        } else {
+                            let runs = if self.color { syntax::highlight(&lang, code) } else { None };
+                            out.push(Block::Code { runs: runs.unwrap_or_else(|| vec![seg(code, "")]), tab_size: 4 });
+                        }
                     }
                     Tag::List(start) => out.push(Block::List { start, items: self.items() }),
                     Tag::Table(aligns) => out.push(self.table(&aligns)),
@@ -254,22 +264,31 @@ impl Reader<'_> {
 /// *text* as Markdown, in lines at most *width* cells wide: rich's blocks with a blank line between them (none
 /// after a rule), and without padding at the ends of lines.
 pub fn render(text: &str, width: usize) -> Vec<Line> {
-    render_for(text, width, false)
+    parse(text, true).render(width, false)
 }
 
-pub(crate) fn render_for(text: &str, width: usize, marked: bool) -> Vec<Line> {
+/// Parse and highlight before locking the screen log. Resizing only needs to repeat the layout.
+pub(crate) struct Document(Vec<Block>);
+
+pub(crate) fn parse(text: &str, color: bool) -> Document {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let mut reader = Reader { events: Parser::new_ext(text, opts).peekable(), styles: vec![] };
-    let mut out = vec![];
-    let mut new_line = false;
-    for b in reader.blocks() {
-        if new_line {
-            out.push(vec![]);
+    let mut reader = Reader { events: Parser::new_ext(text, opts).peekable(), color, styles: vec![] };
+    Document(reader.blocks())
+}
+
+impl Document {
+    pub(crate) fn render(&self, width: usize, marked: bool) -> Vec<Line> {
+        let mut out = vec![];
+        let mut new_line = false;
+        for b in &self.0 {
+            if new_line {
+                out.push(vec![]);
+            }
+            out.extend(block(b, width, marked));
+            new_line = !matches!(b, Block::Rule(_));
         }
-        out.extend(block(&b, width, marked));
-        new_line = !matches!(b, Block::Rule(_));
+        out
     }
-    out
 }
 
 /// The blocks inside a quote or a list item: one after another, without blank lines (rich's `Renderables`).
@@ -291,7 +310,7 @@ fn block(b: &Block, width: usize, marked: bool) -> Vec<Line> {
     let width = width.max(1);
     match b {
         Block::Text(text) => rich::wrap_for(text, width, 8, marked),
-        Block::Code { lang, code } => code_block(lang, code, width, marked),
+        Block::Code { runs, tab_size } => rich::wrap_for(runs, width, *tab_size, marked),
         Block::Quote { style, blocks } => stack(blocks, width.saturating_sub(4), marked)
             .into_iter()
             .map(|l| prefixed(seg("\u{258c} ", style.clone()), styled(l, style)))
@@ -301,16 +320,6 @@ fn block(b: &Block, width: usize, marked: bool) -> Vec<Line> {
         Block::Table { head, rows } => table(head, rows, width),
         Block::Html => vec![],
     }
-}
-
-/// The Freehand's `_CodeBlock`: plain text when there is no language, else rich's `Syntax` with word wrap (each
-/// line wrapped on its own, tabs every 4 columns).
-fn code_block(lang: &str, code: &str, width: usize, marked: bool) -> Vec<Line> {
-    let code = code.trim_end();
-    if matches!(lang, "" | "text" | "default" | "plaintext") {
-        return rich::wrap_for(&[seg(code, "markdown.code")], width, 8, marked);
-    }
-    code.split('\n').flat_map(|l| rich::wrap_for(&[seg(l, "")], width, 4, marked)).collect()
 }
 
 /// The Freehand's `_ListItem`: "- " before a bullet item, "N." left-aligned in the width of the list's last
@@ -450,6 +459,35 @@ mod tests {
     #[test]
     fn links_show_their_address() {
         assert_eq!(plain("see [the docs](https://x.dev)", 60), ["see the docs (https://x.dev)"]);
+    }
+
+    #[test]
+    fn fenced_code_follows_the_upstream_syntax_roles_without_changing_the_source() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../tests/data/syntax.json")).unwrap();
+        let mut differences = vec![];
+        for case in cases {
+            let source = case["source"].as_str().unwrap();
+            let lines = render(source, 150);
+            let output = lines.iter().map(|line| rich::plain(line)).collect::<Vec<_>>().join("\n");
+            assert_eq!(output, source.split_once('\n').unwrap().1.strip_suffix("\n```").unwrap());
+            let mut runs: Vec<(String, String)> = vec![];
+            for part in lines.into_iter().flatten() {
+                let text: String = part.text.split_whitespace().collect();
+                if text.is_empty() {
+                    continue;
+                }
+                let role = part.style.replace("markdown.code", "code");
+                if let Some((previous, _)) = runs.last_mut().filter(|(_, r)| r == &role) {
+                    previous.push_str(&text);
+                } else {
+                    runs.push((text, role));
+                }
+            }
+            if serde_json::json!(runs) != case["runs"] {
+                differences.push(format!("{}: {runs:?}", case["language"]));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
 
     #[test]

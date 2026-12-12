@@ -53,6 +53,10 @@
       {
         "from": "../assets/licenses/latex-rust.txt",
         "to": "latex-rust.txt"
+      },
+      {
+        "from": "../assets/licenses/syntax.txt",
+        "to": "syntax.txt"
       }
     ],
     "mac": {
