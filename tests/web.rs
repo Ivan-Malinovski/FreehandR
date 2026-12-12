@@ -345,6 +345,31 @@ fn a_private_background_service_is_reused_replaced_and_exits_when_idle() {
 }
 
 #[test]
+fn closing_the_last_event_stream_allows_a_short_idle_service_to_exit() {
+    let (tmp, cwd, home, mut command) = sandbox();
+    command.args(["--daemon"]).env("FREEHAND_WEB_IDLE_S", "2").env("FREEHAND_WEB_BUILD", "events");
+    let proc = command.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+    let address = home.join("web.json");
+    until(|| address.exists());
+    let details = util::read_json(&address).unwrap();
+    let (base, token) = details["url"].as_str().unwrap().split_once("/?token=").unwrap();
+    let client = ureq::AgentBuilder::new().try_proxy_from_env(false).timeout(Duration::from_secs(8)).build();
+    let a = App { _tmp: tmp, cwd, home, token: token.into(), base: base.into(), proc, client };
+    let sid = a.create();
+    let response = answer(a.req(&format!("/api/sessions/{sid}/events")).call());
+    assert_eq!(response.status(), 200);
+    let mut stream = BufReader::new(response.into_reader());
+    let mut event = String::new();
+    while !event.contains("data: ") {
+        assert!(stream.read_line(&mut event).unwrap() > 0);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(address.exists(), "an open event stream must keep the service alive");
+    drop(stream);
+    until(|| !address.exists());
+}
+
+#[test]
 fn partial_headers_and_body_can_arrive_on_separate_reads() {
     let a = App::start(None);
     let host = a.base.strip_prefix("http://").unwrap();

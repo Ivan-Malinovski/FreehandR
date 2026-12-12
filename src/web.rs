@@ -81,6 +81,7 @@ struct Hub {
     closing: AtomicBool,
     connections: AtomicUsize,
     last: Mutex<Instant>,
+    idle: f64,
 }
 
 impl Hub {
@@ -102,6 +103,11 @@ impl Hub {
             closing: false.into(),
             connections: 0.into(),
             last: Mutex::new(Instant::now()),
+            idle: std::env::var("FREEHAND_WEB_IDLE_S")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.)
+                .unwrap_or(600.),
         })
     }
     fn address(&self) -> String {
@@ -135,7 +141,10 @@ impl Hub {
                 .or_else(|| req.query["after"].as_str())
                 .and_then(|s| s.parse().ok());
             let session = self.controller(sid)?;
-            let _ = session.events(sock, after, &self.closing);
+            // A closed page is detected by a failed write, sometimes only on the second ping.
+            // Don't let a disconnected listener outlive a short idle interval.
+            let seconds = if self.build.is_empty() { 15. } else { (self.idle / 4.).clamp(0.5, 15.) };
+            let _ = session.events(sock, after, &self.closing, Duration::from_secs_f64(seconds));
             return Ok(None);
         }
         self.get(&parts, &req.query).map(Some)
@@ -153,11 +162,7 @@ impl Hub {
     }
     fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         listener.set_nonblocking(true)?;
-        let idle = std::env::var("FREEHAND_WEB_IDLE_S")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|s| s.is_finite() && *s >= 0.)
-            .unwrap_or(600.);
+        let idle = self.idle;
         let mut sweep = Instant::now();
         let mut fail = None;
         while !STOP.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire) {

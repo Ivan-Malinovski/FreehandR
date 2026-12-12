@@ -330,7 +330,13 @@ impl Conversation {
         }
     }
 
-    pub fn events(&self, mut out: &TcpStream, after: Option<u64>, closing: &AtomicBool) -> io::Result<()> {
+    pub fn events(
+        &self,
+        mut out: &TcpStream,
+        after: Option<u64>,
+        closing: &AtomicBool,
+        interval: Duration,
+    ) -> io::Result<()> {
         struct Watching<'a>(&'a AtomicUsize);
         impl Drop for Watching<'_> {
             fn drop(&mut self) {
@@ -356,7 +362,7 @@ impl Conversation {
             Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         )?;
         while !closing.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
-            if pending.is_empty() && heartbeat.elapsed() >= Duration::from_secs(15) {
+            if pending.is_empty() && heartbeat.elapsed() >= interval {
                 out.write_all(b": ping\n\n")?;
                 heartbeat = Instant::now();
             }
