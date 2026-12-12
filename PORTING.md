@@ -44,31 +44,41 @@ This matters for three reasons:
    each request and compares.
 3. A person can switch between the Python and the Rust program on one session.
 
-What was checked by hand against the Python code on the `Upstream` branch (2026-12-07):
+## Reproducing the compatibility checks
 
-| Check | Result |
-| --- | --- |
-| Python `json.dumps` again on the files of a Rust session | same bytes for `transcript.json`, `meta.json`, `session.json`, `config.json` |
-| `transcript_sha` in a Rust `meta.json` | equals the SHA-256 of `transcript.json` |
-| Python `session.info`, `all_sessions`, `Agent.start` on a Rust session | title, turn count and items read correctly |
-| `freehand sessions export` (Rust) and `session.export_markdown` (Python) | identical Markdown |
-| `freehand trace --verify`, Python and Rust, on a Rust session | 2 of 2 requests rebuild exactly as sent |
-| `tool_specs("root")` and `DEFAULT_CONFIG` | equal to Python (run `cargo run -q --example dump_specs`, see AGENTS.md) |
+Build the Rust binary with `cargo build --locked --release`. Set `FREEHAND_PY` to the absolute path of the
+upstream checkout at the commit above. Install the upstream test dependencies in its `.venv`. From the Rust
+checkout, run the following commands.
 
-`scripts/parity.sh` repeats the list, export and trace checks with both programs on a copy of a whole Freehand
-home, and names every session whose output differs.
+```sh
+cargo test --locked
+cargo test --locked --no-default-features
+cargo clippy --locked --all-targets -- -D warnings
+python3 -B -m unittest tests/test_parity.py
+"$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py
+"$FREEHAND_PY/.venv/bin/python" scripts/tui_parity.py
+scripts/parity.sh "$HOME/.freehand"
+```
 
-`scripts/tui_parity.py` does the same for the terminal: it runs both programs in tmux with a fake model server,
-types the same keys into both and compares the screens. Its docstring says how to run it.
+- [Session comparison](scripts/parity.sh) runs both programs on fresh copies of one snapshot at the same
+  path. It compares the entire session list, Markdown exports, trace verification output and exit statuses.
+  It needs Bash, rsync and Perl. The snapshot includes only regular files from `sessions/` and `trace/`,
+  excluding `auth.json` and `auth.lock`. Reports in the private directory printed at the end can contain
+  conversation data. Remove that directory after inspection. Matching reports can include matching failures,
+  for example when neither program can find a trace.
+- [Terminal comparison](scripts/tui_parity.py) sends the same keys to both programs in a private tmux server
+  with a fake model. It normalizes timestamps, identifiers, ports and versions and compares text, colors, the
+  cursor and terminal modes. [Renderer fixtures](scripts/renderer_cases.py) cover command headers, output
+  excerpts, summaries, retries, images, context edits and interrupted or redirected turns.
+- [Provider comparison](scripts/provider_parity.py) checks synthetic requests and transcript conversions
+  across model families, streaming options, reasoning efforts, tools and images without contacting a provider.
+- [Model-visible checks](AGENTS.md) compare `tool_specs("root")` and `DEFAULT_CONFIG` with
+  `cargo run --locked -q --example dump_specs`. Use `cmp src/prompt.md "$FREEHAND_PY/src/freehand/prompt.md"`
+  to check the base prompt. The MCP tests also examine the first request received by a local fake provider.
 
-`scripts/provider_parity.py` compares service requests and conversions between transcript formats using
-synthetic inputs. It covers streaming options, model families, reasoning efforts, tools and images.
-With `FREEHAND_PY` set to the upstream checkout and its dependencies installed, run
-`"$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py`. Neither program contacts a service.
-
-`scripts/renderer_cases.py` records the output of the upstream renderer for scripted events. Rust tests
-compare command headers, output excerpts, summaries, retries, image views and context edits, including
-an interrupted turn and a live session with redirected output.
+Earlier interoperability checks on 2026-12-07 confirmed that Python could list, start, export and verify a
+Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
+JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
 
 ## File map
 
@@ -79,7 +89,7 @@ an interrupted turn and a live session with redirected output.
 | `src/freehand/runtime/wsclient.py`, `providers.py` | [WebSocket transport](src/runtime/wsclient.rs), [connection and proxy](src/runtime/wsclient/connect.rs), [loopback tests](tests/steering.rs) |
 | `src/freehand/runtime/copilot.py`, `copilot_bridge.py` | [SDK transport](src/runtime/copilot.rs), [embedded adapter](assets/copilot_bridge.py), [desktop sign-in](src/gui/copilot.rs) |
 | `src/freehand/runtime/compaction.py` | [src/runtime/compaction.rs](src/runtime/compaction.rs) |
-| `src/freehand/runtime/auth.py` | [src/runtime/auth.rs](src/runtime/auth.rs) (ChatGPT sign-in, `auth.json`) |
+| `src/freehand/runtime/auth.py` | [sign-in and credentials](src/runtime/auth.rs), [Google ADC](src/runtime/auth/google.rs) |
 | `src/freehand/runtime/calltrace.py` | [src/runtime/calltrace.rs](src/runtime/calltrace.rs) |
 | `src/freehand/runtime/progress.py` | [src/runtime/progress.rs](src/runtime/progress.rs) |
 | `src/freehand/runtime/shellenv.py` | [src/runtime/shellenv.rs](src/runtime/shellenv.rs) |
@@ -91,14 +101,19 @@ an interrupted turn and a live session with redirected output.
 | `src/freehand/acp.py`, `acp_mcp.py`, `control.py` | [ACP](src/acp.rs), [frames](src/acp/wire.rs), [content and replay](src/acp/content.rs), [private connections](src/acp/broker.rs), [sessions](src/control.rs), [events](src/control/events.rs) |
 | `src/freehand/mcp.py` | [client and results](src/mcp.rs), [stdio and HTTP](src/mcp/transport.rs), [persistent proxy](src/mcp/proxy.rs), [commands](src/mcp/command.rs), [terminal](src/repl/mcp.rs) |
 | `src/freehand/suggestions.py`, `session.auto_title` | [isolated model calls](src/background.rs), [shared per-turn cache](src/background/suggestion.rs), [browser delivery](src/web/live/suggestions.rs) and [native suggestions](src/chat/suggestion.rs) |
-| `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
+| `src/freehand/session.py`, `connections.py` | [sessions and profiles](src/session.rs), [connection routes](src/web/workbench/connections.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
 | `src/freehand/integrations/harbor.py` | [Harbor host plugin](integrations/harbor.py), [Rust trial preparation](src/cli/harbor.rs) |
-| `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
+| `src/freehand/__main__.py`, `cli.py` | [entry point](src/main.rs), [commands](src/cli.rs), [maintenance](src/cli/maintenance.rs), [diagnostics](src/cli/check.rs) |
+| `src/freehand/stats.py`, `limits.py` | [local reports](src/cli/stats.rs), [plan limits](src/web/workbench/limits.rs) |
+| `src/freehand/meter.py` | [palette, context bar and animation](src/meter.rs) |
+| `src/freehand/workbench.py`, `gitflow.py` | [workbench](src/web/workbench.rs), [Git](src/web/workbench/git.rs), [worktree workflow](src/web/workbench/git/flow.rs), [project scripts](src/web/workbench/scripts.rs) |
+| `src/freehand/terminals.py`, `terminal_child.py` | [PTYs and shell processes](src/web/terminals.rs) |
+| `src/freehand/html_preview.py` | [isolated preview service](src/web/preview.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/tui.py` (the input between two rules, the footer, the `/` command menu, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), the alternate screen and input, [the scrollable log](src/tui/log.rs) and [navigation](src/tui/navigation.rs) |
-| `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
+| `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`) with the current palette |
 | `src/freehand/tui.py` (questions, editors, history) and sign-in | [src/tui/modal.rs](src/tui/modal.rs), [src/tui/drafts.rs](src/tui/drafts.rs), [src/repl/setup.rs](src/repl/setup.rs) |
 | `src/freehand/terminal_theme.py`, `style.py` | [terminal input](src/tui/reader.rs), [appearance notifications](src/tui/appearance.rs), [palettes](src/theme.rs) |
 | `src/freehand/inputs.py` | [src/inputs.rs](src/inputs.rs), [attachments](src/inputs/attachments.rs), [project history](src/inputs/history.rs), [shell](src/inputs/shell.rs) and [src/process.rs](src/process.rs) (bounded subprocesses) |
@@ -126,7 +141,9 @@ an interrupted turn and a live session with redirected output.
 | GitHub Copilot | [Setup and sign-in](docs/copilot.md). The optional official Python SDK runs out of process. The Rust loop owns Bash, cancellation, the editable history and call trace. |
 | Vertex AI and Vertex AI Claude | [Application Default Credentials](src/runtime/auth/google.rs) uses Google’s Rust SDK for refresh. `login vertex` and `login vertex-claude` save the project and route only. The existing Google sign-in stays outside Freehand. |
 | Headless mode `-p` and `--json` (schema 1) | The activity line and final status use the terminal palette on stderr. Auto checks OSC 11 once with terminal input and output. JSON and pipes skip the query. |
-| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
+| Full-screen terminal | The conversation reflows on resize. The input stays active during a turn. Enter queues a message, ↑ withdraws it and Esc or Ctrl-C stops the turn. On exit the terminal keeps the conversation. |
+| Live activity | Command preview, elapsed time, token counts, queue, context usage and the animated meter follow the current step. Ctrl+O expands command output. |
+| Navigation | `?` shows shortcuts, `/help` lists commands, `/model` or Alt-P opens the picker and `/resume` can search, switch folders, rename or trash sessions. |
 | ACP v1 (`freehand acp`) | Concurrent editor sessions over stdio, streaming and cancellation, load and replay, embedded context, images, private stdio and HTTP MCP brokers. Only names and the socket location persist. |
 | MCP add/list/remove, paginated tools and calls, media results, stdio and Streamable HTTP, opt-in persistent process | ported. The model is told only the server names and how to reach the CLI through Bash. |
 | Self-contained HTML session export, Markdown export | /export defaults to HTML, the CLI uses --html or an .html or .htm filename. Inline images are limited to 8 MB each. |
@@ -162,27 +179,25 @@ and recovery behavior. The local build has no Microsoft release feed, automatic 
 A busy older service keeps its turns and terminals until idle. If shutdown is refused, a second service
 will not start.
 
+## Terminal behavior
+
+The terminal uses crossterm and terminput. The shared `mouse` setting controls wheel scrolling and drag-to-copy.
+`/mouse off` restores terminal selection. Page Up, Page Down, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
+The `@` menu respects Git ignores. `/status`, `/usage`, `/copy` and `/diff` work while a turn runs. A local
+shell command shows live output and Esc or Ctrl-C stops just that command. Prefix it with `!!` to keep it local.
+
+`/theme auto` queries the terminal on entry, resize and explicit refresh. Terminals supporting mode 2031 can
+also report appearance changes while a picker is open. Exit restores the original terminal mode.
+
+Interrupting a response saves the streamed text under the session lock. The desktop window returns undelivered
+messages to the draft on Stop. After a normal reply, remaining messages start the next turn. A branch copies
+regular command output files so replay survives moving the original to trash. HTML export escapes literal
+HTML and omits images reached through symbolic links or viewed outside the project.
+
 ## Known differences
 
-1. The interactive mode uses crossterm and terminput. It
-   follows the shared `mouse` setting for wheel scrolling and drag-to-copy. `/mouse off` restores native selection.
-   PgUp, PgDn, End, Ctrl-F and Alt/Ctrl arrows navigate the log.
-   The `@` menu suggests project files and folders, respecting Git ignores. A resize lays out the original prints again.
-   Commands fold by kind and Ctrl+O shows their output. The footer follows every model response and context edit.
-   /status, /usage, /copy and /diff also work while a turn runs. The full-screen /resume picker can rename or
-   trash a session, or switch to a different folder. A new session keeps the trust decision and command-line options.
-   An interruption saves the streamed part of a reply under the session lock. The desktop window also returns
-   undelivered messages to the draft on Stop. After a normal reply, remaining messages start the next turn.
-   HTML export renders CommonMark with tables and strikethrough. It escapes literal HTML and omits images
-   reached through symbolic links or viewed outside the project.
-   Branches keep a local copy of regular command output files so replay survives moving the original to trash.
-   /theme auto queries the terminal on entry, resize and explicit refresh. On terminals that support mode
-   2031 it also follows appearance changes live, including in pickers. Exit restores the terminal's original mode.
-   Vim input supports normal and insert modes, counts, named registers,
-   word and line operations and undo. It does not emulate every prompt_toolkit binding.
-   The shell wait shows its live output, Ctrl+O expands it and Esc or Ctrl-C stops only the command.
-   A command prefixed with !! stays local. A panic in the program
-   is reported in the log (and after leaving the screen) with where it happened; Python has no counterpart.
+1. Vim input covers insert and normal modes, counts, named registers, word and line operations and undo.
+   Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
 3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.5-r1 (Rust)`

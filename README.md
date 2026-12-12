@@ -1,38 +1,54 @@
 # Freehand (Rust)
 
-A Rust port of [Freehand](https://github.com/microsoft/FreeHand), an agent harness that leaves the decisions to the
-model. The model gets a short system prompt, one `bash` tool, and control over its own context: it can read and edit
-its own transcript (`transcript.json`) between turns.
+[Freehand](https://github.com/microsoft/FreeHand) gives the model a short prompt, a single `bash` tool and
+the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
+share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.md) track the exact upstream
+commit and the remaining differences.
 
-This port is one program and needs no Python. It follows the Python version 0.1.4 and uses the same files, so the
-Python and the Rust program can open each other's sessions. [PORTING.md](PORTING.md) lists what is ported and what is
-not.
+> **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
+> Use a container or a VM for projects you do not trust. Only enable hooks, skills and MCP servers you trust.
 
-> **Freehand has no sandbox.** The model's commands run with your permissions and nothing asks first. Use a
-> container or a VM for code you do not trust.
+## Run this checkout
 
-## Install
+Use Rust 1.95 or newer. The default build includes the native window. The command-line and web interfaces also
+work in the smaller build. Both work without a Python installation of Freehand.
 
-On a Mac with Apple Silicon (macOS 13 or newer), with [Homebrew](https://brew.sh):
-
-```bash
-brew tap shchahrykovich/apps && brew trust shchahrykovich/apps && brew install --cask freehand-rust
+```sh
+cargo build --release --locked
+./target/release/freehand --version
+./target/release/freehand doctor
 ```
 
-Homebrew loads casks only from taps you trust, so the tap is added and trusted once. This installs
-`Freehand Rust.app` (the window) and the `freehand` command; `brew upgrade` updates it. The app is signed and notarized. Or
-download the disk image from the [releases](https://github.com/shchahrykovich/FreeHand-Rust/releases).
+Use the full path to the binary above in place of `freehand` below to keep an existing installation on your
+PATH. To try it with an empty profile, set `export FREEHAND_HOME="$(mktemp -d)"` in a separate shell before
+starting it. Keep that directory if you want to keep the new sessions and settings.
 
-## Build
-
-You need Rust 1.95 or newer. The port is built and tested on macOS. It targets Linux too, but no Linux build has
-been tested yet.
-
-```bash
-cargo build --release            # the program is target/release/freehand
-cargo install --path .           # or install it into ~/.cargo/bin
-cargo build --release --no-default-features   # without the window (no egui), for a server or a container
+```sh
+# CLI, terminal, ACP and web without the native window
+cargo build --release --locked --no-default-features
+# Optional installation in ~/.cargo/bin
+cargo install --locked --path .
 ```
+
+The default build has been tested on Apple Silicon macOS. The build without the native window has also been
+tested on ARM64 Linux with musl. [GitHub Copilot](docs/copilot.md) uses the official SDK through a Python
+adapter. [Harbor](docs/harbor.md) uses Python on the benchmark host. The optional
+[desktop workbench](docs/desktop.md) uses Node.js and Electron.
+
+## Install a published macOS release
+
+On Apple Silicon with macOS 13 or newer, review the [Homebrew tap](https://github.com/shchahrykovich/homebrew-apps)
+before trusting it. Homebrew installs the published `Freehand Rust.app` and `freehand` command. Changes in this
+checkout are available when you build from source.
+
+```sh
+brew tap shchahrykovich/apps
+brew trust shchahrykovich/apps
+brew install --cask freehand-rust
+```
+
+Use `brew upgrade --cask freehand-rust` to upgrade, or get a disk image from the
+[releases](https://github.com/shchahrykovich/FreeHand-Rust/releases).
 
 ## Sign in
 
@@ -48,36 +64,65 @@ proxy, a local server) no key is sent unless `--api-key-env` (or `api_key_env` i
 
 ## Use
 
-```bash
-freehand                                     # interactive session in the current directory
-freehand -p "fix the failing test"           # one task without the interactive UI; the summary goes to stdout
-freehand -p "fix the failing test" --json    # the same, with one JSON event per line
-freehand -c                                  # continue the latest session in this directory
-freehand --resume ID                         # resume a session by ID; --fork continues in a copy
-freehand --provider anthropic --model claude-opus-5-5
-freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model MODEL
-freehand sessions                            # list, export or delete sessions
-freehand trace                               # what each model call sent and got back
-freehand web                                 # local browser interface, Ctrl-C to stop
-freehand web --no-open                       # print the private link without opening a browser
-freehand app                                 # the window: projects, conversations, the model's work
-freehand -c app                              # the window, on the latest session in this directory
+```sh
+freehand                                      # interactive session in the current directory
+freehand "explain how the tests run"          # start with a message
+freehand -p "fix the failing test"            # summary on stdout, activity on stderr
+freehand -p "fix the failing test" --json     # one JSON event per line
+freehand -c                                   # continue the latest session here
+freehand --resume                             # choose a session in the terminal
+freehand --resume ID --fork                   # continue in a copy
+freehand sessions list --all
+freehand sessions export ID -o conversation.html
+freehand trace --verify ID                    # rebuild recorded requests locally
 ```
 
-In the interactive mode, `/help` lists the commands. `!command` runs a command yourself and shares its output with
-the model. Ctrl-C stops a turn, Ctrl-D leaves.
+In the terminal, `/help` lists commands. Use `/model` to choose a model, `@` to find project files and `/diff`
+to review edits. Enter queues a message during a turn. The up arrow takes it back. Esc or Ctrl-C stops a turn.
+Press Esc twice at the prompt to rewind. `!command` shares shell output with the model and `!!command` keeps
+it local. Ctrl-D leaves an empty prompt.
 
-`freehand web` binds to loopback. Keep its sign-in link private. Anyone with the link can run commands as you.
-See [PORTING.md](PORTING.md) for the browser features currently available.
+### Windows and editors
 
-`freehand app` is a native window (egui), drawn after the Python Freehand's browser interface: the same sidebar of
-projects, the same conversation view and the same composer. It reads and writes the same files as the Python
-version, so both list the same conversations, and both use the `web_theme`, `show_thinking` and `web_projects`
-settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles.
+```sh
+freehand app                       # native Rust window
+freehand -c app                    # open the latest session here
+freehand web                       # local browser interface, Ctrl-C to stop
+freehand web --no-open             # print the private link
+freehand --resume ID app --workbench
+freehand acp                       # stdio server for an ACP-compatible editor
+```
+
+In the native app use Cmd/Ctrl+K to search conversations and actions. Drop files or paste images into the
+composer. Review patches in Changes. **Open in workbench** takes the same session to the separately built
+[workbench](docs/desktop.md) for Git, terminals and document previews. Those panels also work in the browser.
+Keep the loopback service link private. Anyone with access to it can run commands as you.
+
+### Models and integrations
+
+```sh
+freehand models
+freehand --provider anthropic --model MODEL
+freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model MODEL
+freehand mcp add NAME -- COMMAND ARG
+freehand mcp list
+freehand mcp tools NAME
+freehand mcp call NAME TOOL '{}'
+```
+
+`freehand mcp add` also accepts `--url URL` for an HTTP server. Freehand tells the model the configured server
+names and how to use the CLI through Bash. It keeps the same single model tool.
+
+A separate request can name a conversation after the first exchange. Set `"session_titles": "off"` in
+`config.json` to disable it. Suggested next questions in the desktop and browser use a separate request
+when you enable `"next_question": true`. `freehand models --sync` fetches model metadata. `freehand check`
+runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.
+`freehand gc --dry-run` previews cleanup.
 
 ## Files
 
-Everything lives in `$FREEHAND_HOME` (default `~/.freehand`), a directory only you can open (mode 0700):
+Freehand stores its local state under `$FREEHAND_HOME` (default `~/.freehand`). Keep the directory and any
+copies private. Sessions and traces can include prompts, local files and command output.
 
 | Path | What |
 | --- | --- |
@@ -90,11 +135,9 @@ Everything lives in `$FREEHAND_HOME` (default `~/.freehand`), a directory only y
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the commands and the rules. The tests never call a real model API: they use a fake
-server on 127.0.0.1.
-
-The Python original is on the `Upstream` branch of this repository. [PORTING.md](PORTING.md) names the commit this
-port follows.
+Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`. Tests use local fake
+model services. See [AGENTS.md](AGENTS.md) for repository rules and [PORTING.md](PORTING.md) for the upstream
+reference, comparison scripts and compatibility details.
 
 ## The macOS app
 
