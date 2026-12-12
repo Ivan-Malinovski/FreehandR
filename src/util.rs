@@ -99,6 +99,12 @@ impl FileLock {
         OpenOptions::new().create(true).append(true).read(true).open(path)
     }
 
+    /// Shared probes from two readers must not mistake each other for an active writer.
+    pub(crate) fn held(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else { return false };
+        flock(&file, libc::LOCK_SH | libc::LOCK_NB).is_err()
+    }
+
     /// Wait for the lock.
     pub fn exclusive(path: &Path) -> io::Result<FileLock> {
         let file = Self::open(path)?;

@@ -117,7 +117,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Personal lifecycle hooks and Markdown commands, trusted project commands, built-in /init and /review, skill shortcuts | ported |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
-| `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. See below for the remaining routes. |
+| `freehand web`, `--json`, `--background` | The upstream page is bundled. Loopback HTTP, bearer authentication, scoped asset tickets, workbench state, projects and search, sessions, streamed turns, following work in another process, shell, message queues and steering, images, model and effort, context, checkpoints, undo, rewind, branch and export are available. See below for the remaining routes. |
 | Linked documents, CSV and text preview, PDF, file actions, isolated HTML and static assets | Model-written pages use a separate loopback origin with sandboxed, folder-scoped grants. Downloads stay attachments. |
 | Workbench files, session Trash, workspaces, file export and promotion, service health and local usage | [routes](src/web/workbench.rs), [folders](src/web/workbench/folders.rs). A session keeps its workspace until removed from Trash. Invalid settings can be backed up and reset. |
 | Git status, history, staging, branches, worktrees, merge-back, remotes, pull requests, project scripts | [Git](src/web/workbench/git.rs), [header and workflow](src/web/workbench/git/flow.rs), [personal scripts](src/web/workbench/scripts.rs). Worktrees inherit the selected project's trust and appear under it. |
@@ -130,7 +130,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
-| External turn following, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |

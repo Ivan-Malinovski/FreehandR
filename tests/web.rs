@@ -769,3 +769,54 @@ fn model_picker_favors_the_saved_list_while_a_check_refreshes_discovery_without_
     assert_eq!(a.get("/api/workbench/connections")["active"], "current");
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn a_tab_follows_a_cli_turn_and_the_next_message_continues_its_transcript() {
+    let (ready, resume) = std::sync::mpsc::channel();
+    let hold = Reply::Raw(Box::new(move |sock| {
+        let _ = resume.recv_timeout(Duration::from_secs(6));
+        let Reply::Sse(data) = responses_text("from the terminal") else { unreachable!() };
+        let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}");
+    }));
+    let server = serve(vec![responses_text("one"), hold, responses_text("last")]);
+    let a = App::start(Some(&server));
+    let sid = a.create();
+    let path = format!("/api/sessions/{sid}");
+    let message = format!("{path}/message");
+    a.ok(&message, json!({"text":"start here"}));
+    a.wait_idle(&path);
+    let response = a.req(&format!("{path}/events")).timeout(Duration::from_secs(10)).call().unwrap();
+    let mut events = BufReader::new(response.into_reader()).lines().filter_map(|line| {
+        let line = line.unwrap();
+        line.strip_prefix("data: ").map(|s| serde_json::from_str::<Value>(s).unwrap())
+    });
+    assert_eq!(events.next().unwrap()["type"], "hello");
+    let mut other = Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .env_clear()
+        .env("HOME", a.home.parent().unwrap())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("FREEHAND_HOME", &a.home)
+        .current_dir(&a.cwd)
+        .args(["--resume", &sid, "-p", "asked in the terminal"])
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let read = events.find(|e| e["type"] == "external").unwrap();
+    assert_eq!(read["state"]["elsewhere"], true);
+    assert_eq!(a.post(&message, json!({"text":"never sent"})).0, 409);
+    assert_eq!(a.get("/api/state")["sessions"][0]["busy"], true);
+    ready.send(()).unwrap();
+    assert!(other.wait().unwrap().success());
+    let done = events.find(|e| e["type"] == "external" && e["done"] == true).unwrap();
+    assert_eq!(done["state"]["elsewhere"], false);
+    assert_eq!(done["state"]["model_calls"], 2);
+    assert!(done["history"].as_array().unwrap().iter().any(|e| e["text"] == "from the terminal"));
+    a.ok(&message, json!({"text":"back here"}));
+    assert_eq!(a.wait_idle(&path)["state"]["model_calls"], 3);
+    let sent = server.requests.lock().unwrap()[2].body["input"].to_string();
+    assert!(sent.contains("asked in the terminal"));
+    assert_eq!(sent.matches("from the terminal").count(), 1);
+    assert!(!sent.contains("never sent"));
+    assert_eq!(sent.matches("<context>").count(), 1);
+}

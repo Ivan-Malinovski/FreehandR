@@ -22,7 +22,11 @@ use std::sync::{
     Arc, Condvar, Mutex,
 };
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn journal_size(dir: &Path) -> u64 {
+    dir.join("log/journal.jsonl").metadata().map_or(0, |m| m.len())
+}
 
 pub(super) struct Conversation {
     pub dir: PathBuf,
@@ -38,6 +42,8 @@ pub(super) struct Conversation {
 
 struct Inner {
     session: Option<Session>,
+    journal_size: u64,
+    elsewhere: bool,
     cfg: Obj,
     meta: Obj,
     items: usize,
@@ -60,6 +66,8 @@ impl Inner {
         self.cfg.clone_from(&session.agent.cfg);
         self.meta.clone_from(&session.agent.meta);
         self.items = session.agent.items.len();
+        self.journal_size = journal_size(&session.agent.h);
+        self.elsewhere = false;
     }
     fn remember(&mut self, mut e: Value) {
         match s(&e, "type") {
@@ -124,8 +132,7 @@ pub(super) fn doing(e: &Value, was: &Value) -> Value {
 }
 
 pub(super) fn locked(dir: &Path) -> bool {
-    let lock = dir.join(".state/session.lock");
-    lock.exists() && !matches!(FileLock::try_exclusive(&lock), Ok(Some(_)))
+    FileLock::held(&dir.join(".state/session.lock"))
 }
 
 impl Conversation {
@@ -140,6 +147,8 @@ impl Conversation {
             cfg: session.agent.cfg.clone(),
             meta: session.agent.meta.clone(),
             items: session.agent.items.len(),
+            journal_size: journal_size(&dir),
+            elsewhere: locked(&dir),
             session: Some(session),
             since: 0.,
             first: String::new(),
@@ -248,8 +257,40 @@ impl Conversation {
         }
         state
     }
+    /// Watch only while a tab is reading. A shared cursor prevents duplicate broadcasts to multiple
+    /// tabs. Avoid probing the session lock on every tick, which can prevent another writer starting.
+    fn follow(&self, v: &mut Inner) {
+        if v.session.is_none() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let size = journal_size(&self.dir);
+        if size == v.journal_size && !v.elsewhere {
+            return;
+        }
+        let was = v.elsewhere;
+        let now = locked(&self.dir);
+        if size == v.journal_size && was == now {
+            return;
+        }
+        v.suggestion = Value::Null;
+        if !now {
+            let mut session = v.session.take().unwrap();
+            session.agent.sync();
+            session.fresh &= session.agent.items.is_empty();
+            v.refresh(&session);
+            v.session = Some(session);
+        }
+        v.journal_size = size;
+        v.elsewhere = now;
+        let history = crate::control::history(&self.dir);
+        let state = self.state_of(v);
+        self.emit(v, json!({"type":"external","history":history,"state":state,"done":was && !now}));
+    }
+
     pub fn state(&self) -> Value {
-        self.state_of(&self.inner.lock().unwrap())
+        let mut v = self.inner.lock().unwrap();
+        self.follow(&mut v);
+        self.state_of(&v)
     }
     fn emit(&self, v: &mut Inner, event: Value) {
         v.remember(event);
@@ -292,8 +333,10 @@ impl Conversation {
         self.watchers.fetch_add(1, Ordering::AcqRel);
         let _watch = Watching(&self.watchers);
         let mut seq;
+        let mut heartbeat = Instant::now();
         let mut pending = {
-            let v = self.inner.lock().unwrap();
+            let mut v = self.inner.lock().unwrap();
+            self.follow(&mut v);
             let missed = after.and_then(|n| v.replay(n));
             seq = v.seq;
             let hello = json!({"type":"hello","state":self.state_of(&v),"resumed":missed.is_some(),"seq":seq});
@@ -306,20 +349,24 @@ impl Conversation {
             Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         )?;
         while !closing.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
-            if pending.is_empty() {
+            if pending.is_empty() && heartbeat.elapsed() >= Duration::from_secs(15) {
                 out.write_all(b": ping\n\n")?;
+                heartbeat = Instant::now();
             }
             for e in pending {
                 write!(out, "id: {}\ndata: {}\n\n", e["seq"], pyjson::to_string(&e, pyjson::UNICODE))?;
             }
             out.flush()?;
             let v = self.inner.lock().unwrap();
-            let (v, _) = self
+            let (mut v, timed) = self
                 .changed
-                .wait_timeout_while(v, Duration::from_secs(15), |v| {
+                .wait_timeout_while(v, Duration::from_millis(500), |v| {
                     seq == v.seq && !self.closed.load(Ordering::Acquire)
                 })
                 .unwrap();
+            if timed.timed_out() {
+                self.follow(&mut v);
+            }
             // Reconnect from a fresh snapshot if the reader has fallen behind the entire ring buffer.
             let Some(events) = v.replay(seq) else { break };
             pending = events;
