@@ -7,6 +7,7 @@ mod commands;
 mod diff;
 mod replay;
 mod status;
+mod thinking;
 
 use crate::markdown;
 use crate::pyjson;
@@ -418,10 +419,6 @@ pub struct Renderer {
     pub width: Option<usize>,
     /// The interactive session, which leaves reasoning out unless `thinking` is "full".
     pub live: bool,
-    /// An activity line shows what the model does (the full screen): a retry and a context edit are said there
-    /// and on its stage, not in lines of their own. The interactive session on an output that is not a terminal
-    /// has none.
-    pub activity: bool,
     /// Show reasoning summaries: "off", "titles" or "full".
     pub thinking: String,
     /// A streamed reply line is in progress.
@@ -441,6 +438,7 @@ pub struct Renderer {
     /// The last model call streamed reply text.
     streamed: bool,
     summary: String,
+    summary_shown: usize,
     // What the model is doing, for the activity line (Python's `Renderer.phase` and the fields after it):
     /// "thinking", "writing" or "tool" ("" before the first call), and since when (Unix seconds).
     phase: &'static str,
@@ -477,7 +475,6 @@ impl Renderer {
             chars_before_call: 0,
             width: None,
             live: false,
-            activity: false,
             thinking: "titles".into(),
             open: false,
             partial: String::new(),
@@ -488,6 +485,7 @@ impl Renderer {
             in_turn: false,
             streamed: false,
             summary: String::new(),
+            summary_shown: 0,
             phase: "",
             phase_t0: 0.0,
             title: None,
@@ -560,9 +558,11 @@ impl Renderer {
         let re = TITLE.get_or_init(|| Regex::new(r"(?s)^\s*\*\*(.+?)\*\*\s*").unwrap());
         if let Some(m) = re.captures(&self.summary) {
             self.title = Some(m[1].trim().to_string());
+            self.summary_shown = m.get(0).unwrap().end();
         } else if done && !self.summary.trim().is_empty() {
             let first = crate::util::splitlines(self.summary.trim()).next().unwrap_or("");
             self.title = Some(first.chars().take(100).collect());
+            self.summary_shown = self.summary.find(first).unwrap_or_default() + first.len();
         }
     }
 
@@ -575,6 +575,59 @@ impl Renderer {
         let label = if between { "You edited the context" } else { "The model edited its own context" };
         let text = vec![seg(" ◆ ", ""), seg(label, "bold"), seg(" · ", "dim"), seg(clean(&edit_note(data)), "")];
         self.block(vec![], None, text, false);
+    }
+
+    fn images_viewed(&mut self, viewed: &[Value], data: &Value) {
+        self.close_line();
+        self.gap("tool");
+        let label = clean(&format!("Viewed {}", viewed_note(viewed)));
+        let before = data["tokens_before"].as_i64().unwrap_or_default();
+        let meta = data["tokens_after_est"].as_i64().filter(|_| before != 0).map(|after| {
+            let sign = if after >= before { "+" } else { "-" };
+            format!("≈{sign}{} tokens", kfmt(after.abs_diff(before) as f64))
+        });
+        self.layout(false, move |width, _| {
+            let mut row = vec![seg(BRANCH, "rule"), seg("◉ ", "accent"), seg(label.clone(), "")];
+            if let Some(meta) = &meta {
+                let used = rich::line_len(&row) + 1 + rich::cell_len(meta);
+                row.push(seg(" ".repeat(width.min(110).saturating_sub(used).max(2)), ""));
+                row.push(seg(meta, "dim"));
+            }
+            rich::wrap(&row, width)
+        });
+    }
+
+    fn retry(&mut self, data: &Value, fallback: bool) {
+        self.spinner.stop();
+        let streamed = self.log.is_none() && (self.open || !self.partial.is_empty() || !self.md.is_empty());
+        self.discard_attempt();
+        if fallback {
+            self.retried(&json!({"reason": data["message"], "detail": data["detail"]}), true);
+            if let Some(note) = self.retrying.clone() {
+                self.notice(&note, "warn");
+            }
+        } else {
+            self.retried(data, false);
+            if !self.live {
+                let reason = data.get("reason").map(py).unwrap_or_default();
+                let detail = data
+                    .get("detail")
+                    .filter(|v| crate::util::truthy(Some(v)))
+                    .map(|d| format!(": {}", py(d)))
+                    .unwrap_or_default();
+                let attempt = data["attempt"].as_u64().unwrap_or(1);
+                let count = match data.get("max_retries").filter(|m| !m.is_null()) {
+                    Some(m) => format!("retry {attempt}/{}", py(m)),
+                    None => format!("attempt {}", attempt.saturating_add(1)),
+                };
+                let wait = data["wait_s"].as_f64().unwrap_or_default();
+                self.notice(&format!("⚠ {reason}{detail}; retrying in {wait:.1}s ({count})"), "warn");
+            }
+        }
+        if streamed {
+            self.notice("The reply was cut off; it starts again below.", "dim");
+        }
+        self.spinner.start("thinking");
     }
 
     /// A model call is tried again (Python's `Renderer.retry`): why, in a few words, and when it will be, for the
@@ -636,7 +689,6 @@ impl Renderer {
         let mut r = Self::new(Box::new(crate::tui::LogWriter::new(log.clone())), true);
         r.log = Some(log);
         r.live = true;
-        r.activity = true;
         r
     }
 
@@ -778,15 +830,16 @@ impl Renderer {
     fn discard_attempt(&mut self) {
         if let Some(log) = &self.log {
             log.discard(&mut self.attempt);
-            self.stream_chars = self.chars_before_call;
-            self.in_reply = false;
-            self.streamed = false;
         }
+        self.stream_chars = self.chars_before_call;
+        self.in_reply = false;
+        self.streamed = false;
         self.open = false;
         self.fence = false;
         self.partial.clear();
         self.md.clear();
         self.summary.clear();
+        self.summary_shown = 0;
         self.title = None;
     }
 
@@ -823,7 +876,7 @@ impl Renderer {
     fn gap(&mut self, kind: &str) {
         // An aside printed while bash runs must leave its mutable line in place for the result.
         if !self.group.as_ref().is_some_and(commands::Group::running) {
-            self.group = None;
+            self.end_group();
         }
         if kind != "reply" {
             self.in_reply = false;
@@ -865,20 +918,29 @@ impl Renderer {
         self.close_line();
         self.gap("shell");
         let head = vec![seg(" ! ", "shell bold"), seg(clean(command), "shell")];
-        let lines: Vec<_> = crate::util::splitlines(output.trim_end_matches('\n')).map(clean).collect();
+        let marked = self.log.is_some();
+        self.layout(false, move |width, _| rich::wrap_for(&head, width, 8, marked));
         let indent = if self.in_turn { " │    " } else { "      " };
-        let live = self.live;
-        let keep = if live {
+        let keep = if self.live {
             (crossterm::terminal::size().unwrap_or((80, 24)).1 as usize).saturating_sub(12).max(20)
         } else {
             40
         };
+        self.output_lines(output, (rc != 0).then(|| format!("exit {rc}")), indent, keep);
+    }
+
+    fn output_lines(&mut self, output: &str, status: Option<String>, indent: &'static str, keep: usize) {
+        let lines: Vec<_> = crate::util::splitlines(output.trim_end_matches('\n')).map(clean).collect();
+        let live = self.live;
         let marked = self.log.is_some();
         self.layout(false, move |width, expanded| {
-            let mut rows = rich::wrap_for(&head, width, 8, marked);
+            let mut rows = Vec::new();
             let mut add = |text: &str, style: &str| {
                 let prefix = if marked { format!("{indent}\u{2064}") } else { indent.to_string() };
-                rows.push(vec![seg(prefix, "rule"), seg(crate::tui::fit(text, width.saturating_sub(7)), style)]);
+                rows.push(vec![
+                    seg(prefix, "rule"),
+                    seg(crate::tui::fit(text, width.saturating_sub(7).max(20)), style),
+                ]);
             };
             if lines.is_empty() {
                 add("(no output)", "dim");
@@ -893,8 +955,8 @@ impl Renderer {
                 }
                 add(line, "dim");
             }
-            if rc != 0 {
-                add(&format!("exit {rc}"), "err");
+            if let Some(status) = &status {
+                add(status, "err");
             }
             rows
         });
@@ -947,13 +1009,21 @@ impl Renderer {
         self.forget_command();
     }
 
+    fn end_group(&mut self) {
+        if let Some(group) = self.group.take() {
+            if self.log.is_none() {
+                self.print(&group.plain(self.cols()));
+            }
+        }
+    }
+
     /// The command under way is over without a `tool_end`: a stop cancels it, and the agent leaves the call there.
     /// Python's `Renderer.interrupted` keeps it, so its activity line says "Running" through the next turn.
     fn forget_command(&mut self) {
-        if let (Some(log), Some(g)) = (&self.log, &self.group) {
-            g.end(log, None);
+        if let Some(g) = &self.group {
+            g.end(self.log.as_deref(), None);
         }
-        self.group = None;
+        self.end_group();
         if self.tool.take().is_some() {
             (self.tool_file, self.tail) = (None, (None, vec![]));
             (self.phase, self.phase_t0) = ("thinking", crate::util::now());
@@ -963,7 +1033,7 @@ impl Renderer {
     /// The person stopped the turn.
     pub fn interrupted(&mut self) {
         self.forget_command();
-        self.settle();
+        self.reasoning_done(false);
         self.close_turn(vec![seg("Interrupted", "err"), seg(" \u{b7} tell the model what to do instead", "dim")]);
     }
 
@@ -989,12 +1059,12 @@ impl Renderer {
 
     /// A reasoning step has ended; the interactive session leaves it out unless /thinking full is set.
     fn settle(&mut self) {
-        self.title = None;
-        if self.live && self.thinking != "full" {
-            self.summary.clear();
-        } else {
-            self.reasoning_done();
-        }
+        self.reasoning_done(true);
+    }
+
+    pub(crate) fn stop_headless(&mut self) {
+        self.reasoning_done(false);
+        self.close_line();
     }
 
     pub fn line(&mut self, code: &str, text: &str) {
@@ -1037,25 +1107,22 @@ impl Renderer {
         self.line("31", text);
     }
 
-    fn reasoning_done(&mut self) {
-        let text = std::mem::take(&mut self.summary);
-        let text = text.trim();
-        if text.is_empty() || self.thinking == "off" {
+    fn reasoning_done(&mut self, finished: bool) {
+        self.find_title(true);
+        let summary = std::mem::take(&mut self.summary);
+        let shown = std::mem::take(&mut self.summary_shown);
+        let Some(title) = self.title.take() else { return };
+        if self.thinking == "off" || (self.live && self.thinking != "full") {
             return;
         }
-        // Reasoning summaries arrive as "**Title**" followed by a paragraph.
-        let (title, body) = match text.strip_prefix("**").and_then(|r| r.split_once("**")) {
-            Some((t, rest)) => (t.trim().to_string(), rest.trim().to_string()),
-            None => {
-                let first = text.lines().next().unwrap_or("").chars().take(100).collect::<String>();
-                (first.clone(), text[text.find(&first).map(|i| i + first.len()).unwrap_or(0)..].trim().to_string())
-            }
-        };
-        self.dim(&format!(" ◇ {title}"));
+        self.close_line();
+        self.gap("reasoning");
+        let title = clean(&if finished { thinking::past_tense(&title) } else { title });
+        self.layout(false, move |width, _| rich::wrap(&[seg(format!(" ◇ {title}"), "")], width));
         if self.thinking == "full" {
-            for l in body.lines().filter(|l| !l.trim().is_empty()) {
-                let t = format!("   │ {l}");
-                self.line("2;3", &t);
+            for line in crate::util::splitlines(summary[shown..].trim()).filter(|line| !line.trim().is_empty()) {
+                let mark = vec![seg(format!("{PIPE} "), "rule")];
+                self.block(mark.clone(), Some(mark), vec![seg(clean(line), "dim italic")], false);
             }
         }
         self.spinner.start("thinking");
@@ -1098,12 +1165,7 @@ impl Renderer {
                         self.summary.push_str(delta);
                         self.find_title(false);
                     }
-                    "response.reasoning_summary_part.done" => {
-                        self.find_title(true);
-                        if !self.live {
-                            self.reasoning_done();
-                        }
-                    }
+                    "response.reasoning_summary_part.done" => self.find_title(true),
                     event @ ("response.output_item.done" | "response.completed") => {
                         self.settle();
                         if self.open {
@@ -1124,27 +1186,24 @@ impl Renderer {
                 self.tool = Some((data.get("name").map(py).unwrap_or_default(), data["args"].clone()));
                 (self.phase, self.phase_t0) = ("tool", crate::util::now());
                 let args = &data["args"];
-                if self.log.is_some() && data["name"] == "bash" {
+                if self.live && data["name"] == "bash" {
                     if self.group.is_none() {
                         self.gap("tool");
                     }
-                    if let Some(log) = &self.log {
-                        self.group.get_or_insert_with(Default::default).add(log, args, self.tool_file.clone());
-                    }
+                    self.group.get_or_insert_with(Default::default).add(
+                        self.log.as_deref(),
+                        args,
+                        self.tool_file.clone(),
+                    );
                     return;
                 }
-                let desc = args.get("description").and_then(Value::as_str).unwrap_or("");
-                let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-                if !desc.is_empty() {
-                    let t = format!(" ● {desc}");
-                    self.line("1", &t);
-                }
-                let first = cmd.lines().next().unwrap_or("");
-                let more = if cmd.lines().count() > 1 { " …" } else { "" };
-                let t = format!("   $ {first}{more}");
-                self.line("36", &t);
-                if data.get("name").and_then(Value::as_str) == Some("bash") {
-                    self.spinner.start("running");
+                if !self.live {
+                    self.gap("tool");
+                    let name = data["name"].as_str().unwrap_or("");
+                    self.print(&[commands::headless(name, args, self.cols())]);
+                    if name == "bash" {
+                        self.spinner.start("running");
+                    }
                 }
             }
             "tool_end" => {
@@ -1152,82 +1211,34 @@ impl Renderer {
                 (self.tool, self.tool_file, self.heard) = (None, None, true);
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
-                if let (Some(log), Some(g)) = (&self.log, &self.group) {
-                    if data["name"] == "bash" {
-                        g.end(log, Some(result));
-                        return;
+                if data["name"] == "bash" {
+                    if let Some(group) = &self.group {
+                        group.end(self.log.as_deref(), Some(result));
+                    } else {
+                        let (body, ok, status) = commands::parts(result);
+                        self.output_lines(body, (!ok).then_some(status), " │    ", OUTPUT_LINES);
                     }
-                }
-                let lines: Vec<&str> = result.lines().collect();
-                let (body, tail) = match lines.split_last() {
-                    Some((last, rest)) if last.starts_with('[') => (rest.to_vec(), Some(*last)),
-                    _ => (lines.clone(), None),
-                };
-                let n = body.len();
-                for l in body.iter().take(OUTPUT_LINES) {
-                    let t = format!("   │ {}", clean(l).chars().take(200).collect::<String>());
-                    self.dim(&t);
-                }
-                if n > OUTPUT_LINES {
-                    let t = format!("   │ … {} more lines", n - OUTPUT_LINES);
-                    self.dim(&t);
-                }
-                if let Some(t) = tail {
-                    let t = format!("   └ {t}");
-                    self.dim(&t);
+                } else {
+                    let width = self.cols().saturating_sub(7).max(20);
+                    let rows: Vec<_> = crate::util::splitlines(result)
+                        .take(3)
+                        .map(|s| vec![seg(" │    ", "rule"), seg(crate::tui::fit(&clean(s), width), "err")])
+                        .collect();
+                    self.print(&rows);
                 }
             }
-            "retry" if self.activity => {
-                self.retried(data, false);
-                let streamed = self.open || !self.partial.is_empty() || !self.md.is_empty();
-                self.discard_attempt();
-                if streamed && self.log.is_none() {
-                    self.notice("The reply was cut off; it starts again below.", "dim");
-                }
-                self.spinner.start("thinking");
-            }
-            "retry" => {
-                self.retried(data, false);
-                let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
-                let wait = data.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0);
-                let t = format!(" ↻ {reason}; retrying in {wait:.0}s");
-                self.warn(&t);
-                self.spinner.start("thinking");
-            }
-            "transport_fallback" => {
-                self.discard_attempt();
-                let detail = data.get("detail").cloned().unwrap_or_else(|| json!(""));
-                self.retried(&json!({"reason": data.get("message"), "detail": detail, "wait_s": 0}), true);
-                self.spinner.start("thinking");
-            }
+            "retry" | "transport_fallback" => self.retry(data, kind == "transport_fallback"),
             "transcript_edit" => {
                 if let Some(v) = data.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
-                    let t = format!(" ◉ The model viewed {}", viewed_note(v));
-                    self.dim(&t);
-                } else if self.activity {
-                    self.context_edit(data);
+                    self.images_viewed(v, data);
                 } else {
-                    let who = if data.get("when").and_then(Value::as_str) == Some("between turns") {
-                        "You edited"
-                    } else {
-                        "The model edited"
-                    };
-                    let t = format!(" ↺ {who} the context: {}", edit_note(data));
-                    self.dim(&t);
+                    self.context_edit(data);
                 }
             }
-            "compaction_start" => {
-                self.dim(" … compacting the context");
-                self.spinner.start("compacting context");
-            }
-            "compaction" => {
-                let t = format!(" ↺ {}", compaction_note(data));
-                self.dim(&t);
-                self.spinner.start("thinking");
-            }
-            "compaction_failed" => {
-                let t = format!(" ! {}", compaction_note(data));
-                self.warn(&t);
+            "compaction_start" => self.spinner.start("compacting context"),
+            "compaction" | "compaction_failed" => {
+                let style = if crate::util::truthy(data.get("error")) { "warn" } else { "dim" };
+                self.notice(&compaction_note(data), style);
                 self.spinner.start("thinking");
             }
             "delivered" => self.user(data.get("text").and_then(Value::as_str).unwrap_or(""), &[]),
@@ -1352,6 +1363,33 @@ mod tests {
     }
 
     #[test]
+    fn offline_renderer_matches_upstream_for_every_event_sequence() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/data/renderer.json")).unwrap();
+        let mut differences = Vec::new();
+        for case in &cases {
+            let buf = Buf::default();
+            let mut r = Renderer::new(Box::new(buf.clone()), false);
+            r.width = case["width"].as_u64().map(|n| n as usize);
+            r.thinking = case["thinking"].as_str().unwrap().to_owned();
+            r.live = case["live"] == true;
+            for event in case["events"].as_array().unwrap() {
+                r.observe(event[0].as_str().unwrap(), &event[1]);
+            }
+            if case["interrupt"] == true {
+                r.interrupted();
+            } else {
+                r.settle();
+                r.close_line();
+            }
+            let actual = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            if actual != case["text"].as_str().unwrap() {
+                differences.push(format!("{}: {actual:?}, expected {}", case["name"], case["text"]));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
     fn a_spinner_whose_paint_panics_stops_without_a_panic() {
         // a bug in painting a frame ends the spinner's thread with its stream's lock held: stopping it (also as
         // the renderer is dropped) must not panic in turn
@@ -1436,7 +1474,8 @@ mod tests {
         stream(&mut r, "response.reasoning_summary_part.added", "");
         stream(&mut r, "response.reasoning_summary_text.delta", "**Planning**\n\nfirst steps");
         stream(&mut r, "response.reasoning_summary_part.done", "");
-        assert_eq!(label(&r).as_deref(), Some("thinking")); // stopped for the title, started again
+        assert_eq!(label(&r).as_deref(), Some("thinking")); // the title stays active until the step settles
+        assert_eq!(r.title.as_deref(), Some("Planning"));
         stream(&mut r, "response.output_text.delta", "Looking");
         assert_eq!(label(&r), None);
         stream(&mut r, "response.output_item.done", "");
@@ -1790,12 +1829,12 @@ mod tests {
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(!text.contains('\x1b') && !text.contains(['\x07', '\u{9b}']), "{text:?}");
         assert!(text.contains(" ├─ A reply link. end ]52;open\n"), "{text:?}");
-        assert!(text.contains(" ◇ Plan\n   │ look here\n"), "{text:?}");
-        assert!(text.contains(" ● Say hi\n   $ echo hi\n   │ hi\n   └ [exit 0, 0.0s]\n\n ├─ Done\n"), "{text:?}");
+        assert!(text.contains(" ◇ Plan\n │ look here\n"), "{text:?}");
+        assert!(text.contains(" ├─ $ echo hi\n │    hi\n\n ├─ Done\n"), "{text:?}");
     }
 
     #[test]
-    fn renderer_shows_commands_and_output_heads() {
+    fn renderer_shows_commands_and_both_ends_of_long_outputs() {
         let buf = Buf::default();
         let mut r = Renderer::new(Box::new(buf.clone()), false);
         r.observe("stream", &json!({"event": "response.output_text.delta", "data": {"delta": "Looking."}}));
@@ -1803,8 +1842,10 @@ mod tests {
         let out: String = (1..=8).map(|i| format!("f{i}\n")).collect::<String>() + "[exit 0, 0.0s]";
         r.observe("tool_end", &json!({"name": "bash", "result": out}));
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(text.starts_with(" ├─ Looking.\n ● List files\n   $ ls\n   │ f1\n"));
-        assert!(text.contains("   │ … 2 more lines\n   └ [exit 0, 0.0s]\n"));
+        assert_eq!(
+            text,
+            " ├─ Looking.\n\n ├─ $ ls\n │    f1\n │    f2\n │    f3\n │    … +3 lines\n │    f7\n │    f8\n"
+        );
     }
 
     // tests/test_tui_fixes.py: test_a_retry_counts_down_and_says_what_the_service_said
@@ -1833,22 +1874,17 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_and_a_context_edit_keep_their_lines_where_no_activity_line_shows_them() {
-        // the interactive session prints to stdout when that is not a terminal: no activity line and no stage
-        // there, so a retry and an edit keep the lines they had; the full screen says them on its activity line
-        // and its stage
-        for (activity, shown) in [(false, true), (true, false)] {
+    fn only_headless_runs_print_retries_and_every_mode_keeps_the_context_edit() {
+        for live in [false, true] {
             let buf = Buf::default();
             let mut r = Renderer::new(Box::new(buf.clone()), false);
-            r.live = true;
-            r.activity = activity;
+            r.live = live;
             r.observe("model_call", &json!({"turn": 1}));
             r.observe("retry", &json!({"reason": "HTTP 429", "status": 429, "wait_s": 8, "attempt": 1}));
             r.observe("transcript_edit", &json!({"when": "mid-turn", "before": 3, "after": 1}));
             let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-            assert_eq!(text.contains(" ↻ HTTP 429; retrying in 8s"), shown, "{text:?}");
-            assert_eq!(text.contains(" ↺ The model edited the context: 3 → 1 items"), shown, "{text:?}");
-            assert_eq!(text.contains("The model edited its own context"), !shown, "{text:?}");
+            assert_eq!(text.contains("⚠ HTTP 429; retrying in 8.0s (attempt 2)"), !live, "{text:?}");
+            assert!(text.contains(" ◆ The model edited its own context · 3 → 1 items"), "{text:?}");
         }
     }
 
@@ -1857,7 +1893,7 @@ mod tests {
         // a stopped bash call has no tool_end; Python's Renderer.interrupted keeps it, so its activity line says
         // "Running" through the next turn until the next command ends
         let mut r = Renderer::new(Box::new(Buf::default()), false);
-        (r.live, r.activity) = (true, true);
+        r.live = true;
         let now = crate::util::now();
         let start = |r: &mut Renderer| {
             r.observe("model_call", &json!({"turn": 1}));

@@ -574,7 +574,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         }
     }
     let stopped = |agent: &mut Agent| {
-        renderer.lock().unwrap().close_line();
+        renderer.lock().unwrap().stop_headless();
         agent.interrupted();
         agent.finish("interrupted", "interrupted by the user");
     };

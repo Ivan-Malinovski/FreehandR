@@ -66,6 +66,10 @@ synthetic inputs. It covers streaming options, model families, reasoning efforts
 With `FREEHAND_PY` set to the upstream checkout and its dependencies installed, run
 `"$FREEHAND_PY/.venv/bin/python" scripts/provider_parity.py`. Neither program contacts a service.
 
+`scripts/renderer_cases.py` records the output of the upstream renderer for scripted events. Rust tests
+compare command headers, output excerpts, summaries, retries, image views and context edits, including
+an interrupted turn and a live session with redirected output.
+
 ## File map
 
 | Python (`Upstream` branch) | Rust (`main` branch) |

@@ -1,0 +1,755 @@
+[
+ {
+  "name": "failed command",
+  "width": 100,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Checking the tests."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "pytest -q",
+      "timeout_s": 600
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "pytest -q",
+      "timeout_s": 600
+     },
+     "result": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\n[exit 1, 2.0s]"
+    }
+   ],
+   [
+    "transcript_edit",
+    {
+     "when": "mid-turn",
+     "before": 40,
+     "after": 12
+    }
+   ]
+  ],
+  "text": " ├─ Checking the tests.\n\n ├─ $ pytest -q · timeout 10m 00s\n │    line 0\n │    line 1\n │    line 2\n │    … +15 lines\n │    line 18\n │    line 19\n │    exit 1 · 2.0s\n\n ◆ The model edited its own context · 40 → 12 items\n"
+ },
+ {
+  "name": "silent commands",
+  "width": 80,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "printf ''"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "printf ''"
+     },
+     "result": "[exit 0, 0.0s]"
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "line one\nline two\nline three"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "line one\nline two\nline three"
+     },
+     "result": "[exit 7, 0.1s]"
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "foo"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "foo"
+     },
+     "result": "command unavailable"
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ $ printf ''\n │    (no output)\n\n ├─ $ line one +2 lines\n │    (no output)\n │    exit 7 · 0.1s\n\n ├─ $ foo\n │    command unavailable\n │    not run\n\n ├─ Done.\n"
+ },
+ {
+  "name": "narrow output",
+  "width": 45,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "echo this is a quite long command that gets clipped\nls",
+      "timeout_s": 30
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "echo this is a quite long command that gets clipped\nls",
+      "timeout_s": 30
+     },
+     "result": "here is some very long text here is some very long text \n\nlast\n[exit 0, 0.0s]"
+    }
+   ]
+  ],
+  "text": " ├─ $ echo this is a … +1 line · timeout 30s\n │    here is some very long text here is s…\n │    \n │    last\n"
+ },
+ {
+  "name": "summaries in titles",
+  "width": 32,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "**Reading and writing files**\n\nI need to check version support.\nThere are two cases."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "Checking the tests first.\nThen the server."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ◇ Read and wrote files\n\n ◇ Checked the tests first.\n\n ├─ Done.\n"
+ },
+ {
+  "name": "summaries in full",
+  "width": 32,
+  "thinking": "full",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "**Reading and writing files**\n\nI need to check version support.\nThere are two cases."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "Checking the tests first.\nThen the server."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ◇ Read and wrote files\n │ I need to check version\n │ support.\n │ There are two cases.\n\n ◇ Checked the tests first.\n │ Then the server.\n\n ├─ Done.\n"
+ },
+ {
+  "name": "summaries in off",
+  "width": 32,
+  "thinking": "off",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "**Reading and writing files**\n\nI need to check version support.\nThere are two cases."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "Checking the tests first.\nThen the server."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ Done.\n"
+ },
+ {
+  "name": "interrupted summary",
+  "width": 80,
+  "thinking": "titles",
+  "interrupt": true,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "**Checking the server**\nAn explanation"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ◇ Checking the server\n\n ╰─ Interrupted · tell the model what to do instead\n"
+ },
+ {
+  "name": "truncated title",
+  "width": 80,
+  "thinking": "full",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nBody"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ◇ \nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAAAAAAAAAAAAAA\n │ Body\n"
+ },
+ {
+  "name": "context changes",
+  "width": 80,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "transcript_edit",
+    {
+     "when": "between turns",
+     "before": 4,
+     "after": 1
+    }
+   ],
+   [
+    "transcript_edit",
+    {
+     "tokens_before": 48200,
+     "tokens_after_est": 10884
+    }
+   ],
+   [
+    "transcript_edit",
+    {
+     "viewed": [
+      {
+       "w": 64,
+       "h": 32
+      }
+     ],
+     "tokens_before": 180,
+     "tokens_after_est": 204
+    }
+   ],
+   [
+    "transcript_edit",
+    {
+     "viewed": [
+      {
+       "kb": 23
+      },
+      {
+       "w": 512,
+       "h": 1024
+      }
+     ]
+    }
+   ],
+   [
+    "compaction_start",
+    {}
+   ],
+   [
+    "compaction",
+    {
+     "tokens_before": 48200,
+     "estimated_tokens_after": 5000,
+     "fallback": true
+    }
+   ],
+   [
+    "compaction_failed",
+    {
+     "error": "nothing to compact"
+    }
+   ]
+  ],
+  "text": " ◆ You edited the context · 4 → 1 items\n\n ◆ The model edited its own context · 48.2K → ≈10.9K tokens (-77%)\n\n ├─ ◉ Viewed 1 image · 64×32                                        ≈+24 tokens\n\n ├─ ◉ Viewed 2 images · 23 KB, 512×1024\n\n  Context nearly full, compacted as a fallback: 48,200 → ~5,000 tokens; original\n  transcript archived\n\n  Context compaction skipped: nothing to compact\n"
+ },
+ {
+  "name": "retry and fallback",
+  "width": 80,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": false,
+  "events": [
+   [
+    "model_call",
+    {}
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "cut off"
+     }
+    }
+   ],
+   [
+    "retry",
+    {
+     "reason": "HTTP 429",
+     "detail": "too many requests",
+     "status": 429,
+     "wait_s": 8,
+     "attempt": 2,
+     "max_retries": 5
+    }
+   ],
+   [
+    "model_call",
+    {}
+   ],
+   [
+    "retry",
+    {
+     "reason": "connection cut",
+     "wait_s": 0.5
+    }
+   ],
+   [
+    "model_call",
+    {}
+   ],
+   [
+    "transport_fallback",
+    {
+     "message": "trying HTTP",
+     "detail": "closed"
+    }
+   ],
+   [
+    "model_call",
+    {}
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": "  ⚠ HTTP 429: too many requests; retrying in 8.0s (retry 2/5)\n\n  The reply was cut off; it starts again below.\n\n  ⚠ connection cut; retrying in 0.5s (attempt 2)\n\n  trying HTTP: closed\n\n ├─ Done.\n"
+ },
+ {
+  "name": "live log on a pipe",
+  "width": 100,
+  "thinking": "titles",
+  "interrupt": false,
+  "live": true,
+  "events": [
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.added",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_text.delta",
+     "data": {
+      "delta": "**Looking around**\n\nI will list."
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.reasoning_summary_part.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "cd /x && ls -la"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "cd /x && ls -la"
+     },
+     "result": "a\n[exit 0, 0.1s]"
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "cat a.txt"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "cat a.txt"
+     },
+     "result": "hi\n[exit 0, 0.1s]"
+    }
+   ],
+   [
+    "tool_start",
+    {
+     "name": "bash",
+     "args": {
+      "command": "pytest -q"
+     }
+    }
+   ],
+   [
+    "tool_end",
+    {
+     "name": "bash",
+     "args": {
+      "command": "pytest -q"
+     },
+     "result": "boom\n[exit 1, 2.0s]"
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_text.delta",
+     "data": {
+      "delta": "Done.\n"
+     }
+    }
+   ],
+   [
+    "stream",
+    {
+     "event": "response.output_item.done",
+     "data": {
+      "delta": ""
+     }
+    }
+   ]
+  ],
+  "text": " ├─ Read 1 file, listed 1 directory, ran 1 shell command · 1 failed\n │    $ pytest -q                                                                     exit 1 · 2.0s\n │      boom\n\n ├─ Done.\n"
+ }
+]

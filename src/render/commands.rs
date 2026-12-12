@@ -23,10 +23,11 @@ struct Call {
 }
 
 impl Group {
-    pub fn add(&mut self, log: &ScreenLog, args: &Value, output: Option<String>) {
+    pub fn add(&mut self, log: Option<&ScreenLog>, args: &Value, output: Option<String>) {
         let command = clean(args["command"].as_str().unwrap_or(""));
         let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
         self.calls.lock().unwrap().push(Call { command, result: None, timeout, output });
+        let Some(log) = log else { return };
         if let Some(i) = self.index {
             log.update(i);
         } else {
@@ -48,14 +49,23 @@ impl Group {
         self.calls.lock().unwrap().last().is_some_and(|c| c.result.is_none())
     }
 
-    pub fn end(&self, log: &ScreenLog, result: Option<&str>) {
+    /// A pipe cannot revise earlier output, so print the completed group once, without screen marks.
+    pub fn plain(&self, width: usize) -> Vec<Line> {
+        let mut rows = render(&self.calls.lock().unwrap(), width, false);
+        for seg in rows.iter_mut().flatten() {
+            seg.text = crate::tui::strip_marks(&seg.text);
+        }
+        rows
+    }
+
+    pub fn end(&self, log: Option<&ScreenLog>, result: Option<&str>) {
         {
             let mut calls = self.calls.lock().unwrap();
             let Some(c) = calls.iter_mut().find(|c| c.result.is_none()) else { return };
             c.result = Some(result.unwrap_or(STOPPED).into());
             c.output = None;
         }
-        if let Some(index) = self.index {
+        if let (Some(log), Some(index)) = (log, self.index) {
             log.update(index);
         }
     }
@@ -128,8 +138,22 @@ pub(super) fn parts(result: &str) -> (&str, bool, String) {
     (body, ok, clean(&status))
 }
 
-fn header(c: &Call, width: usize, lead: &str, status: &str, style: &str) -> Line {
-    let mut words = c.command.trim().lines();
+pub(super) fn headless(name: &str, args: &Value, width: usize) -> Line {
+    if name != "bash" {
+        let shown = clean(&crate::pyjson::to_string(args, crate::pyjson::UNICODE));
+        let room = width.min(110).saturating_sub(7 + rich::cell_len(name)).max(12);
+        return vec![seg(BRANCH, "rule"), seg(clean(name), "bold"), seg(format!("({})", fit(&shown, room)), "")];
+    }
+    let command = clean(args["command"].as_str().unwrap_or(""));
+    let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
+    let mut row = vec![seg(BRANCH, "rule"), seg("$ ", "shell")];
+    let room = width.min(110).saturating_sub(rich::line_len(&row) + 1);
+    row.extend(command_parts(&command, timeout, room));
+    row
+}
+
+fn command_parts(command: &str, timeout: Option<f64>, room: usize) -> Line {
+    let mut words = crate::util::splitlines(command.trim());
     let first = words.next().unwrap_or_default();
     let more = words.count();
     let mut notes = match more {
@@ -137,13 +161,21 @@ fn header(c: &Call, width: usize, lead: &str, status: &str, style: &str) -> Line
         1 => " +1 line".into(),
         n => format!(" +{n} lines"),
     };
-    if let Some(t) = c.timeout.filter(|&t| t > 0.0) {
+    if let Some(t) = timeout.filter(|&t| t > 0.0) {
         notes += &format!(" · timeout {}", duration(t));
     }
+    let mut row = vec![seg(fit(first, room.saturating_sub(rich::cell_len(&notes)).max(12)), "")];
+    if !notes.is_empty() {
+        row.push(seg(notes, "dim"));
+    }
+    row
+}
+
+fn header(c: &Call, width: usize, lead: &str, status: &str, style: &str) -> Line {
     let edge = width.min(110).saturating_sub(1);
-    let used = rich::cell_len(lead) + rich::cell_len(status) + rich::cell_len(&notes) + 4;
-    let cmd = fit(first, edge.saturating_sub(used).max(12));
-    let mut row = vec![seg(lead, "rule"), seg("\u{2064}$ ", "shell"), seg(cmd, ""), seg(notes, "dim")];
+    let used = rich::cell_len(lead) + rich::cell_len(status) + 4;
+    let mut row = vec![seg(lead, "rule"), seg("\u{2064}$ ", "shell")];
+    row.extend(command_parts(&c.command, c.timeout, edge.saturating_sub(used)));
     let spaces = edge.saturating_sub(rich::line_len(&row) + rich::cell_len(status)).max(2);
     row.push(seg(" ".repeat(spaces), ""));
     row.push(seg(status, style));

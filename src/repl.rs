@@ -1630,7 +1630,7 @@ mod tests {
     fn staged(window: f64) -> (Staging, Arc<Mutex<Renderer>>, Buf) {
         let buf = Buf::default();
         let mut r = Renderer::new(Box::new(buf.clone()), false);
-        (r.live, r.activity) = (true, true); // as on the full screen, which has the stage
+        r.live = true; // as on the full screen, which has the stage
         let stage = Staging::default();
         stage.stage.lock().unwrap().window = Some(window);
         (stage, Arc::new(Mutex::new(r)), buf)
@@ -1673,12 +1673,12 @@ mod tests {
         // renderer goes on, and the turn's end does not wait out the stage's longest wait
         let buf = Buf::default();
         let mut r = Renderer::new(Box::new(Boom(Arc::default(), buf.clone())), false);
-        (r.live, r.activity) = (true, true);
+        r.live = true;
         let renderer = Arc::new(Mutex::new(r));
         let stage = Arc::new(Staging::default());
         let start = meter::mono() - meter::TOTAL / meter::FPS - 1.0;
         stage.stage.lock().unwrap().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
-        stage.stage.lock().unwrap().held.push(("compaction_start".into(), json!({})));
+        stage.stage.lock().unwrap().held.push(("compaction".into(), json!({})));
         let waiting = {
             let (stage, renderer) = (stage.clone(), renderer.clone());
             std::thread::spawn(move || {
@@ -1700,7 +1700,7 @@ mod tests {
         // it along: a reply's text, and the `tool_end` that ends the activity line's "Running"
         let (armed, buf) = (Arc::new(std::sync::atomic::AtomicBool::new(true)), Buf::default());
         let mut r = Renderer::new(Box::new(Boom(armed.clone(), buf.clone())), false);
-        (r.live, r.activity) = (true, true);
+        r.live = true;
         let args = json!({"command": "sleep 60"});
         r.observe("model_call", &json!({"turn": 1}));
         r.observe("tool_start", &json!({"name": "bash", "args": args, "output": "/nonexistent/t001_c1.txt"}));
@@ -1710,7 +1710,7 @@ mod tests {
         let start = meter::mono() - meter::TOTAL / meter::FPS - 1.0;
         stage.lock().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
         stage.lock().held.extend([
-            ("compaction_start".to_string(), json!({})),
+            ("compaction".to_string(), json!({})),
             ("tool_end".into(), json!({"name": "bash", "args": args, "result": "a\n[exit 0, 0.0s]"})),
             ("model_call".into(), json!({"turn": 2})),
             ("stream".into(), json!({"event": "response.output_text.delta", "data": {"delta": "marker 4b1e\n"}})),
@@ -1756,7 +1756,7 @@ mod tests {
         assert_eq!(line, " ◆ The model edited its own context · 7.8K → ≈1.6K tokens (-80%)");
         assert!((stage.stage.lock().unwrap().estimate.unwrap() - 0.156).abs() < 1e-9);
         // held behind the stage
-        assert!(stage.hold("compaction_start", &json!({})));
+        assert!(stage.hold("compaction", &json!({})));
         // still playing; a second edit meanwhile only moves the bar, and waits its turn
         assert!(stage.tick(&renderer) && text(&buf).is_empty());
         let second = json!({"when": "mid-turn", "tokens_before": 1_560, "tokens_after_est": 3_000});
@@ -1766,10 +1766,9 @@ mod tests {
         assert!(stage.stage.lock().unwrap().slam.is_none());
         let printed = text(&buf);
         let first = printed.find("The model edited its own context · 7.8K").unwrap();
-        let (compacting, last) =
-            (printed.find("compacting the context").unwrap(), printed.rfind("1.6K → ≈3.0K").unwrap());
+        let (compacting, last) = (printed.find("Context compacted").unwrap(), printed.rfind("1.6K → ≈3.0K").unwrap());
         assert!(first < compacting && compacting < last, "{printed}");
-        assert!(!stage.hold("compaction_start", &json!({}))); // the stage is down: on to the renderer
+        assert!(!stage.hold("compaction", &json!({}))); // the stage is down: on to the renderer
     }
 
     #[test]
@@ -1777,9 +1776,9 @@ mod tests {
         let (stage, renderer, buf) = staged(10_000.0);
         let start = meter::mono() - meter::TOTAL / meter::FPS;
         stage.stage.lock().unwrap().slam = Some(Arc::new(meter::Slam::new(0.5, 0.2, "", Some(start), false)));
-        assert!(stage.hold("compaction_start", &json!({})));
+        assert!(stage.hold("compaction", &json!({})));
         assert!(!stage.tick(&renderer));
-        assert!(text(&buf).contains("compacting the context"));
+        assert!(text(&buf).contains("Context compacted"));
         stage.wait(&renderer, false); // nothing to wait for
     }
 
