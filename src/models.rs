@@ -3,8 +3,8 @@ use crate::runtime::{agent, auth, providers};
 use crate::{cli, pyjson, session, util};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex},
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -39,7 +39,7 @@ pub fn discovery_error(error: &str) -> String {
     discovery_failure(error).message
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DiscoveryError {
     pub code: &'static str,
     pub message: String,
@@ -76,13 +76,16 @@ pub(crate) fn discovery_failure(error: &str) -> DiscoveryError {
 }
 
 pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
-    discover(cfg).map_err(|e| e.message)
+    models_now(cfg).map_err(|e| e.message)
 }
+
+const FRESH: Duration = Duration::from_secs(600);
+type Pending = Arc<OnceLock<Result<Vec<String>, DiscoveryError>>>;
 
 #[derive(Default)]
 struct Cache {
     seen: HashMap<String, (Instant, Vec<String>)>,
-    warming: HashSet<String>,
+    warming: HashMap<String, Pending>,
 }
 static LISTS: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
@@ -103,21 +106,43 @@ pub(crate) fn discover(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     Ok(names)
 }
 
-fn models_now(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+pub(crate) fn ready(cfg: &Config) -> bool {
+    LISTS.lock().unwrap().seen.contains_key(&identity(cfg))
+}
+
+/// Start discovery without holding up the first prompt. An early picker joins the same request.
+pub(crate) fn warm(cfg: &Config) {
     let key = identity(cfg);
     let mut cache = LISTS.lock().unwrap();
-    let Some((when, names)) = cache.seen.get(&key).cloned() else {
-        drop(cache);
-        return discover(cfg);
-    };
-    if when.elapsed() >= Duration::from_secs(600) && cache.warming.insert(key.clone()) {
-        let cfg = cfg.clone();
-        std::thread::spawn(move || {
-            let _ = discover(&cfg);
-            LISTS.lock().unwrap().warming.remove(&key);
-        });
+    if cache.warming.contains_key(&key) || cache.seen.get(&key).is_some_and(|(when, _)| when.elapsed() < FRESH) {
+        return;
     }
-    Ok(names)
+    let pending = Pending::default();
+    cache.warming.insert(key.clone(), pending.clone());
+    drop(cache);
+    let cfg = cfg.clone();
+    std::thread::spawn(move || {
+        pending.get_or_init(|| discover(&cfg));
+        LISTS.lock().unwrap().warming.remove(&key);
+    });
+}
+
+fn models_now(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+    let key = identity(cfg);
+    let cache = LISTS.lock().unwrap();
+    if let Some((when, names)) = cache.seen.get(&key).cloned() {
+        drop(cache);
+        if when.elapsed() >= FRESH {
+            warm(cfg);
+        }
+        return Ok(names);
+    }
+    let pending = cache.warming.get(&key).cloned();
+    drop(cache);
+    match pending {
+        Some(request) => request.get_or_init(|| discover(cfg)).clone(),
+        None => discover(cfg),
+    }
 }
 
 pub(crate) fn vertex_guidance() -> String {
@@ -187,6 +212,30 @@ pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_lists_open_immediately_and_refresh_only_their_service() {
+        // A Responses address without a named key returns an empty list without contacting any server.
+        let cfg = |base: &str| json!({"api_base":base}).as_object().unwrap().clone();
+        let first = cfg("https://one.invalid/v1");
+        let other = cfg("https://two.invalid/v1");
+        let key = identity(&first);
+        let stale = Instant::now() - FRESH;
+        {
+            let mut cache = LISTS.lock().unwrap();
+            cache.seen.insert(key.clone(), (stale, vec!["older".into()]));
+            cache.seen.insert(identity(&other), (Instant::now(), vec!["other".into()]));
+        }
+        assert_eq!(list(&first).unwrap(), ["older"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while LISTS.lock().unwrap().warming.contains_key(&key) {
+            assert!(Instant::now() < deadline, "background refresh did not finish");
+            std::thread::yield_now();
+        }
+        assert!(list(&first).unwrap().is_empty());
+        warm(&other);
+        assert_eq!(list(&other).unwrap(), ["other"]);
+    }
+
     #[test]
     fn service_errors_are_classified_without_returning_the_body() {
         assert_eq!(

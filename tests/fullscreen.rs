@@ -45,14 +45,19 @@ impl Pty {
     }
 
     fn start_theme(api_base: &str, piped: bool, args: &[&str], theme: &str) -> Pty {
+        Self::start_config(api_base, piped, args, json!({"theme": theme}))
+    }
+
+    fn start_config(api_base: &str, piped: bool, args: &[&str], options: serde_json::Value) -> Pty {
         let dirs = tempfile::tempdir().unwrap();
         let (home, freehand_home, work) =
             (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
         for d in [&home, &freehand_home, &work] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let settings = json!({"api_base": api_base, "theme": theme, "session_titles": "off",
+        let mut settings = json!({"api_base": api_base, "theme": "dark", "session_titles": "off",
             "projects": {freehand::session::project_key(&work): "trusted"}});
+        settings.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         std::fs::write(freehand_home.join("config.json"), settings.to_string()).unwrap();
         let mut size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
         let (mut master, mut slave) = (0, 0);
@@ -1319,4 +1324,80 @@ fn warn_at_eighty_five_percent_of_the_model_window_after_the_turn() {
     assert_eq!(scrollback.matches("The context is 85% full.").count(), 1, "{scrollback}");
     assert!(scrollback.contains("The model sees this too and can trim its transcript"));
     assert!(!scrollback.contains('\x07'));
+}
+
+#[test]
+fn model_picker_reuses_the_list_fetched_before_it_opens() {
+    let fake = serve(vec![Reply::Status(200, json!({"data":[{"id":"warm-model"}]}).to_string())]);
+    let mut p = Pty::start_config(&fake.base, false, &[], json!({"auth":"none"}));
+    p.wait_for("Ask anything", 1);
+    wait_until(|| p.freehand_home.join("models.json").exists(), "background model list", &p);
+    p.send("/model\r");
+    p.wait_for("warm-model", 1);
+    assert!(!plain(&p.raw()).contains("Listing the models"));
+    p.send("\x1b");
+    p.wait_input("warm-model", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/models");
+    assert!(requests[0].header("authorization").is_none());
+}
+
+#[test]
+fn model_picker_waits_for_the_pending_request_without_blocking_startup_or_sending_a_second_one() {
+    let (send, recv) = mpsc::channel();
+    let fake = serve(vec![Reply::Raw(Box::new(move |stream| {
+        let _ = recv.recv_timeout(WAIT);
+        let data = json!({"data":[{"id":"slow-model"}]});
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{data}");
+    }))]);
+    let mut p = Pty::start_config(&fake.base, false, &[], json!({"auth":"none"}));
+    p.wait_for("Ask anything", 1);
+    wait_until(|| !fake.requests.lock().unwrap().is_empty(), "startup model request", &p);
+    p.send("/model\r");
+    p.wait_for("Listing the models", 1);
+    send.send(()).unwrap();
+    p.wait_for("slow-model", 1);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn model_picker_skips_background_discovery_for_the_connections_saved_list() {
+    let fake = serve(vec![]);
+    let options = json!({"auth":"none","connections":{"current":{
+        "name":"saved", "config":{"api_base":fake.base,"auth":"none"}, "models":["saved-model"]}}});
+    let mut p = Pty::start_config(&fake.base, false, &[], options);
+    p.wait_for("Ask anything", 1);
+    p.send("/model\r");
+    p.wait_for("saved-model", 1);
+    p.send("\x1b");
+    p.wait_input("saved-model", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failed_background_discovery_is_quiet_and_the_picker_can_retry() {
+    let (send, recv) = mpsc::channel();
+    let fake = serve(vec![
+        Reply::Raw(Box::new(move |stream| {
+            let _ = recv.recv_timeout(WAIT);
+            let _ = write!(stream, "HTTP/1.1 503 Error\r\nConnection: close\r\n\r\nprivate diagnostics");
+        })),
+        Reply::Status(200, json!({"data":[{"id":"recovered-list"}]}).to_string()),
+    ]);
+    let mut p = Pty::start_config(&fake.base, false, &[], json!({"auth":"none"}));
+    p.wait_for("Ask anything", 1);
+    wait_until(|| !fake.requests.lock().unwrap().is_empty(), "startup model request", &p);
+    p.send("/model\r");
+    p.wait_for("Listing the models", 1);
+    send.send(()).unwrap();
+    p.wait_input("could not list models", "Ask anything");
+    assert!(!plain(&p.raw()).contains("private diagnostics"));
+    p.send("/model\r");
+    p.wait_for("recovered-list", 1);
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }

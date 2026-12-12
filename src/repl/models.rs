@@ -115,8 +115,8 @@ impl Repl {
         }
         let cfg = self.agent.cfg.clone();
         let got = match &self.log {
-            Some(log) => tui::wait(log, "Listing the models", move |_, _| models::list(&cfg)),
-            None => Some(models::list(&cfg)),
+            Some(log) if !models::ready(&cfg) => tui::wait(log, "Listing the models", move |_, _| models::list(&cfg)),
+            _ => Some(models::list(&cfg)),
         };
         match got {
             Some(Ok(list)) => {

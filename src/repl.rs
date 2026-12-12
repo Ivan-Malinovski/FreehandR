@@ -592,6 +592,9 @@ impl Repl {
     /// The session until the person leaves: on the full screen in a terminal, else with the input drawn in place
     /// below what was printed (the output goes to a file or a pipe).
     pub fn run(mut self, first: Option<String>) -> i32 {
+        if session::saved_models(&self.agent.cfg).is_none() {
+            crate::models::warm(&self.agent.cfg);
+        }
         if std::io::stdout().is_terminal() {
             return Live::run(self, first);
         }
