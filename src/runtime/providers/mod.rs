@@ -96,6 +96,30 @@ pub trait Hooks {
     fn idle_timeout(&self) -> Duration;
 }
 
+/// Direct requests for diagnostics and optional UI features have no agent transcript, tools or retries.
+pub(crate) struct OneShot {
+    pub cancel: Arc<AtomicBool>,
+    pub idle: Duration,
+}
+
+impl Hooks for OneShot {
+    fn sending(&mut self, _: &Map<String, Value>, _: &str, _: &[usize]) {}
+    fn on_stream(&mut self, _: &str, _: &Value) -> Result<(), CallError> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(CallError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn started(&mut self) {}
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+    fn idle_timeout(&self) -> Duration {
+        self.idle
+    }
+}
+
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
     fn api_base(&self) -> &'static str;

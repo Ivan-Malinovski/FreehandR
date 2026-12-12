@@ -1,5 +1,9 @@
 //! Command line entry point: the interactive session, headless runs and the subcommands.
 
+mod check;
+mod maintenance;
+mod stats;
+
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::calltrace;
@@ -202,6 +206,30 @@ pub enum Cmd {
     },
     /// list the skills a session here is told about
     Skills,
+    /// live provider check with a small streamed agent run and a Bash command
+    Check(check::Options),
+    /// token use for Freehand, Codex and Claude Code from local logs
+    Stats {
+        /// time range in days
+        #[arg(long, default_value_t = 7., value_parser = maintenance::days, allow_negative_numbers = true)]
+        days: f64,
+        /// one row per tool and model
+        #[arg(long)]
+        by_model: bool,
+    },
+    /// offline environment and private file permission checks
+    Doctor,
+    /// reclaim space under FREEHAND_HOME
+    Gc {
+        /// remove trash and tool outputs older than this many days
+        #[arg(long, default_value_t = 30., value_parser = maintenance::days, allow_negative_numbers = true)]
+        days: f64,
+        /// list what would be deleted
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// update a Homebrew installation or show how to update this build
+    Update,
     /// open the desktop window: projects, conversations and a composer, on the same sessions
     App,
     /// run the session in $FREEHAND_SESSION (default /freehand) headless: the container mode of the runtime
@@ -209,8 +237,10 @@ pub enum Cmd {
     Run,
 }
 
-const COMMANDS: &[&str] =
-    &["login", "logout", "status", "models", "sessions", "trace", "web", "acp", "mcp", "skills", "app", "run", "help"];
+const COMMANDS: &[&str] = &[
+    "login", "logout", "status", "models", "sessions", "trace", "web", "acp", "mcp", "skills", "stats", "doctor", "gc",
+    "update", "check", "app", "run", "help",
+];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
 /// `freehand "fix the failing test"`: a first word that is not a subcommand is the session's first message. Returns
@@ -334,6 +364,11 @@ pub fn main(argv: Vec<String>) -> i32 {
             }
             Cmd::Mcp { action } => crate::mcp::run(action),
             Cmd::Skills => cmd_skills(),
+            Cmd::Check(opts) => check::run(opts, overrides),
+            Cmd::Doctor => maintenance::doctor(),
+            Cmd::Stats { days, by_model } => stats::report(days, by_model),
+            Cmd::Gc { days, dry_run } => maintenance::gc(days, dry_run),
+            Cmd::Update => maintenance::update(),
             Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
             Cmd::Run => agent::container_main(),
         };

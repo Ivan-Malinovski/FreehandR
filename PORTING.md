@@ -122,8 +122,9 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Workbench files, session Trash, workspaces, file export and promotion, service health and local usage | [routes](src/web/workbench.rs), [folders](src/web/workbench/folders.rs). A session keeps its workspace until removed from Trash. Invalid settings can be backed up and reset. |
 | Git status, history, staging, branches, worktrees, merge-back, remotes, pull requests, project scripts | [Git](src/web/workbench/git.rs), [header and workflow](src/web/workbench/git/flow.rs), [personal scripts](src/web/workbench/scripts.rs). Worktrees inherit the selected project's trust and appear under it. |
 | Browser preferences, sign-in, skills, MCP, connection profiles and per-connection model lists | [settings](src/web/settings.rs), [validation](src/web/workbench/advanced.rs), [connections](src/web/workbench/connections.rs). Saving a profile does not contact the provider. A live check refreshes the picker cache and keeps the saved list. |
-| Plan limits | [limits.py](src/web/workbench/limits.rs) asks the local Codex CLI for actual windows, with a one-minute cache. Browser errors omit third-party diagnostic text and raw npm output. |
+| Plan limits | [plan reader](src/web/workbench/limits.rs) asks the local Codex CLI for actual windows, with a one-minute cache. Browser errors omit third-party diagnostic text and raw npm output. |
 | Integrated terminals | [POSIX PTYs](src/web/terminals.rs) support input, resizing, interruption and bounded scrollback. Each belongs to one session. Commands and output stay out of the transcript. |
+| `stats`, `doctor`, `gc`, `update`, `check` | [usage reports](src/cli/stats.rs), [maintenance](src/cli/maintenance.rs), [live provider diagnostics](src/cli/check.rs). Cleanup skips locked sessions, locked snapshot repositories and linked directory trees. Update uses Homebrew for the cask and prints source or release instructions for other builds. |
 | Desktop interface | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
@@ -132,7 +133,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | --- | --- | --- |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
-| `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `stats.py` | |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
