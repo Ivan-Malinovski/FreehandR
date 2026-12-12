@@ -5,7 +5,7 @@ use crate::{
     mcp,
     runtime::{
         agent::{self, VERSION},
-        auth, providers,
+        auth, copilot, providers,
     },
     session,
     util::{self, s, Obj},
@@ -48,11 +48,13 @@ pub(super) fn credentials() -> Vec<Value> {
     let account = store.active().unwrap_or_default();
     let signed = util::truthy(account.get("refresh_token"));
     let detail = account.get("email").or_else(|| account.get("plan")).and_then(Value::as_str).unwrap_or("");
+    let ready = copilot::ready();
     let mut rows = vec![
         json!({"id":"chatgpt","name":"ChatGPT","label":"ChatGPT","present":signed,"primary":true,
             "source":if signed{"sign-in"}else{""},"detail":if signed{detail}else{""}}),
-        json!({"id":"copilot","name":"GitHub Copilot","label":"GitHub Copilot","present":false,
-            "primary":true,"provider":providers::COPILOT,"source":"","detail":""}),
+        json!({"id":"copilot","name":"GitHub Copilot","label":"GitHub Copilot","present":ready,
+            "primary":true,"provider":providers::COPILOT,"source":if ready{"sign-in"}else{""},
+            "detail":s(&copilot::cached_status(),"login")}),
     ];
     let saved = store.api_keys();
     for svc in session::services() {
@@ -133,6 +135,8 @@ fn sign_out(service: &str) -> Result<()> {
         store.set_api_key(env, None)?;
     } else if service == "chatgpt" {
         auth::logout(&store);
+    } else if service == providers::COPILOT {
+        copilot::logout().map_err(|e| Error::bad(&e))?;
     } else {
         return Err(Error::bad("There is no such credential."));
     }
@@ -147,6 +151,45 @@ pub(super) struct SignIn {
 impl SignIn {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+    fn copilot(&mut self, agreed: bool) -> Result<Value> {
+        if !copilot::available() {
+            return Err(Error::bad(copilot::INSTALL));
+        }
+        if !agreed {
+            return Ok(json!({"signin":{"service":"copilot","consent":copilot::storage(),"url":null,
+                "code":null,"error":null,"done":false}}));
+        }
+        let last = self.view();
+        if last["service"] == "copilot"
+            && last["done"] != true
+            && last["error"].is_null()
+            && !self.cancel.load(Ordering::SeqCst)
+        {
+            return Ok(json!({"signin":last}));
+        }
+        self.cancel();
+        let state = Arc::new(Mutex::new(json!({"service":"copilot","url":null,"code":null,"error":null,"done":false})));
+        self.state = state.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (send, ready) = mpsc::channel();
+        std::thread::Builder::new().name("freehand-copilot-signin".into()).spawn(move || {
+            let result = copilot::login(&cancel, |url, code| {
+                let mut current = state.lock().unwrap();
+                current["url"] = json!(url);
+                current["code"] = json!(code);
+                let _ = send.send(());
+            });
+            let mut current = state.lock().unwrap();
+            match result {
+                Ok(_) => current["done"] = json!(true),
+                Err(e) => current["error"] = json!(e),
+            }
+            let _ = send.send(());
+        })?;
+        let _ = ready.recv_timeout(Duration::from_secs(1));
+        Ok(json!({"signin":self.view()}))
     }
     fn start(&mut self) -> Result<Value> {
         self.cancel();
@@ -286,6 +329,9 @@ impl Hub {
         match action {
             "settings" => preference(d)?,
             "login" if service == "chatgpt" => return self.signin.lock().unwrap().start(),
+            "login" if service == providers::COPILOT => {
+                return self.signin.lock().unwrap().copilot(d["allow_plaintext"] == true);
+            }
             "login" => save_key(service, d)?,
             "provider" => {
                 let (provider, extra) = builtin(service)?;

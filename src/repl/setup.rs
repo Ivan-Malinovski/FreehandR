@@ -1,7 +1,7 @@
 //! Interactive sign-in uses the same credential store and service presets as the command line.
 use super::Repl;
 use crate::cli::{self, KEY_SERVICES};
-use crate::runtime::auth;
+use crate::runtime::{auth, copilot};
 use crate::session;
 use crate::tui::{self, Choices, ScreenLog};
 use crate::util;
@@ -40,7 +40,7 @@ impl Repl {
             Some(0) => self.login_chatgpt(&log),
             Some(i @ (1 | 2)) => self.login_service(&log, KEY_SERVICES[i - 1].0, false),
             Some(3) => self.other_service(&log),
-            Some(4) => Err("Copilot sign-in requires the optional GitHub Copilot SDK.".into()),
+            Some(4) => self.login_copilot(&log),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -78,6 +78,36 @@ impl Repl {
             ),
             "dim",
         );
+        Ok(())
+    }
+
+    fn login_copilot(&self, log: &ScreenLog) -> Result<(), String> {
+        let options = pairs(&[("Continue", "shows a GitHub device code next"), ("Cancel", "nothing is saved")]);
+        if Choices::new("Keep the GitHub sign-in in a file?", options)
+            .fixed()
+            .subtitle(&copilot::storage_notice())
+            .pick(log)
+            != Some(0)
+        {
+            self.report("Copilot sign-in cancelled; nothing was saved.", "dim");
+            return Ok(());
+        }
+        let result = tui::wait(log, "Waiting for GitHub Copilot sign-in", |flag, notes| {
+            copilot::login(&flag, |url, code| {
+                let _ = notes.send(format!("Open {url} and enter code {code}."));
+                if cli::remote_sign_in(auth::DEFAULT_PORT).is_none() {
+                    auth::open_browser(url);
+                }
+            })
+        });
+        let Some(result) = result else {
+            self.report("Stopped waiting for the browser.", "dim");
+            return Ok(());
+        };
+        let who = result.map_err(|e| format!("Copilot sign-in failed: {e}"))?;
+        session::set_default_provider(crate::runtime::providers::COPILOT, &Map::new())?;
+        self.report(&format!("Signed in with GitHub Copilot as {who}."), "dim");
+        self.report("Requests use your Copilot subscription and are subject to its usage limits and billing.", "dim");
         Ok(())
     }
 

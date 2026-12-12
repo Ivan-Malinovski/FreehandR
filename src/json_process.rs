@@ -54,6 +54,15 @@ fn drain_errors(mut stream: impl Read, tail: Arc<Mutex<String>>, secrets: Vec<St
 
 impl Process {
     pub(crate) fn start(cmd: &mut Command, own_group: bool, secrets: Option<Vec<String>>) -> Result<Self> {
+        Self::spawn(cmd, own_group, secrets, false)
+    }
+
+    /// A private protocol without any diagnostic lines. Malformed replies terminate the stream.
+    pub(crate) fn strict(cmd: &mut Command) -> Result<Self> {
+        Self::spawn(cmd, true, None, true)
+    }
+
+    fn spawn(cmd: &mut Command, own_group: bool, secrets: Option<Vec<String>>, strict: bool) -> Result<Self> {
         if own_group {
             cmd.process_group(0);
         }
@@ -89,6 +98,9 @@ impl Process {
                     if tx.send(msg).is_err() {
                         break;
                     }
+                } else if strict {
+                    let _ = tx.send(Value::Null);
+                    break;
                 }
             }
         });

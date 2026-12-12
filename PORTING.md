@@ -68,6 +68,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `src/freehand/runtime/agent.py` | [src/runtime/agent.rs](src/runtime/agent.rs) (loop, retries, notes, transcript edits); [src/runtime/images.rs](src/runtime/images.rs); [src/runtime/pricing.rs](src/runtime/pricing.rs) |
 | `src/freehand/runtime/providers.py` | [src/runtime/providers/](src/runtime/providers): `mod.rs` (trait, shared code), `responses.rs`, `chat.rs`, `anthropic.rs`, `convert.rs` (transcript conversion between APIs) |
 | `src/freehand/runtime/wsclient.py`, `providers.py` | [WebSocket transport](src/runtime/wsclient.rs), [connection and proxy](src/runtime/wsclient/connect.rs), [loopback tests](tests/steering.rs) |
+| `src/freehand/runtime/copilot.py`, `copilot_bridge.py` | [SDK transport](src/runtime/copilot.rs), [embedded adapter](assets/copilot_bridge.py), [desktop sign-in](src/gui/copilot.rs) |
 | `src/freehand/runtime/compaction.py` | [src/runtime/compaction.rs](src/runtime/compaction.rs) |
 | `src/freehand/runtime/auth.py` | [src/runtime/auth.rs](src/runtime/auth.rs) (ChatGPT sign-in, `auth.json`) |
 | `src/freehand/runtime/calltrace.py` | [src/runtime/calltrace.rs](src/runtime/calltrace.rs) |
@@ -109,6 +110,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Resume replay, /copy and /copy code, /diff, /undo, Esc Esc rewind | ported, including recovery after an explicit overwrite |
 | Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal, native app, web and ACP sessions |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
+| GitHub Copilot | [Setup and sign-in](docs/copilot.md). The optional official Python SDK runs out of process. The Rust loop owns Bash, cancellation, the editable history and call trace. |
 | Vertex AI and Vertex AI Claude | [Application Default Credentials](src/runtime/auth/google.rs) uses Google’s Rust SDK for refresh. `login vertex` and `login vertex-claude` save the project and route only. The existing Google sign-in stays outside Freehand. |
 | Headless mode `-p`, with `--json` events (schema 1), and on a terminal the activity line on stderr (`ui.Spinner`) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /login /logout /mouse /help /quit` and `!command`, on the alternate screen with the conversation in a log above the input; the input stays live while the model works (Enter queues a message, ↑ takes it back, Esc or Ctrl-C stops the turn) and the log is left in the terminal on exit. While the model works, the activity line above the input (`ui.Session.activity`: what the model does, the turn's clock, the tokens streamed, a running command with its clock and last lines, the queued messages) and the context bar's slam when the context is edited (`meter.py`, `tui.play_slam`) | ported, simpler than Python |
@@ -137,7 +139,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | In `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
-| GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Harbor benchmark integration | `integrations/harbor.py` | |
 
 ## Known differences

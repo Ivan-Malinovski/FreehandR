@@ -21,7 +21,7 @@ pub const COPILOT: &str = "copilot";
 pub const RESPONSES: &str = "openai-responses";
 pub const ANTHROPIC: &str = "anthropic";
 pub const CHAT: &str = "openai-chat";
-pub const NAMES: &[&str] = &[RESPONSES, CHAT, ANTHROPIC];
+pub const NAMES: &[&str] = &[RESPONSES, CHAT, ANTHROPIC, COPILOT];
 
 pub const IMAGE_REMOVED: &str =
     "[harness] an attached image was removed because the API rejected it as invalid image data]";
@@ -157,9 +157,7 @@ pub fn get(name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
         RESPONSES => Ok(Arc::new(responses::Responses)),
         CHAT => Ok(Arc::new(chat::Chat)),
         ANTHROPIC => Ok(Arc::new(anthropic::Anthropic)),
-        COPILOT => Err("the copilot provider needs GitHub's Copilot SDK, which the Rust port does not include; use \
-                        the Python Freehand for Copilot"
-            .into()),
+        COPILOT => Ok(Arc::new(super::copilot::Copilot::default())),
         other => Err(format!("unknown provider '{other}'; choose one of {}", NAMES.join(", "))),
     }
 }

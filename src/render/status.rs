@@ -28,6 +28,9 @@ fn credentials(cfg: &Object, meta: &Object) -> Vec<String> {
         let used = if plan { " (in use)" } else { "" };
         found.push(format!("ChatGPT sign-in ({who}){usage}{used}"));
     }
+    if crate::runtime::copilot::ready() {
+        found.push("GitHub Copilot (official runtime)".into());
+    }
     let saved = store.api_keys();
     let names: BTreeSet<_> =
         KEY_SERVICES.iter().map(|service| service.3).chain(saved.keys().map(String::as_str)).collect();

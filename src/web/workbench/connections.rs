@@ -35,7 +35,8 @@ pub(in crate::web) fn credential(cfg: &Obj) -> Value {
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
     }
     if provider(cfg) == COPILOT {
-        return json!({"source":"","ready":false,"variable":"COPILOT_GITHUB_TOKEN",
+        let ready = crate::runtime::copilot::ready();
+        return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"COPILOT_GITHUB_TOKEN",
             "saved":false});
     }
     let source = if mode == "none" {

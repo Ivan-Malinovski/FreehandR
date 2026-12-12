@@ -130,6 +130,11 @@ pub(crate) fn vertex_guidance() -> String {
 
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let name = setting(cfg, "provider", providers::RESPONSES);
+    if name == providers::COPILOT {
+        return crate::runtime::copilot::models()
+            .map(|rows| rows.into_iter().map(|r| r.0).collect())
+            .map_err(DiscoveryError::credentials);
+    }
     let base = setting(cfg, "api_base", providers::defaults(name).0);
     let mode = setting(cfg, "auth", "auto");
     let key = |cfg: &Config| providers::api_key(setting(cfg, "api_key_env", ""));

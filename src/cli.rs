@@ -8,8 +8,8 @@ use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::calltrace;
 use crate::runtime::http;
-use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
-use crate::runtime::{agent::Shared, auth};
+use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
+use crate::runtime::{agent::Shared, auth, copilot};
 use crate::session;
 use crate::util;
 use clap::{Parser, Subcommand};
@@ -74,8 +74,8 @@ pub struct Cli {
     /// reasoning effort for this session (none: thinking off)
     #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh", "max"])]
     pub effort: Option<String>,
-    /// the model API: OpenAI Responses (default), Anthropic, or OpenAI-compatible Chat Completions (--api-base)
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT])]
+    /// the model API: OpenAI Responses (default), Anthropic, Chat Completions (--api-base) or GitHub Copilot
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
     pub provider: Option<String>,
     /// API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     #[arg(long)]
@@ -92,7 +92,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Continue with ChatGPT (your ChatGPT plan), or save an API key: `login openai`, `login anthropic`
+    /// Sign in with ChatGPT or GitHub Copilot, or save a key with `login openai` or `login anthropic`
     Login {
         /// chatgpt (the default) signs in through the browser; the others ask for an API key
         #[arg(default_value = "chatgpt")]
@@ -125,6 +125,9 @@ pub enum Cmd {
         /// print the sign-in link instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+        /// Copilot only: agree to keep the GitHub sign-in in a file under the private Freehand home
+        #[arg(long)]
+        allow_plaintext: bool,
     },
     /// revoke and remove the ChatGPT sign-in, or remove a saved API key
     Logout {
@@ -139,7 +142,7 @@ pub enum Cmd {
     /// list the models you can use
     Models {
         /// default: the provider of new sessions
-        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT])]
+        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
         provider: Option<String>,
         /// refresh model capabilities and pricing from the catalog
         #[arg(long)]
@@ -356,6 +359,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 new_account,
                 port,
                 no_browser,
+                allow_plaintext,
             } => cmd_login(
                 &service,
                 key_env,
@@ -367,6 +371,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 new_account,
                 port,
                 no_browser,
+                allow_plaintext,
             ),
             Cmd::Logout { service, key_env } => cmd_logout(&service, key_env),
             Cmd::Status => cmd_status(),
@@ -715,7 +720,8 @@ pub(crate) fn save_key(
     model: Option<&str>,
 ) -> Result<(Vec<String>, bool), String> {
     let store = auth::Store::default();
-    let others = store.has_login() || KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
+    let others =
+        store.has_login() || copilot::ready() || KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
     store.set_api_key(name, Some(key)).map_err(|e| e.to_string())?;
     let mut said = vec![format!(
         "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
@@ -792,6 +798,7 @@ fn cmd_login(
     new_account: bool,
     port: u16,
     no_browser: bool,
+    allow_plaintext: bool,
 ) -> i32 {
     if key_env.is_none() && matches!(service, "vertex" | "vertex-claude") {
         let svc = session::service(service).unwrap();
@@ -810,9 +817,8 @@ fn cmd_login(
         }
         return 0;
     }
-    if key_env.is_none() && service == "copilot" {
-        eprintln!("{service} is not supported by the Rust port of Freehand; use the Python Freehand for it.");
-        return 1;
+    if key_env.is_none() && service == COPILOT {
+        return login_copilot(default, no_browser, allow_plaintext);
     }
     let target: Option<(String, Option<&str>, String)> = match &key_env {
         Some(env) => Some((env.clone(), None, env.clone())),
@@ -820,7 +826,7 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Services: chatgpt, vertex, vertex-claude, {}.",
+            "Unknown service '{service}'. Services: chatgpt, copilot, vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
         return 2;
@@ -934,7 +940,71 @@ Freehand's weekly share or check your usage at {}\n",
     0
 }
 
+fn login_copilot(default: bool, no_browser: bool, allow_plaintext: bool) -> i32 {
+    if !allow_plaintext {
+        println!("{}", copilot::storage_notice());
+        if !std::io::stdin().is_terminal() {
+            eprintln!(
+                "Copilot sign-in needs your agreement to that: pass --allow-plaintext, or use a supported \
+                environment token; see docs/copilot.md."
+            );
+            return 1;
+        }
+        print!("Keep the sign-in in that file? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+            println!("Nothing was saved.");
+            return 1;
+        }
+    }
+    println!("Starting the official Copilot runtime (first use may download it).");
+    let _ = std::io::stdout().flush();
+    let shared = Arc::new(Shared::default());
+    watch_interrupts(&shared);
+    let who = match copilot::login(&shared.cancel, |url, code| {
+        println!("Open {url} and enter code {code}.");
+        let _ = std::io::stdout().flush();
+        if !no_browser {
+            auth::open_browser(url);
+        }
+    }) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("Copilot sign-in failed: {e}");
+            return 1;
+        }
+    };
+    println!("Signed in with GitHub Copilot as {who}.");
+    println!("Requests use your Copilot subscription and are subject to its usage limits and billing.");
+    if default {
+        if let Err(e) = session::set_default_provider(COPILOT, &Map::new()) {
+            eprintln!("{e}");
+            return 1;
+        }
+    } else {
+        println!("Use `freehand --provider copilot`, or sign in with --default for new sessions.");
+    }
+    0
+}
+
 fn cmd_logout(service: &str, key_env: Option<String>) -> i32 {
+    if key_env.is_none() && service == COPILOT {
+        let still_signed = match copilot::logout() {
+            Ok(still_signed) => still_signed,
+            Err(e) => {
+                eprintln!("Copilot sign-out failed: {e}");
+                return 1;
+            }
+        };
+        println!("Removed the active Copilot-managed sign-in. Credentials are managed by the official SDK runtime.");
+        if still_signed {
+            println!("Another credential source remains active; check COPILOT_GITHUB_TOKEN, GH_TOKEN and gh auth.");
+        }
+        println!("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.");
+        return 0;
+    }
     let store = auth::Store::default();
     let target = match &key_env {
         Some(env) => Some((env.clone(), env.clone())),
@@ -1013,6 +1083,10 @@ fn cmd_status() -> i32 {
     if found.is_empty() {
         println!("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).");
     }
+    let copilot_ready = copilot::ready();
+    if copilot_ready {
+        println!("GitHub Copilot: configured (official runtime verifies credentials when used).");
+    }
     let settings = session::load_settings();
     println!(
         "Provider of new sessions: {}{}",
@@ -1020,7 +1094,7 @@ fn cmd_status() -> i32 {
         if session::gateway().is_some() { " (through the gateway in config.json)" } else { "" }
     );
     println!("Credentials: {}", store.path.display());
-    if signed_in || !found.is_empty() {
+    if signed_in || !found.is_empty() || copilot_ready {
         0
     } else {
         1
@@ -1029,6 +1103,9 @@ fn cmd_status() -> i32 {
 
 /// A service's model list: (slug, display name, context window), cached in models.json.
 pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, String, Option<i64>)>, String> {
+    if name == COPILOT {
+        return copilot::models();
+    }
     let timeout = Duration::from_secs(5);
     let int = |m: &Value, keys: &[&str]| keys.iter().find_map(|k| m.get(*k).and_then(Value::as_i64));
     let models: Vec<(String, String, Option<i64>)> = if name == ANTHROPIC {
@@ -1118,6 +1195,20 @@ fn cmd_models(provider: Option<String>) -> i32 {
         .clone()
         .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| RESPONSES.into());
+    if name == COPILOT {
+        return match copilot::models() {
+            Ok(list) => {
+                for (slug, _, _) in list {
+                    println!("{slug}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("Could not list Copilot models: {e}");
+                1
+            }
+        };
+    }
     let default_base = providers::defaults(&name).0;
     let mine = settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name;
     let pick = |k: &str| -> Option<String> {

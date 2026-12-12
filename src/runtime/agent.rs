@@ -1151,6 +1151,9 @@ each got an error result. Re-run them if still needed."
 
     /// The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none".
     pub fn credentials(&self, force_refresh: bool) -> Result<(Option<String>, &'static str), AuthError> {
+        if self.provider.name() == providers::COPILOT {
+            return Ok((None, "copilot"));
+        }
         let cfg = self.summary_input.as_ref().map(|s| &s.cfg).unwrap_or(&self.cfg);
         let mode = cfg.get("auth").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("auto");
         if mode == "google" {
@@ -1477,6 +1480,9 @@ because waiting does not start a server"),
         let s = exc.status;
         match s {
             0 => format!("No answer from {host}{retried}: {detail}"),
+            401 if self.provider.name() == providers::COPILOT => {
+                "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again.".into()
+            }
             401 => {
                 let fix = match env {
                     _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
@@ -2254,7 +2260,7 @@ because waiting does not start a server"),
             let item = match self.provider.name() {
                 providers::RESPONSES => json!({"type":"message","role":"assistant",
                     "content":[{"type":"output_text","text":text}]}),
-                providers::CHAT => json!({"role":"assistant","content":text}),
+                providers::CHAT | providers::COPILOT => json!({"role":"assistant","content":text}),
                 providers::ANTHROPIC => json!({"role":"assistant","content":[{"type":"text","text":text}]}),
                 _ => return None,
             };

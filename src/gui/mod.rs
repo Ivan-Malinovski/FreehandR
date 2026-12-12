@@ -3,6 +3,7 @@
 //! No browser and no web page: the window runs the same agent runtime as the command line, on the same session
 //! files and the same settings (config.json's `web_theme`, `show_thinking` and `web_projects`).
 
+mod copilot;
 mod icons;
 mod jobs;
 mod md;
@@ -91,6 +92,8 @@ struct App {
     /// Signed in with ChatGPT, as the last `freehand status` found it.
     signed_in: bool,
     login: Option<(Job, &'static str)>,
+    device: Option<copilot::DeviceLogin>,
+    consent: bool,
     /// The service whose key is being typed, an index into KEY_SERVICES.
     key_open: Option<usize>,
     /// The environment variables a key is saved under in auth.json, as the last `freehand status` found them.
@@ -136,6 +139,8 @@ impl App {
             status: None,
             signed_in: auth::Store::default().has_login(),
             login: None,
+            device: None,
+            consent: false,
             key_open: None,
             saved_keys: auth::Store::default().api_keys().keys().cloned().collect(),
             key_text: String::new(),
@@ -260,6 +265,7 @@ impl App {
 
     /// Collect finished background work.
     fn poll(&mut self) {
+        self.poll_copilot();
         let mut ended = false;
         let shown = self.current;
         for (i, o) in self.open.iter_mut().enumerate() {
@@ -865,6 +871,10 @@ impl App {
                 if r.should_close() {
                     keep = false;
                 }
+                if !keep {
+                    self.device = None;
+                    self.consent = false;
+                }
                 Dialog::Settings
             }
         };
@@ -921,7 +931,7 @@ impl App {
             }
         });
         group_label(ui, "ChatGPT", p);
-        let working = self.login.is_some();
+        let working = self.login.is_some() || self.device.is_some();
         group(ui, p, |ui| {
             let detail = chatgpt_detail(auth::Store::default().active().filter(|_| self.signed_in));
             detail_row(ui, "ChatGPT plan", &detail, p, |ui| {
@@ -943,6 +953,7 @@ impl App {
                 ui.label(RichText::new(text).font(theme::font(12.5)).color(p.muted));
             });
         }
+        self.copilot_row(ui, p);
         group_label(ui, "API keys", p);
         group(ui, p, |ui| {
             let env_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());

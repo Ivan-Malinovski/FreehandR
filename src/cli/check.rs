@@ -13,7 +13,7 @@ pub struct Options {
     /// service preset, e.g. gemini or deepseek
     #[arg(value_parser = clap::builder::PossibleValuesParser::new(KEY_SERVICES.iter().map(|s|s.0)))]
     service: Option<String>,
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT])]
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
     provider: Option<String>,
     #[arg(long)]
     api_base: Option<String>,
@@ -197,7 +197,7 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
             return 1;
         }
         println!("Freehand {RUST_VERSION} check: {name} at {}", util::clean(&base));
-        let token = if get("auth") == "none" { None } else { providers::api_key(&env) };
+        let token = if name == COPILOT || get("auth") == "none" { None } else { providers::api_key(&env) };
         let mut model = get("model");
         match fetch_models(&name, token.as_deref().unwrap_or_default(), &base) {
             Ok(models) => {

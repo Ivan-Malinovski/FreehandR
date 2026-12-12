@@ -877,3 +877,57 @@ fn vertex_profiles_use_the_google_sign_in_and_offer_guidance_instead_of_sending_
     assert_eq!(status, 502);
     assert!(error["error"].as_str().unwrap().contains("enter a model ID"));
 }
+
+#[test]
+fn copilot_sign_in_requires_consent_and_only_sends_the_public_verification_fields() {
+    let (tmp, cwd, home, mut cmd) = sandbox();
+    let adapter = home.join("adapter");
+    std::fs::write(
+        &adapter,
+        r#"#!/usr/bin/env python3
+import json,os,sys,time
+op=json.loads(sys.stdin.readline())
+with open(os.path.join(os.environ["FREEHAND_HOME"],"invoked"),"a") as f:
+    print(op["operation"],file=f)
+if op["operation"]=="login":
+    assert op["allow_plaintext"] is True
+    print(json.dumps({"login":{"url":"https://github.com/login/device","code":str(os.getpid()),"omit":1}}),flush=True)
+    time.sleep(.50)
+print(json.dumps({"result":{"authenticated":op["operation"]!="logout","login":"demo","omit":1}}),flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cmd.env("FREEHAND_COPILOT_PYTHON", &adapter);
+    let app = App::launch(tmp, cwd, home, cmd);
+    for body in [json!({"service":"copilot"}), json!({"service":"copilot","allow_plaintext":"true"})] {
+        let start = app.ok("/api/login", body);
+        assert_eq!(start["signin"]["consent"], json!(app.home.join("copilot-sdk")));
+        assert!(start["signin"]["code"].is_null());
+        assert!(!app.home.join("invoked").exists());
+    }
+    let login = json!({"service":"copilot","allow_plaintext":true});
+    let first = app.ok("/api/login", login.clone());
+    let status = &first["signin"];
+    assert!(status.get("omit").is_none() && status["code"].is_string());
+    assert_eq!(status["url"], "https://github.com/login/device");
+    let again = app.ok("/api/login", login);
+    assert!(again["signin"]["code"] == status["code"]);
+    let end = Instant::now() + Duration::from_secs(5);
+    let settings = loop {
+        let data = app.get("/api/settings");
+        if data["signin"]["done"] == true {
+            break data;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let row = settings["credentials"].as_array().unwrap().iter().find(|v| v["id"] == "copilot").unwrap();
+    assert!(row["present"] == true && row["detail"] == "demo" && row.get("omit").is_none());
+    app.ok("/api/provider", json!({"service":"copilot"}));
+    let cfg = util::read_json(&app.home.join("config.json")).unwrap();
+    assert_eq!(cfg["provider"], "copilot");
+    app.ok("/api/logout", json!({"service":"copilot"}));
+    assert_eq!(std::fs::read_to_string(app.home.join("invoked")).unwrap(), "login\nlogout\n");
+    assert!(!app.home.join("auth.json").exists());
+}

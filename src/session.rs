@@ -715,7 +715,7 @@ fn uuid_hex(n: usize) -> String {
 pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     let name = cfg.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(RESPONSES);
     if name == providers::COPILOT {
-        return Some("GitHub Copilot is not supported by the Rust port of Freehand.".into());
+        return crate::runtime::copilot::problem();
     }
     let default_base = providers::defaults(name).0;
     let mode = cfg.get("auth").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("auto");

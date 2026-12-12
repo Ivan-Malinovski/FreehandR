@@ -215,6 +215,14 @@ impl Chat {
         self.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string()
     }
 
+    /// A new default can follow an unsent draft, but a started conversation owns its connection.
+    #[cfg(feature = "gui")]
+    pub(crate) fn refresh_default(&mut self) {
+        if self.dir.is_none() && !self.overrides.contains_key("provider") {
+            self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+        }
+    }
+
     pub fn provider(&self) -> String {
         self.cfg.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES).to_string()
     }
