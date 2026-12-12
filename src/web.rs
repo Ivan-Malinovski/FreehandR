@@ -7,6 +7,7 @@ mod http;
 mod live;
 mod preview;
 mod routes;
+mod settings;
 mod sidebar;
 mod storage;
 mod terminals;
@@ -70,6 +71,7 @@ struct Hub {
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
     started: f64,
     workbench_lock: Mutex<()>,
+    signin: Mutex<settings::SignIn>,
     terminals: terminals::Terminals,
     pull_requests: workbench::git::PullRequests,
     build: String,
@@ -89,6 +91,7 @@ impl Hub {
             sessions: Mutex::default(),
             started: crate::util::now(),
             workbench_lock: Mutex::default(),
+            signin: Mutex::default(),
             terminals: terminals::Terminals::default(),
             pull_requests: workbench::git::PullRequests::default(),
             build: if background { daemon::build()? } else { String::new() },
@@ -192,6 +195,7 @@ impl Hub {
         }
         self.closing.store(true, Ordering::Release);
         drop(listener);
+        self.signin.lock().unwrap().cancel();
         self.terminals.close();
         let sessions = self.sessions.lock().unwrap().values().cloned().collect::<Vec<_>>();
         for c in &sessions {

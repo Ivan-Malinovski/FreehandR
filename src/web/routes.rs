@@ -141,10 +141,18 @@ impl Hub {
             }
             ["api", "state"] => self.overview(q)?,
             ["api", "commands"] => self.commands(q)?,
+            ["api", "settings"] => self.settings(q)?,
+            ["api", "mcp", name, "tools"] => super::settings::tools(name)?,
             ["api", "files"] => self.files(q)?,
             ["api", "models"] => {
                 let cwd = self.location(q)?;
-                models_reply(&session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new()))?
+                let cwd = cwd.as_deref().unwrap_or(&self.cwd);
+                let cfg = if s(q, "connection").is_empty() {
+                    session::new_config(cwd, true, &Obj::new())
+                } else {
+                    super::workbench::connections::picker(s(q, "connection"), cwd)?
+                };
+                models_reply(&cfg)?
             }
             ["api", "archived"] => self.archived(q),
             ["api", "search"] => self.search(q)?,
@@ -215,6 +223,7 @@ impl Hub {
                 Ok(json!({"ok":true}))
             }
             ["api", "sessions"] => self.create(d),
+            ["api", action @ ("settings" | "login" | "logout" | "provider" | "mcp")] => self.settings_post(action, d),
             ["api", "projects"] => {
                 let on = d["remove"] != true;
                 let path = if on { self.folder(s(d, "path"))? } else { Path::new(s(d, "path")).into() };

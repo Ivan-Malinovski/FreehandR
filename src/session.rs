@@ -574,7 +574,7 @@ pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value
 }
 
 /// (provider, api_base, api_key_env, auth mode, gateway): what makes two connections the same.
-fn identity(config: &Map<String, Value>) -> (String, String, String, String, Value) {
+pub(crate) fn identity(config: &Map<String, Value>) -> (String, String, String, String, Value) {
     let name =
         config.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(RESPONSES).to_string();
     let default_base = providers::defaults(&name).0;
@@ -605,7 +605,17 @@ fn connection_label(config: &Map<String, Value>) -> String {
         return "Gateway".into();
     }
     let (name, base, env, _, _) = identity(config);
-    for s in services() {
+    if let Some(s) = service_of(&name, &base) {
+        if env == s.api_key_env.unwrap_or("") {
+            return s.label.into();
+        }
+    }
+    "Current connection".into()
+}
+
+pub(crate) fn service_of(name: &str, base: &str) -> Option<&'static Service> {
+    let base = base.trim_end_matches('/');
+    services().iter().find(|s| {
         let own = s.api_base.unwrap_or(providers::defaults(s.provider).0).trim_end_matches('/');
         let mut pattern = regex::escape(own);
         for place in ["region", "resource", "project"] {
@@ -613,13 +623,43 @@ fn connection_label(config: &Map<String, Value>) -> String {
             let inner = rule.as_str().trim_start_matches('^').trim_end_matches('$');
             pattern = pattern.replace(&regex::escape(&format!("{{{place}}}")), inner);
         }
-        let same_base = Regex::new(&format!("^{pattern}$")).map(|r| r.is_match(&base)).unwrap_or(false);
-        let preset_env = s.api_key_env.unwrap_or(""); // none (Vertex): an address of its own, signed another way
-        if s.provider == name && same_base && env == preset_env {
-            return s.label.into();
-        }
+        let same_base = Regex::new(&format!("^{pattern}$")).map(|r| r.is_match(base)).unwrap_or(false);
+        s.provider == name && same_base
+    })
+}
+
+pub(crate) fn materialize(data: &mut Map<String, Value>) -> Result<(), String> {
+    data.entry("connections").or_insert(json!({}));
+    let profiles = data["connections"].as_object().filter(|p| p.len() <= 100).ok_or("Invalid connection profiles.")?;
+    if !profiles.values().all(|p| p["name"].is_string() && p["config"].is_object()) {
+        return Err("Each saved connection needs an ID, a name and a configuration object.".into());
     }
-    "Current connection".into()
+    let active = data.get("active_connection").and_then(Value::as_str).unwrap_or("");
+    if active.is_empty() || !profiles.contains_key(active) {
+        if profiles.len() == 100 {
+            return Err("Choose an active connection in config.json before adding another.".into());
+        }
+        let cid = if profiles.contains_key("current") { uuid_hex(12) } else { "current".into() };
+        let config = config_of(data);
+        data["connections"][&cid] = json!({"name":connection_label(&config),"config":config});
+        data.insert("active_connection".into(), json!(cid));
+    }
+    sync_connection(data);
+    Ok(())
+}
+
+pub(crate) fn activate(data: &mut Map<String, Value>, cid: &str) {
+    if Some(cid) != data.get("active_connection").and_then(Value::as_str) {
+        sync_connection(data);
+    }
+    for k in connection_settings() {
+        data.remove(k);
+    }
+    if let Some(Value::Object(c)) = data["connections"][cid].get("config").cloned() {
+        data.extend(c);
+    }
+    data.entry("provider").or_insert(json!(RESPONSES));
+    data.insert("active_connection".into(), json!(cid));
 }
 
 /// Make *name* the provider of new sessions (with preset keys like api_base / api_key_env / model). Earlier
@@ -627,19 +667,7 @@ fn connection_label(config: &Map<String, Value>) -> String {
 pub fn set_default_provider(name: &str, extra: &Map<String, Value>) -> Result<Vec<String>, String> {
     let _lock = settings_lock().map_err(|e| e.to_string())?;
     let mut data = read_settings()?;
-    // materialize: the flat settings become the active profile
-    if !data.get("connections").map(Value::is_object).unwrap_or(false) {
-        data.insert("connections".into(), json!({}));
-    }
-    let active = data.get("active_connection").and_then(Value::as_str).map(str::to_string);
-    let known = active.as_ref().map(|c| data["connections"].get(c).is_some()).unwrap_or(false);
-    if !known {
-        let cid = if data["connections"].get("current").is_none() { "current".to_string() } else { uuid_hex(12) };
-        let config = config_of(&data);
-        data["connections"][&cid] = json!({"name": connection_label(&config), "config": config});
-        data.insert("active_connection".into(), json!(cid));
-    }
-    sync_connection(&mut data);
+    materialize(&mut data)?;
     let mut config = Map::new();
     config.insert("provider".into(), json!(name));
     for (k, v) in extra {
@@ -673,18 +701,7 @@ pub fn set_default_provider(name: &str, extra: &Map<String, Value>) -> Result<Ve
             cid
         }
     };
-    // activate
-    if Some(&cid) != data.get("active_connection").and_then(Value::as_str).map(str::to_string).as_ref() {
-        sync_connection(&mut data);
-    }
-    for k in connection_settings() {
-        data.remove(k);
-    }
-    if let Some(Value::Object(c)) = data["connections"][&cid].get("config").cloned() {
-        data.extend(c);
-    }
-    data.entry("provider").or_insert(json!(RESPONSES));
-    data.insert("active_connection".into(), json!(cid));
+    activate(&mut data, &cid);
     write_settings(&data).map_err(|e| e.to_string())?;
     Ok(dropped)
 }

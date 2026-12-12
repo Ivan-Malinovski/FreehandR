@@ -668,3 +668,104 @@ fn a_conflicting_merge_back_is_aborted_without_changing_the_project() {
     assert_eq!(std::fs::read_to_string(a.cwd.join("data")).unwrap(), "original");
     assert_eq!(std::fs::read_to_string(work.join("data")).unwrap(), "from worktree");
 }
+
+#[test]
+fn the_settings_page_manages_keys_skills_and_mcp_without_echoing_values() {
+    let a = App::start(None);
+    let settings = "/api/settings";
+    assert_eq!(a.get(settings)["current"], "openai");
+    let input = uuid::Uuid::new_v4().to_string();
+    let saved = a.ok("/api/login", json!({"service":"deepseek","key":input}));
+    assert!(!saved.to_string().contains(&input));
+    assert_eq!(saved["current"], "deepseek");
+    assert_eq!(saved["connection_credential"]["source"], "saved");
+    assert_eq!(a.get("/api/state")["ready"], true);
+    assert_eq!(a.post(settings, json!({"key":"next_question","value":1})).0, 400);
+    assert_eq!(a.post(settings, json!({"key":"model","value":"no"})).0, 400);
+    a.ok(settings, json!({"key":"notify","value":"bell"}));
+    let add = json!({"name":"tooling","command_line":"\"/path with spaces/test\" \"\"","pairs_line":"ARG=\"a b\""});
+    let shown = a.ok("/api/mcp", add);
+    assert_eq!(shown["mcp"][0]["kind"], "command");
+    let data = util::read_json(&a.home.join("config.json")).unwrap();
+    assert_eq!(data["mcp_servers"]["tooling"]["env"]["ARG"], "a b");
+    assert_eq!(data["mcp_servers"]["tooling"]["args"], json!([""]));
+    assert_eq!(a.post("/api/mcp", json!({"name":"bad","command_line":"\"unterminated"})).0, 400);
+    a.ok("/api/mcp", json!({"name":"tooling","remove":true}));
+    let skill = "/api/workbench/skill";
+    let body = json!({"name":"writer","text":"---\nname: writer\ndescription: Edit text\n---\nRevise."});
+    a.ok(skill, body.clone());
+    assert_eq!(a.post(skill, body).0, 409);
+    assert_eq!(a.get(settings)["skills"][0]["name"], "writer");
+    assert_eq!(a.post(skill, json!({"name":"../escape","text":"invalid"})).0, 400);
+    a.ok(skill, json!({"name":"writer","remove":true,"confirm":true}));
+    assert_eq!(a.get("/api/workbench/skills")["items"], json!([]));
+    a.ok("/api/logout", json!({"service":"deepseek"}));
+    assert_eq!(a.get(settings)["connection_credential"]["ready"], false);
+}
+
+#[test]
+fn advanced_settings_validate_the_entire_change_before_writing_and_keep_sessions_independent() {
+    let a = App::start(None);
+    let sid = a.create();
+    let api = "/api/workbench/advanced";
+    let cfg = json!({"compaction":{"enabled":true,"threshold_tokens":100000},
+        "model_options":{"local":{"service_tier":"fast"}}});
+    a.ok(api, json!({"values":cfg}));
+    let before = a.get(api)["values"].clone();
+    assert_eq!(before["compaction"], cfg["compaction"]);
+    assert_eq!(a.get(&format!("/api/sessions/{sid}"))["state"]["compaction"]["enabled"], false);
+    for values in [
+        json!({"api_base":"http://remote.example/v1"}),
+        json!({"api_base":"https://me@example.invalid"}),
+        json!({"provider":"unknown"}),
+        json!({"request_extra":[]}),
+        json!({"api_key_env":"not-a-variable"}),
+        json!({"gateway":{"api_base":"http://localhost:11434","accounts":{"x":1}}}),
+        json!({"model_options":{"x":{"api_base":"https://example.invalid"}}}),
+        json!({"model":"bad","stream_max_retries":false}),
+        json!({"compaction":{"enabled":1}}),
+    ] {
+        assert_eq!(a.post(api, json!({"values":values})).0, 400);
+        assert_eq!(a.get(api)["values"], before);
+    }
+    let next = a.create();
+    assert_eq!(a.get(&format!("/api/sessions/{next}"))["state"]["compaction"], cfg["compaction"]);
+}
+
+#[test]
+fn a_missing_connection_key_is_distinct_from_an_explicitly_keyless_service() {
+    let a = App::start(None);
+    let api = "/api/workbench/connection";
+    let mut profile = json!({"name":"local","default":true,"config":{"provider":"openai-chat","auth":"api_key",
+        "api_base":"http://localhost:9000/v1","model":"local"}});
+    let id = a.ok(api, profile.clone())["id"].clone();
+    assert_eq!(a.get("/api/state")["ready"], false);
+    profile["config"]["auth"] = json!("none");
+    profile["id"] = id;
+    a.ok(api, profile);
+    assert_eq!(a.get("/api/state")["ready"], true);
+}
+
+#[test]
+fn model_picker_favors_the_saved_list_while_a_check_refreshes_discovery_without_switching_defaults() {
+    let fake = serve(vec![
+        Reply::Status(200, r#"{"data":[{"id":"seen"}]}"#.into()),
+        Reply::Status(200, r#"{"data":[{"id":"updated"}]}"#.into()),
+    ]);
+    let a = App::start(None);
+    let api = "/api/workbench/connection";
+    let config = json!({"provider":"openai-chat","model":"one","api_base":fake.base,"auth":"none"});
+    let id = a.ok(api, json!({"name":"one","config":config}))["id"].as_str().unwrap().to_owned();
+    let route = format!("/api/models?connection={id}");
+    assert_eq!(a.get(&route)["models"], json!(["seen"]));
+    assert_eq!(a.get(&route)["models"], json!(["seen"]));
+    a.ok(api, json!({"operation":"models","id":id,"models":["chosen","chosen"]}));
+    assert_eq!(a.get(&route)["models"], json!(["chosen"]));
+    let checked = a.ok("/api/workbench/connection-models", json!({"id":id}));
+    assert_eq!(checked["models"], json!(["updated"]));
+    assert_eq!(a.get(&route)["models"], json!(["chosen"]));
+    a.ok(api, json!({"operation":"models","id":id,"models":[]}));
+    assert_eq!(a.get(&route)["models"], json!(["updated"]));
+    assert_eq!(a.get("/api/workbench/connections")["active"], "current");
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}

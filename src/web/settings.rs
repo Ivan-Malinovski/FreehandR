@@ -1,0 +1,302 @@
+//! Settings and sign-in use the same private store and connection profiles as the terminal. The page
+//! receives sources and variable names, never the saved keys or the contents of sign-in records.
+use super::{workbench::connections, Error, Hub, Result};
+use crate::{
+    mcp,
+    runtime::{
+        agent::{self, VERSION},
+        auth, providers,
+    },
+    session,
+    util::{self, s, Obj},
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::Duration,
+};
+
+const SIMPLE: &[&str] = &["show_thinking", "web_theme", "notify", "progress_updates", "next_question"];
+fn preference(d: &Value) -> Result<()> {
+    let (key, value) = (s(d, "key"), &d["value"]);
+    let valid = match key {
+        "show_thinking" => matches!(value.as_str(), Some("titles" | "full" | "off")),
+        "web_theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
+        "notify" => matches!(value.as_str(), Some("bell" | "system" | "off")),
+        "progress_updates" | "next_question" => value.is_boolean(),
+        _ => false,
+    };
+    if !valid && !(value.is_null() && SIMPLE.contains(&key)) {
+        return Err(Error::bad(&format!("{key} cannot be set to that here.")));
+    }
+    let _lock = session::settings_lock()?;
+    let mut data = session::read_settings().map_err(Error::refused)?;
+    if value.is_null() {
+        data.remove(key);
+    } else {
+        data.insert(key.into(), value.clone());
+    }
+    session::write_settings(&data)?;
+    Ok(())
+}
+
+pub(super) fn credentials() -> Vec<Value> {
+    let store = auth::Store::default();
+    let account = store.active().unwrap_or_default();
+    let signed = util::truthy(account.get("refresh_token"));
+    let detail = account.get("email").or_else(|| account.get("plan")).and_then(Value::as_str).unwrap_or("");
+    let mut rows = vec![
+        json!({"id":"chatgpt","name":"ChatGPT","label":"ChatGPT","present":signed,"primary":true,
+            "source":if signed{"sign-in"}else{""},"detail":if signed{detail}else{""}}),
+        json!({"id":"copilot","name":"GitHub Copilot","label":"GitHub Copilot","present":false,
+            "primary":true,"provider":providers::COPILOT,"source":"","detail":""}),
+    ];
+    let saved = store.api_keys();
+    for svc in session::services() {
+        let Some(env) = svc.api_key_env else {
+            continue;
+        };
+        let source = if std::env::var_os(env).is_some_and(|v| !v.is_empty()) {
+            "environment"
+        } else if saved.contains_key(env) {
+            "saved"
+        } else {
+            ""
+        };
+        rows.push(json!({"id":svc.name,"name":svc.label,"label":format!("{} API key",svc.label),
+            "provider":svc.provider,"detail":env,"source":source,"present":!source.is_empty(),
+            "primary":matches!(svc.name,"openai"|"anthropic")}));
+    }
+    for svc in session::services().iter().filter(|s| s.auth == Some("google")) {
+        rows.push(json!({"id":svc.name,"name":svc.label,"label":svc.label,"provider":svc.provider,
+            "present":false,"source":"","detail":"Google Cloud sign-in","primary":false}));
+    }
+    rows
+}
+
+fn current(cfg: &Obj) -> Option<&'static str> {
+    if util::truthy(cfg.get("gateway")) {
+        return None;
+    }
+    let (provider, base, _, _, _) = session::identity(cfg);
+    if provider == providers::COPILOT {
+        return Some("copilot");
+    }
+    if provider == providers::RESPONSES && base == providers::defaults(&provider).0.trim_end_matches('/') {
+        return Some(if agent::plan_signs(cfg) { "chatgpt" } else { "openai" });
+    }
+    session::service_of(&provider, &base).map(|s| s.name)
+}
+
+fn builtin(service: &str) -> Result<(&'static str, Obj)> {
+    let mut extra = Obj::new();
+    match service {
+        "copilot" => Ok((providers::COPILOT, extra)),
+        "chatgpt" | "openai" => {
+            extra.insert("auth".into(), json!(if service == "chatgpt" { "auto" } else { "api_key" }));
+            Ok((providers::RESPONSES, extra))
+        }
+        _ => {
+            let svc = session::service(service)
+                .filter(|s| s.api_key_env.is_some())
+                .ok_or_else(|| Error::bad(&format!("Unknown service '{service}'.")))?;
+            let extra = session::service_settings(service, &[], None)
+                .map_err(|e| Error::bad(&format!("{e} Add it in Settings → Models.")))?;
+            Ok((svc.provider, extra))
+        }
+    }
+}
+
+fn save_key(service: &str, d: &Value) -> Result<()> {
+    let key = s(d, "key").trim();
+    let env = session::service(service)
+        .and_then(|s| s.api_key_env)
+        .filter(|_| !key.is_empty())
+        .ok_or_else(|| Error::bad("No key was given."))?;
+    let store = auth::Store::default();
+    let others = store.has_login() || credentials().iter().any(|r| r["present"] == true);
+    let preset = if d["default"] == true || !others { Some(builtin(service)?) } else { None };
+    store.set_api_key(env, Some(key))?;
+    if let Some((provider, extra)) = preset {
+        session::set_default_provider(provider, &extra).map_err(Error::refused)?;
+    }
+    Ok(())
+}
+
+fn sign_out(service: &str) -> Result<()> {
+    let store = auth::Store::default();
+    if let Some(env) = session::service(service).and_then(|s| s.api_key_env) {
+        store.set_api_key(env, None)?;
+    } else if service == "chatgpt" {
+        auth::logout(&store);
+    } else {
+        return Err(Error::bad("There is no such credential."));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct SignIn {
+    state: Arc<Mutex<Value>>,
+    cancel: Arc<AtomicBool>,
+}
+impl SignIn {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+    fn start(&mut self) -> Result<Value> {
+        self.cancel();
+        let state = Arc::new(Mutex::new(json!({"url":null,"error":null,"done":false,"code":null,"service":null})));
+        self.state = state.clone();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (send, ready) = mpsc::channel();
+        std::thread::Builder::new().name("freehand-sign-in".into()).spawn(move || {
+            let opened = |url: &str| {
+                state.lock().unwrap()["url"] = json!(url);
+                let _ = send.send(());
+            };
+            let result = auth::login_cancelable(
+                &auth::Store::default(),
+                false,
+                auth::DEFAULT_PORT,
+                &opened,
+                &|_| {},
+                Duration::from_secs(600),
+                &|| cancel.load(Ordering::SeqCst),
+            );
+            let mut v = state.lock().unwrap();
+            match result {
+                Ok(_) => v["done"] = json!(true),
+                Err(e) => v["error"] = json!(e.to_string()),
+            }
+            let _ = send.send(());
+        })?;
+        let _ = ready.recv_timeout(Duration::from_secs(20));
+        Ok(json!({"signin":self.state.lock().unwrap().clone()}))
+    }
+    fn view(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({"url":state["url"],"error":state["error"],"done":state["done"],
+            "code":state["code"],"service":state["service"]})
+    }
+}
+
+fn split(raw: &str) -> Result<Vec<String>> {
+    shlex::split(raw).ok_or_else(|| Error::bad("Check the quotes: No closing quotation"))
+}
+
+fn save_mcp(d: &Value) -> Result<()> {
+    let name = s(d, "name");
+    let _lock = session::settings_lock()?;
+    let mut data = session::read_settings().map_err(Error::refused)?;
+    let mut servers = data.get("mcp_servers").and_then(Value::as_object).cloned().unwrap_or_default();
+    if d["remove"] == true {
+        servers.remove(name);
+    } else {
+        if !mcp::valid_name(name) {
+            return Err(Error::bad("A server's name is letters, digits, `_`, `.` and `-`."));
+        }
+        let (args, pairs) = if d.get("command_line").is_some() || d.get("pairs_line").is_some() {
+            let mut pairs = Obj::new();
+            for arg in split(s(d, "pairs_line"))? {
+                let (k, v) = arg
+                    .split_once('=')
+                    .filter(|(k, _)| !k.is_empty())
+                    .ok_or_else(|| Error::bad("Use NAME=VALUE for each entry."))?;
+                pairs.insert(k.into(), json!(v));
+            }
+            (json!(split(s(d, "command_line"))?), pairs)
+        } else {
+            let mut pairs = d["pairs"].as_object().cloned().unwrap_or_default();
+            pairs.retain(|_, v| v.is_string());
+            (d["argv"].clone(), pairs)
+        };
+        let url = s(d, "url");
+        let mut spec;
+        if url.starts_with("http://") || url.starts_with("https://") {
+            spec = json!({"url":url});
+            if !pairs.is_empty() {
+                spec["headers"] = json!(pairs);
+            }
+        } else if let Some(a) = args.as_array().filter(|a| !a.is_empty() && a.iter().all(Value::is_string)) {
+            spec = json!({"command":a[0],"args":&a[1..]});
+            if !pairs.is_empty() {
+                spec["env"] = json!(pairs);
+            }
+        } else {
+            return Err(Error::bad("Give the command that starts the server, or its http(s) address."));
+        }
+        servers.insert(name.into(), spec);
+    }
+    data.insert("mcp_servers".into(), Value::Object(servers));
+    session::write_settings(&data)?;
+    Ok(())
+}
+
+pub(super) fn tools(name: &str) -> Result<Value> {
+    let servers = mcp::servers(&session::load_settings());
+    let spec = servers.get(name).ok_or_else(|| Error::new(404, "No such MCP server."))?;
+    let tools = mcp::Client::open(name, spec, 30., Arc::default())
+        .and_then(|mut c| c.tools())
+        .map_err(|e| Error::new(502, &format!("{name}: {e}")))?;
+    let tools = tools
+        .iter()
+        .map(|t| {
+            json!({"name":s(t,"name"),
+        "description":util::clip(s(t,"description").trim(),400)})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"tools":tools}))
+}
+
+impl Hub {
+    pub(super) fn settings(&self, d: &Value) -> Result<Value> {
+        let cwd = self.location(d)?;
+        let cfg = session::load_settings();
+        let new = session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new());
+        let active = cfg.get("active_connection").and_then(Value::as_str);
+        let name = active.and_then(|id| cfg.get("connections")?.get(id)?.get("name"));
+        let servers = mcp::servers(&cfg)
+            .iter()
+            .map(|(n, spec)| {
+                json!({"name":n,"target":mcp::describe(spec),
+            "kind":if spec["url"].is_string(){"url"}else{"command"}})
+            })
+            .collect::<Vec<_>>();
+        let values = SIMPLE.iter().map(|k| (k.to_string(), cfg.get(*k).cloned().unwrap_or_default())).collect::<Obj>();
+        let trusted = cwd.as_deref().and_then(session::trust) == Some(true);
+        let skills=session::skills(cwd.as_deref().unwrap_or(&auth::home()),trusted).iter().map(|sk|{
+            json!({"name":sk.name,"path":sk.path,"description":sk.description,"model_invocation":sk.model_invocation})
+        }).collect::<Vec<_>>();
+        Ok(json!({"credentials":credentials(),"signin":self.signin.lock().unwrap().view(),
+            "provider":cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES),
+            "model":new.get("model"),"current":current(&cfg),"gateway":util::truthy(cfg.get("gateway")),
+            "api_base":cfg.get("api_base"),"connection_name":name,"connection_credential":connections::credential(&cfg),
+            "values":values,"mcp":servers,"skills":skills,"instructions":session::user_file(),
+            "home":auth::home(),"version":VERSION,"paths":{"config":session::settings_path(),
+            "sessions":session::sessions_dir()}}))
+    }
+    pub(super) fn settings_post(&self, action: &str, d: &Value) -> Result<Value> {
+        let service = s(d, "service");
+        match action {
+            "settings" => preference(d)?,
+            "login" if service == "chatgpt" => return self.signin.lock().unwrap().start(),
+            "login" => save_key(service, d)?,
+            "provider" => {
+                let (provider, extra) = builtin(service)?;
+                session::set_default_provider(provider, &extra).map_err(Error::refused)?;
+            }
+            "logout" => {
+                self.signin.lock().unwrap().cancel();
+                sign_out(service)?;
+            }
+            "mcp" => save_mcp(d)?,
+            _ => return Err(Error::missing()),
+        }
+        self.settings(d)
+    }
+}

@@ -2,6 +2,11 @@
 use crate::runtime::{agent, auth, providers};
 use crate::{cli, pyjson, session, util};
 use serde_json::{json, Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 pub type Config = Map<String, Value>;
 
@@ -9,8 +14,8 @@ fn setting<'a>(cfg: &'a Config, k: &str, default: &'a str) -> &'a str {
     cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default)
 }
 
-pub fn scope(cfg: &Config) -> String {
-    let key = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
+fn models_key(cfg: &Config) -> Value {
+    if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         let mut value = Value::Object(gw.clone());
         value.sort_all_objects();
         json!(["gateway", setting(gw, "api_base", ""), setting(gw, "api_key_env", ""), pyjson::dumps(&value)])
@@ -21,8 +26,12 @@ pub fn scope(cfg: &Config) -> String {
             setting(cfg, "api_key_env", ""),
             setting(cfg, "auth", "auto")
         ])
-    };
-    util::sha_hex(pyjson::dumps(&json!([setting(cfg, "connection_id", "current"), key])).as_bytes())
+    }
+}
+
+pub fn scope(cfg: &Config) -> String {
+    let identity = json!([setting(cfg, "connection_id", "current"), models_key(cfg)]);
+    util::sha_hex(pyjson::dumps(&identity).as_bytes())
 }
 
 /// Do not pass third-party response bodies through to a picker or the browser.
@@ -70,7 +79,48 @@ pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
     discover(cfg).map_err(|e| e.message)
 }
 
+#[derive(Default)]
+struct Cache {
+    seen: HashMap<String, (Instant, Vec<String>)>,
+    warming: HashSet<String>,
+}
+static LISTS: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+fn identity(cfg: &Config) -> String {
+    util::sha_hex(pyjson::dumps(&models_key(cfg)).as_bytes())
+}
+
+/// Explicit checks are always live. A failed check leaves the previous list available to the picker.
 pub(crate) fn discover(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+    let names = fetch(cfg)?;
+    let mut cache = LISTS.lock().unwrap();
+    if cache.seen.len() >= 128 {
+        if let Some(oldest) = cache.seen.iter().min_by_key(|(_, (t, _))| t).map(|(k, _)| k.clone()) {
+            cache.seen.remove(&oldest);
+        }
+    }
+    cache.seen.insert(identity(cfg), (Instant::now(), names.clone()));
+    Ok(names)
+}
+
+fn models_now(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+    let key = identity(cfg);
+    let mut cache = LISTS.lock().unwrap();
+    let Some((when, names)) = cache.seen.get(&key).cloned() else {
+        drop(cache);
+        return discover(cfg);
+    };
+    if when.elapsed() >= Duration::from_secs(600) && cache.warming.insert(key.clone()) {
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let _ = discover(&cfg);
+            LISTS.lock().unwrap().warming.remove(&key);
+        });
+    }
+    Ok(names)
+}
+
+fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
     let name = setting(cfg, "provider", providers::RESPONSES);
     let base = setting(cfg, "api_base", providers::defaults(name).0);
     let mode = setting(cfg, "auth", "auto");
@@ -111,7 +161,7 @@ pub(crate) fn discover(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
 pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
     let models = match session::saved_models(cfg) {
         Some(m) => m,
-        None => discover(cfg)?,
+        None => models_now(cfg)?,
     };
     let cache = session::models_cache();
     let efforts: Map<_, _> = models

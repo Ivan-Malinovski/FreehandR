@@ -170,7 +170,12 @@ impl Hub {
             }
         };
         let fresh = session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new());
-        let ready = truthy(settings.get("gateway")) || session::credentials_problem(&fresh).is_none();
+        let ready = truthy(settings.get("gateway"))
+            || if truthy(settings.get("active_connection")) {
+                super::workbench::connections::credential(&settings)["ready"] == true
+            } else {
+                session::credentials_problem(&fresh).is_none()
+            };
         Ok(json!({"version":VERSION,"message_modes":["steer","queue"],"cwd":cwd,"no_project":no_project,
             "home":util::home_dir(),"sessions":current,"model":fresh.get("model"),"service":service(&fresh,""),
             "reasoning_effort":fresh.get("reasoning_effort"),"models_scope":models::scope(&fresh),

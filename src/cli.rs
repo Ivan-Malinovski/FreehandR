@@ -939,7 +939,7 @@ fn cmd_status() -> i32 {
 
 /// A service's model list: (slug, display name, context window), cached in models.json.
 pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, String, Option<i64>)>, String> {
-    let timeout = Duration::from_secs(60);
+    let timeout = Duration::from_secs(5);
     let int = |m: &Value, keys: &[&str]| keys.iter().find_map(|k| m.get(*k).and_then(Value::as_i64));
     let models: Vec<(String, String, Option<i64>)> = if name == ANTHROPIC {
         let url = format!("{}/v1/models?limit=1000", base.trim_end_matches('/'));

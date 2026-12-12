@@ -1,4 +1,6 @@
 //! Local workbench requests. Resolve a folder from a conversation or the sidebar before touching its files.
+mod advanced;
+pub(super) mod connections;
 mod folders;
 pub(super) mod git;
 mod scripts;
@@ -140,6 +142,9 @@ impl Hub {
         match action {
             "git-summary" => git::summary(self, &self.place(d)?.0, d["pr"] != "0"),
             "scripts" => self.scripts(d, false),
+            "connections" => connections::overview(),
+            "skills" => advanced::skills(),
+            "advanced" => advanced::get(),
             "health" => Ok(self.health()),
             "trash" => Ok(folders::trash()),
             "workspaces" => folders::workspaces(),
@@ -165,9 +170,17 @@ impl Hub {
     }
 
     pub(super) fn workbench_post(&self, action: &str, d: &Value) -> Result<Value> {
+        match action {
+            "connection-models" => return connections::discover(d, &self.cwd),
+            "connection" => return connections::mutate(d),
+            "advanced" => return advanced::save(d),
+            "endpoint-key" => return advanced::key(d),
+            _ => {}
+        }
         let _lock = self.workbench_lock.lock().unwrap();
         match action {
             "scripts" => self.scripts(d, true),
+            "skill" => advanced::skill(d),
             "repair-config" => repair(d["confirm"] == true),
             "restore" | "purge" => folders::trash_action(action, d),
             "cleanup" => self.cleanup_workspace(d),
