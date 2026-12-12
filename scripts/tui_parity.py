@@ -12,7 +12,8 @@ the fake server (tests/fakes.py) and writes the settings:
 FREEHAND_PY is the Python checkout (default ../FreeHand). FREEHAND_PY_BIN and FREEHAND_RS_BIN override the two
 programs (default: the checkout's .venv/bin/freehand and target/release/freehand). Captures stay in DIR (default: a
 new temporary directory) as SCENARIO/SHOT.SIDE.txt, the text plus a last line with the pane state (alternate
-screen, cursor, mouse, line wrap), and SHOT.SIDE.ansi with colours. Exit status 1: at least one capture differs.
+screen, cursor, mouse, line wrap), and SHOT.SIDE.ansi with colours. Compare the actual colours and attributes,
+ignoring the phase of the animated shimmer. Exit status 1 means a capture differs or a scenario failed.
 """
 from __future__ import annotations
 
@@ -30,6 +31,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
 ROOT = Path(__file__).resolve().parents[1]
 PY_CHECKOUT = Path(os.environ.get("FREEHAND_PY") or ROOT.parent / "FreeHand").resolve()
@@ -200,6 +203,10 @@ SCENARIOS: dict[str, dict] = {
         ("key", "Escape"), ("wait", r"my draft"), ("shot", "draft"),
         ("key", "End", "C-u", "C-d"), ("exit", "exit"),
     ]),
+    "small-search": dict(size=(34, 12), key=True, replies=[], steps=[
+        ("wait", r"Ask anything"), ("key", "C-f"), ("shot", "start"), ("type", "xyz"), ("shot", "empty"),
+        ("key", "Escape"), ("wait", r"Ask anything"), ("key", "C-d"), ("exit", "exit"),
+    ]),
     "scroll": dict(size=(86, 18), key=True, replies=[[say("\n\n".join(
         f"Row {n} has **bold words** and text to wrap at a narrower width." for n in range(1, 17)))]], steps=[
         ("wait", r"Ask anything"), ("type", "read along"), ("key", "Enter"), ("wait", r"Worked for"),
@@ -265,6 +272,33 @@ def masker(versions: set[str]):
             text = pattern.sub(repl, text)
         return text
     return mask
+
+
+def styles(screen: str) -> list[list[str]]:
+    """Compare visible attributes, independent of the order and grouping of tmux's SGR escapes."""
+    rows = [[]]
+    for style, text in to_formatted_text(ANSI(screen)):
+        attrs = [a for a in style.split() if a not in ("ansidefault", "bg:ansidefault")]
+        for ch in text:
+            if ch == "\n":
+                rows.append([])
+            else:
+                # A foreground change in a blank cell cannot be seen. Its background and underline can.
+                visible = attrs
+                if ch == " " and "reverse" not in attrs:
+                    visible = [a for a in attrs if a.startswith("bg:") or a in ("underline", "strike")]
+                rows[-1].append((ch, " ".join(visible)))
+    result = []
+    for row in rows:
+        shimmer = re.match(r"^( ● .+?…)(?=  <n>)", "".join(ch for ch, _ in row))
+        if shimmer:
+            for i in range(*shimmer.span(1)):
+                row[i] = (row[i][0], "")
+        # tmux can retain trailing blanks painted in a non-default foreground.
+        while row and row[-1] == (" ", ""):
+            row.pop()
+        result.append([style for _, style in row])
+    return result
 
 
 def environment(home: Path, freehand_home: Path) -> dict[str, str]:
@@ -429,24 +463,35 @@ def main() -> int:
     scratch = Path(tempfile.mkdtemp(prefix="fh-tui-run-")).resolve()
     rs_version = re.search(r'(?m)^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
     mask = masker({freehand.__version__, rs_version.split("-r")[0]})
-    differing = shots = lines = 0
+    differing = shots = lines = failed = 0
     try:
         for name in args.scenarios or SCENARIOS:
             runs = {side: run(side, SCENARIOS[name], scratch / "run", mask) for side in PROGRAMS}
             folder = out / name
             folder.mkdir(parents=True, exist_ok=True)
             print(f"== {name}: " + "; ".join(f"{side} {', '.join(r.notes)}" for side, r in runs.items()))
+            if runs["py"].notes != runs["rs"].notes or any("exit 0" not in r.notes for r in runs.values()):
+                print("  scenario failed or its request count differs")
+                failed += 1
             for shot in dict.fromkeys([*runs["py"].shots, *runs["rs"].shots]):
                 shots += 1
-                texts = {}
+                texts, colours = {}, {}
                 for side, r in runs.items():
                     if shot in r.shots:
                         text, ansi = r.shots[shot]
                         (folder / f"{shot}.{side}.txt").write_text(text)
                         (folder / f"{shot}.{side}.ansi").write_text(ansi)
                         texts[side] = text
+                        colours[side] = styles(ansi)
                 if texts.get("py") == texts.get("rs"):
-                    print(f"  {shot:<12} same")
+                    rows = [str(i) for i, (a, b) in enumerate(itertools.zip_longest(colours["py"], colours["rs"]), 1)
+                            if a != b]
+                    if rows:
+                        differing += 1
+                        lines += len(rows)
+                        print(f"  {shot:<12} styles differ on lines {', '.join(rows)}")
+                    else:
+                        print(f"  {shot:<12} same")
                     continue
                 differing += 1
                 if len(texts) == 1:
@@ -463,7 +508,7 @@ def main() -> int:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print(f"{differing} of {shots} captures differ, in {lines} lines; captures: {out}")
-    return 1 if differing else 0
+    return 1 if differing or failed else 0
 
 
 if __name__ == "__main__":

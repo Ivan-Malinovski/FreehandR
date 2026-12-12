@@ -919,7 +919,7 @@ impl Renderer {
     pub fn shell(&mut self, command: &str, rc: i32, output: &str) {
         self.close_line();
         self.gap("shell");
-        let head = vec![seg(" ! ", "shell bold"), seg(clean(command), "shell")];
+        let head = vec![seg(format!(" ! {}", clean(command)), "shell.bold")];
         let marked = self.log.is_some();
         self.layout(false, move |width, _| rich::wrap_for(&head, width, 8, marked));
         let indent = if self.in_turn { " │    " } else { "      " };
@@ -998,7 +998,7 @@ impl Renderer {
         }
         let mut body = vec![seg(shown.join("\n"), "bold")];
         for label in attachments {
-            body.push(seg(format!("\n\u{23bf}  {label}"), "dim"));
+            body.push(seg(format!("\n\u{23bf}  {label}"), "bold dim"));
         }
         self.block(vec![seg(" \u{203a} ", "accent.bold")], None, body, true);
         self.in_turn = true;
@@ -1089,11 +1089,17 @@ impl Renderer {
     /// A command's answer, indented under the command, beside the thread while a turn is under way (Python's
     /// `Renderer.info`).
     pub fn info(&mut self, text: &str, style: &str) {
+        self.info_parts(vec![seg(text, style)]);
+    }
+
+    pub(crate) fn info_parts(&mut self, mut text: Line) {
         self.close_line();
         self.in_reply = false;
         self.printed = true;
         let lead = self.lead();
-        let text = vec![seg(clean(text), style)];
+        for part in &mut text {
+            part.text = clean(&part.text);
+        }
         self.block(lead.clone(), Some(lead), text, false);
     }
 

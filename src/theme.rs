@@ -60,14 +60,7 @@ pub fn sgr(style: &str) -> Option<String> {
 pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
     let p = current();
     let fg = |hex| rich::fg_codes(hex, system);
-    let bg = |hex| {
-        let code = fg(hex);
-        if let Ok(n) = code.parse::<u8>() {
-            (n + 10).to_string()
-        } else {
-            code.replacen("38;", "48;", 1)
-        }
-    };
+    let bg = |hex| rich::background(&fg(hex));
     let on = |face, paper| format!("{};{}", fg(face), bg(paper));
     Some(match style {
         "dim" | "markdown.link_url" => fg(p.dim),
@@ -92,6 +85,9 @@ pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
         "accent.bold" => format!("1;{}", fg(p.accent)),
         "band" => bg(p.band),
         "selected" => format!("1;{}", on(p.accent, p.band)),
+        "selected.detail" => on(p.accent, p.band),
+        "search" => format!("4;{}", on(p.warn, p.band)),
+        "search.current" => format!("1;4;{}", on(p.band, p.accent)),
         "diff.add" => bg(p.add_bg),
         "diff.del" => bg(p.del_bg),
         "diff.add.sign" => on(p.add, p.add_bg),

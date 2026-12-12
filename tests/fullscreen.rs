@@ -49,6 +49,20 @@ impl Pty {
     }
 
     fn start_config(api_base: &str, piped: bool, args: &[&str], options: serde_json::Value) -> Pty {
+        Self::start_env(api_base, piped, args, options, &[])
+    }
+
+    fn truecolor(api_base: &str) -> Pty {
+        Self::start_env(
+            api_base,
+            false,
+            &[],
+            json!({}),
+            &[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT"), ("COLORTERM", "truecolor")],
+        )
+    }
+
+    fn start_env(api_base: &str, piped: bool, args: &[&str], options: serde_json::Value, env: &[(&str, &str)]) -> Pty {
         let dirs = tempfile::tempdir().unwrap();
         let (home, freehand_home, work) =
             (dirs.path().join("home"), dirs.path().join("freehand-home"), dirs.path().join("work"));
@@ -78,6 +92,7 @@ impl Pty {
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
             .env("OPENAI_API_KEY", KEY)
+            .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(if piped { Stdio::piped() } else { Stdio::from(slave.try_clone().unwrap()) })
             .stderr(Stdio::from(slave));
@@ -879,6 +894,7 @@ fn diff_and_undo_show_the_edits_and_default_to_keeping_them() {
     pty.wait_for("+hello", 1);
     pty.send("/undo\r");
     pty.wait_for("Undo these changes?", 1);
+    assert!(pty.raw().contains("\x1b[38;5;247m  remove (added)    \x1b[0mhello.txt"));
     pty.send("\r");
     pty.wait_for("Kept.", 1);
     assert!(pty.work.join("hello.txt").exists());
@@ -1123,7 +1139,7 @@ fn a_reply_interrupted_in_mid_sentence_is_saved_once_for_the_next_turn() {
 #[test]
 fn the_theme_changes_existing_lines_and_background_replies_do_not_go_into_the_input() {
     let fake = serve(vec![responses_text("got it")]);
-    let mut p = Pty::start(&fake.base);
+    let mut p = Pty::truecolor(&fake.base);
     p.wait_for("Ask anything", 1);
     let before = p.raw().len();
     p.send("/theme light\r");
@@ -1251,7 +1267,7 @@ fn the_first_successful_terminal_turn_names_the_conversation_once() {
 fn automatic_appearance_reports_do_not_interrupt_turns_or_consume_typed_keys() {
     let (first, send) = held("ok");
     let fake = serve(vec![first, responses_text("again")]);
-    let mut p = Pty::start(&fake.base);
+    let mut p = Pty::truecolor(&fake.base);
     p.wait_for("Ask anything", 1);
     assert!(!p.raw().contains("\x1b[?2031$p"));
     p.send("/theme auto\r");
@@ -1435,4 +1451,41 @@ fn control_o_follows_a_running_command_beyond_the_activity_tail() {
     let raw = p.raw();
     let after = plain(raw.rsplit_once("\x1b[?1049l").unwrap().1);
     assert_eq!(after.matches("middle-newly-arrived").count(), 1, "redrawing duplicated the result");
+}
+
+#[test]
+fn the_log_uses_the_terminal_palette_before_the_input_area_maps_the_screen() {
+    let fake = serve(vec![]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    assert!(p.raw().contains("38;5;45m⠒"), "Rich rounds the logo to cyan on a 256-color terminal");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert!(p.raw().rsplit_once("\x1b[?1049l").unwrap().1.contains("38;5;45m⠒"));
+}
+
+#[test]
+fn full_screen_uses_the_requested_color_depth_and_bold_accent_prompt() {
+    let fake = serve(vec![]);
+    for (env, prompt, dim) in [
+        (vec![], "1;38;5;141m› ", "38;5;247mAsk anything"),
+        (
+            vec![("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT")],
+            "1;38;2;164;139;255m› ",
+            "38;2;156;156;161mAsk anything",
+        ),
+        (vec![("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_4_BIT")], "1;37m› ", "90mAsk anything"),
+        (vec![("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT"), ("NO_COLOR", "1")], "1m› ", "Ask anything"),
+    ] {
+        let mut p = Pty::start_env(&fake.base, false, &[], json!({}), &env);
+        p.wait_for("Ask anything", 1);
+        let raw = p.raw();
+        assert!(raw.contains(prompt), "wrong prompt style with {env:?}");
+        assert!(raw.contains(dim), "wrong placeholder style with {env:?}");
+        if env.len() == 2 {
+            assert!(!raw.contains("38;") && !raw.contains("48;"));
+        }
+        p.send("\x04");
+        assert_eq!(p.wait_exit(), 0);
+    }
 }

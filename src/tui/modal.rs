@@ -80,12 +80,18 @@ fn start_at(pos: usize, count: usize, page: usize) -> usize {
     pos.saturating_sub(page / 2).min(count.saturating_sub(page))
 }
 
-fn styled(line: &str, selected: bool, width: usize) -> String {
-    if selected {
-        paint("selected", &pad(line, width))
-    } else {
-        line.to_string()
+fn styled(mark: &str, label: &str, detail: &str, selected: bool, width: usize) -> String {
+    if !selected {
+        return format!("{mark}{label}{}", paint("2", detail));
     }
+    if width == 0 {
+        return paint("accent", mark) + &paint("accent.bold", label);
+    }
+    let used = width_of(mark) + width_of(label) + width_of(detail);
+    paint("selected.detail", mark)
+        + &paint("selected", label)
+        + &paint("selected.detail", detail)
+        + &paint("band", &" ".repeat(width.saturating_sub(used)))
 }
 
 /// Treat every title and row as untrusted text. A path, remote model name or session title can contain controls.
@@ -245,17 +251,15 @@ impl Choices {
             let (label, detail) = self.row(i);
             let mark = if i == self.at { " ❯ " } else { "   " };
             let lines = if short { wrap(&label, label_w) } else { vec![fit(&label, label_w)] };
-            let mut line = format!("{mark}{}", pad(&lines[0], label_w));
-            if detail_w > 0 {
-                line += &format!("  {}", pad(&fit(&detail, detail_w), detail_w));
-            }
-            rows.push(styled(&line, i == self.at, width));
+            let about =
+                if detail_w > 0 { format!("  {}", pad(&fit(&detail, detail_w), detail_w)) } else { String::new() };
+            rows.push(styled(mark, &pad(&lines[0], label_w), &about, i == self.at, width));
             for part in &lines[1..] {
-                rows.push(styled(&format!("   {part}"), i == self.at, width));
+                rows.push(styled("", &format!("   {part}"), "", i == self.at, width));
             }
             if stack && !detail.is_empty() {
                 for part in wrap(&detail, room - 2) {
-                    rows.push(styled(&format!("     {part}"), i == self.at, width));
+                    rows.push(styled("", "", &format!("     {part}"), i == self.at, width));
                 }
             }
         }
@@ -273,7 +277,7 @@ impl Choices {
             for &i in shown.iter().skip(start_at(pos, shown.len(), count)).take(count) {
                 let mark = if i == self.at { " ❯ " } else { "   " };
                 let label = fit(&self.row(i).0, width.saturating_sub(4).max(1));
-                rows.push(styled(&format!("{mark}{label}"), i == self.at, 0));
+                rows.push(styled(mark, &label, "", i == self.at, 0));
             }
             if shown.is_empty() {
                 rows.push(paint("2", "   nothing matches"));
@@ -483,11 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn selection_emphasizes_the_label_and_keeps_the_details_legible() {
+        let menu = Choices::new("Select", vec![("one".into(), "first".into()), ("two".into(), "other".into())]);
+        let body = menu.frame(80, 20).rows.join("\n");
+        assert!(body.contains(&paint("selected", "one")));
+        assert!(body.contains(&paint("2", "  other")));
+        let compact = menu.frame(25, 4).rows.join("\n");
+        assert!(compact.contains(&paint("36;1", "one")));
+        assert!(compact.contains(&paint("36", " ❯ ")));
+    }
+
+    #[test]
     fn compact_list_keeps_selected_choice_and_cancel_visible() {
         let rows = (0..25).map(|n| (format!("item {n}"), "detail".to_owned())).collect();
         let body = Choices::new("pick", rows).fixed().initial(24).frame(40, 9);
         assert_eq!(body.rows.len(), 9);
-        let text = body.rows.join("\n");
+        let text = clean(&body.rows.join("\n"));
         assert!(text.contains("❯ item 24") && text.contains("esc cancel") && text.contains("25 of 25"));
     }
 

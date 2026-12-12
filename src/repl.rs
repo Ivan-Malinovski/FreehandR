@@ -554,13 +554,9 @@ impl Repl {
         let about = tui::about_line(&parts, &extra, room);
         let place = tui::short_place(&cwd, home.as_deref(), room);
         // Like the original print, keep the chosen account, directory and logo layout across a resize.
-        let banner = move |cols: usize| {
-            let indent = if width >= tui::MARK_WIDTH + 24 { tui::MARK_WIDTH + 5 } else { 2 };
-            let remaining = cols.saturating_sub(indent);
-            let lines = [tui::fit(&about, remaining), tui::fit(&place, remaining)];
-            let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
-            tui::banner_rows(&version, &lines, width)
-        };
+        let lines = [about, place];
+        let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
+        let banner = move |cols: usize| tui::banner_at(&version, &lines, cols, width >= tui::MARK_WIDTH + 24);
         let mut r = self.renderer.lock().unwrap();
         if let Some(log) = &self.log {
             let thinking = r.thinking.clone();

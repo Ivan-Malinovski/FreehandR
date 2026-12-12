@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod appearance;
+mod color;
 mod drafts;
 mod modal;
 mod reader;
@@ -825,15 +826,14 @@ fn cell_pieces(cells: &[meter::Cell]) -> Vec<Piece> {
 /// here stays empty. Also where the bar is, (column, cells): where the stage's bar travels from and back to.
 fn footer_row(
     footer: &Footer,
-    hint: &str,
-    flash: bool,
+    hint: &[Piece],
+    keep: bool,
     width: usize,
     kind: &str,
     slam: bool,
 ) -> (String, (usize, usize)) {
     let parts: Vec<&str> = footer.tail.split(" · ").filter(|t| !t.is_empty()).collect();
     let (cost, rest): (Vec<&str>, Vec<&str>) = parts.iter().partition(|t| t.contains('$'));
-    let hint_code = if flash { "33" } else { "2" };
     let build = |n: usize, with_cost: bool, with_hint: bool, with_rest: bool| -> (Vec<Piece>, Vec<Piece>, String) {
         let label = match footer.level {
             Some(_) if n > 0 => "context ".to_string(),
@@ -860,7 +860,7 @@ fn footer_row(
         let mut left: Vec<Piece> = vec![piece("2", format!("  {}", footer.model))];
         if with_hint {
             left.push(piece("", "   "));
-            left.push(piece(hint_code, hint));
+            left.extend_from_slice(hint);
         }
         (left, right, label)
     };
@@ -873,8 +873,8 @@ fn footer_row(
         (true, true, true, true),
         (false, true, true, true),
         (false, false, true, true),
-        (false, false, flash, true),
-        (false, false, flash, false),
+        (false, false, keep, true),
+        (false, false, keep, false),
     ];
     let mut label = String::new();
     for (bar, with_cost, with_hint, with_rest) in tries {
@@ -893,8 +893,10 @@ fn footer_row(
         label = l;
     }
     // narrower still: what was just said, or the model
-    let left = if flash {
-        vec![piece("", "  "), piece(hint_code, hint)]
+    let left = if keep {
+        let mut left = vec![piece("", "  ")];
+        left.extend_from_slice(hint);
+        left
     } else {
         vec![piece("2", format!("  {}", fit(&footer.model, width.saturating_sub(4).max(1))))]
     };
@@ -938,7 +940,7 @@ fn help_rows(width: usize) -> Vec<String> {
             let mut line = String::new();
             for c in 0..cols {
                 if let Some((key, what)) = SHORTCUTS.get(c * rows + r) {
-                    line += &format!("  {}", paint("1", &format!("{key:<key_w$}", key_w = key_w)));
+                    line += &format!("  {}", paint("accent", &format!("{key:<key_w$}", key_w = key_w)));
                     line += &paint("2", &format!("{what:<what_w$}", what_w = what_w));
                 }
             }
@@ -966,7 +968,7 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
             label.push_str(&" ".repeat(label_w.saturating_sub(width_of(&label))));
             let about = if width >= label_w + 16 { fit(about, width - label_w - 4) } else { String::new() };
             if row == at {
-                paint("36;1", " ❯ ") + &paint("36;1", &label) + &paint("2", &about)
+                paint("36", " ❯ ") + &paint("36;1", &label) + &paint("36", &about)
             } else {
                 "   ".to_string() + &label + &paint("2", &about)
             }
@@ -980,22 +982,26 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
 
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
-    let rule = paint("rule", &"─".repeat(width));
-    let find_hint = input.find.as_ref().map(|f| f.hint());
-    let (hint, flash) = match input.flash_text(now) {
-        _ if find_hint.is_some() => (find_hint.as_deref().unwrap(), false),
-        Some(f) => (f, true),
-        None if input.vim.normal => ("-- NORMAL -- · i or a to type", false),
-        None if input.text.starts_with('!') => ("! shell · the model sees the output · !! keeps it private", false),
-        None => (if input.busy { BUSY_HINT } else { "? for shortcuts" }, false),
+    let shell_mode = input.text.starts_with('!') && input.find.is_none();
+    let rule = paint(if shell_mode { "shell" } else { "rule" }, &"─".repeat(width));
+    let (hint, keep) = if let Some(find) = &input.find {
+        (vec![piece("accent", find.count()), piece("2", " · enter/n older · N newer · esc close")], true)
+    } else if let Some(flash) = input.flash_text(now) {
+        (vec![piece("33", flash)], true)
+    } else if input.vim.normal {
+        (vec![piece("accent", "-- NORMAL --"), piece("2", " · i or a to type")], false)
+    } else if shell_mode {
+        (vec![piece("shell.bold", "! shell"), piece("2", " · the model sees the output · !! keeps it private")], false)
+    } else {
+        (vec![piece("2", if input.busy { BUSY_HINT } else { "? for shortcuts" })], false)
     };
     // the footer first: the stage's bar travels from where the footer's bar is
-    let (footer, origin) = footer_row(footer, hint, flash, width, input.bar_kind, input.slam.is_some());
+    let (footer, origin) = footer_row(footer, &hint, keep, width, input.bar_kind, input.slam.is_some());
     // the lines above the input (Python's InputArea): while the model works, what it is doing and what waits for
     // it; while a context edit plays, the stage instead
     let mut rows = match &input.slam {
         Some(slam) => {
-            let mut rows = vec![if input.busy { paint("2", " ┆") } else { String::new() }];
+            let mut rows = vec![if input.busy { paint("rule", " ┆") } else { String::new() }];
             let stage =
                 meter::stage(slam, width, crate::theme::current(), origin, Some(meter::mono_of(now)), input.bar_kind);
             rows.extend(stage.iter().map(|row| meter::paint(row)));
@@ -1009,7 +1015,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     let shell = if input.text.starts_with("!!") { 2 } else { usize::from(input.text.starts_with('!')) };
     let start = shell.min(input.at);
     let (lines, (crow, ccol)) = wrap(&input.text[shell..], input.at - start, width - 3);
-    let prompt = if shell == 0 { paint("2", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
+    let prompt = if shell == 0 { paint("36;1", "› ") } else { paint("35;1", &format!("{} ", "!".repeat(shell))) };
     let indent = if shell == 0 || crow > 0 {
         2
     } else if input.at < shell {
@@ -1055,7 +1061,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
 /// thread going on from the log (┆); the activity line and what is under it; each queued message with when the
 /// model gets it (the last one with the key that takes it back, where that fits); then a blank line.
 fn busy_rows(activity: &[String], queued: &[String], width: usize) -> Vec<String> {
-    let mut rows = vec![paint("2", " ┆")];
+    let mut rows = vec![paint("rule", " ┆")];
     if activity.is_empty() {
         rows.push(String::new());
     }
@@ -1067,7 +1073,7 @@ fn busy_rows(activity: &[String], queued: &[String], width: usize) -> Vec<String
             note += " · ↑ takes it back";
         }
         let room = width.saturating_sub(8 + note.chars().count()).max(12);
-        rows.push(paint("2", " │  ") + &paint("36", "↳ ") + &paint("2", &(fit(first, room) + &note)));
+        rows.push(paint("rule", " │  ") + &paint("36", "↳ ") + &paint("2", &(fit(first, room) + &note)));
     }
     rows.push(String::new());
     rows
@@ -1153,10 +1159,10 @@ pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
         let clock = format!(" · {}", crate::render::duration(*secs));
         let first = crate::util::splitlines(command.trim()).next().unwrap_or("");
         let room = width.saturating_sub(8 + clock.chars().count()).max(12);
-        rows.push(paint("2", " │  ") + &colour("$ ", p.shell) + &fit(first, room) + &paint("2", &clock));
+        rows.push(paint("rule", " │  ") + &colour("$ ", p.shell) + &fit(first, room) + &paint("2", &clock));
         // the tail of what it has written so far
         for l in lines {
-            rows.push(paint("2", " │    ") + &paint("2", &fit(&plain_line(l), width.saturating_sub(8).max(12))));
+            rows.push(paint("rule", " │    ") + &paint("2", &fit(&plain_line(l), width.saturating_sub(8).max(12))));
         }
     }
     rows
@@ -1361,10 +1367,17 @@ fn mark_row(i: usize) -> String {
 /// The welcome, a string per row: the f with the name, the version, the slogan and *lines* (what this session is)
 /// beside it. A terminal too narrow for the drawing gets the same text alone.
 pub fn banner_rows(version: &str, lines: &[String], width: usize) -> Vec<String> {
-    let head = paint("1", "Freehand") + &paint("2", &format!("  v{version}"));
-    let mut beside = vec![String::new(), head, paint("3;2", SLOGAN), String::new()];
-    beside.extend(lines.iter().map(|l| paint("2", l)));
-    if width < MARK_WIDTH + 24 {
+    banner_at(version, lines, width, width >= MARK_WIDTH + 24)
+}
+
+pub(crate) fn banner_at(version: &str, lines: &[String], width: usize, drawn: bool) -> Vec<String> {
+    let room = width.saturating_sub(if drawn { MARK_WIDTH + 5 } else { 2 });
+    let version = if width_of(version) + 11 > room { version.trim_end_matches(" (Rust)") } else { version };
+    let mut head = paint("1", &fit("Freehand", room));
+    head += &paint("2", &fit(&format!("  v{version}"), room.saturating_sub(8)));
+    let mut beside = vec![String::new(), head, paint("3;2", &fit(SLOGAN, room)), String::new()];
+    beside.extend(lines.iter().map(|l| paint("2", &fit(l, room))));
+    if !drawn {
         return beside[1..].iter().map(|row| format!("  {row}")).collect();
     }
     (0..MARK.len().max(beside.len()))
@@ -1372,6 +1385,7 @@ pub fn banner_rows(version: &str, lines: &[String], width: usize) -> Vec<String>
             let drawing = if i < MARK.len() { mark_row(i) } else { " ".repeat(MARK_WIDTH) };
             match beside.get(i).filter(|t| !t.is_empty()) {
                 Some(text) => format!("  {drawing}   {text}"),
+                None if width < MARK_WIDTH + 2 => clip(&format!("  {drawing}"), width),
                 None => format!("  {drawing}").trim_end().to_string(),
             }
         })
@@ -1798,7 +1812,7 @@ impl FullScreen {
         }
         buf.push_str("\x1b[?25l");
         for i in changed {
-            buf.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", i + 1, clip(&f.rows[i], width)));
+            buf.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", i + 1, color::screen(&clip(&f.rows[i], width))));
         }
         let (row, col) = (f.cursor.0.min(height - 1), f.cursor.1.min(width - 1));
         buf.push_str(&format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1));
@@ -1928,13 +1942,14 @@ fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize
     let lines: Vec<_> = tail.trim_end_matches('\n').lines().collect();
     let keep = if whole { height.saturating_sub(6).max(3) } else { 5 };
     let start = if lines.len() > keep { lines.len() - keep + 1 } else { 0 };
+    let pipe = paint("rule", "   │ ");
     if start > 0 {
-        rows.push(paint("2", &format!("   │ … +{start} lines")));
+        rows.push(pipe.clone() + &paint("2", &format!("… +{start} lines")));
     }
     for line in &lines[start..] {
         let text = crate::rich::expand_tabs(&[crate::rich::seg(crate::render::clean(line), "")], 4);
         let body = fit(&crate::rich::plain(&text), width.saturating_sub(6).max(10));
-        rows.push(paint("2", &format!("   │ {body}")));
+        rows.push(pipe.clone() + &paint("2", &body));
     }
     Frame { rows, cursor: (0, 0) }
 }
@@ -2043,9 +2058,21 @@ mod tests {
         assert_eq!(rows[5], "   ⢧⡼         ~/Projects");
         assert!(banner_rows("1", &lines, 100)[0].contains("\x1b[38;2;"), "the stroke is in colour");
         let narrow: Vec<String> = banner_rows("1", &lines, 30).iter().map(|r| plain(r)).collect();
-        let expected = ["  Freehand  v1", "  Give the model a freehand!", "  ", "  claude-opus-5-5 · high · anthropic"];
+        let expected = ["  Freehand  v1", "  Give the model a freehand!", "  ", "  claude-opus-5-5 · high · an…"];
         assert_eq!(narrow[..4], expected.map(String::from));
         assert_eq!(narrow[4], "  ~/Projects");
+    }
+
+    #[test]
+    fn narrow_banner_keeps_the_release_and_ellipsizes_long_lines_before_scrollback() {
+        let lines = ["gateway · custom · effort · provider".to_owned()];
+        for width in 10..50 {
+            let rows = banner_rows("0.1.5-r1 (Rust)", &lines, width);
+            assert!(rows.iter().all(|r| width_of(&plain(r)) <= width), "columns = {width}");
+        }
+        let rows = banner_rows("0.1.5-r1 (Rust)", &lines, 34);
+        assert!(plain(&rows[1]).ends_with("Freehand  v0.1.5-r1"));
+        assert!(plain(&rows[2]).ends_with("Give the model a fr…"));
     }
 
     #[test]
@@ -2371,8 +2398,8 @@ mod tests {
         ];
         for (width, level, tail, flash, want) in cases {
             let footer = Footer { model: "claude-opus-5-5 · high".into(), level, tail: tail.into() };
-            let (row, _) =
-                footer_row(&footer, flash.unwrap_or("? for shortcuts"), flash.is_some(), width, "wide", false);
+            let hint = flash.map_or_else(|| piece("2", "? for shortcuts"), |txt| piece("33", txt));
+            let (row, _) = footer_row(&footer, &[hint], flash.is_some(), width, "wide", false);
             assert_eq!(plain(&row), expand(want), "width {width}, {level:?}, {tail:?}, {flash:?}");
         }
     }
@@ -2380,16 +2407,17 @@ mod tests {
     #[test]
     fn the_footer_says_where_its_bar_is_and_leaves_its_place_empty_while_a_slam_plays() {
         let footer = Footer { model: "claude-opus-5-5 · high".into(), level: Some(0.12), tail: "$0.40".into() };
-        let (row, (col, n)) = footer_row(&footer, "? for shortcuts", false, 80, "wide", false);
+        let hint = [piece("2", "? for shortcuts")];
+        let (row, (col, n)) = footer_row(&footer, &hint, false, 80, "wide", false);
         let row = plain(&row);
         let first = row.find('━').unwrap();
         assert_eq!((width_of(&row[..first]), n), (col, 13));
-        let (playing, at) = footer_row(&footer, "? for shortcuts", false, 80, "wide", true);
+        let (playing, at) = footer_row(&footer, &hint, false, 80, "wide", true);
         assert_eq!(at, (col, n));
         assert_eq!(plain(&playing), expand("  claude-opus-5-5 · high   ? for shortcuts  context {18}   $0.40  "));
         // no room for a bar: the stage's bar is 12 cells
         let narrow = Footer { tail: String::new(), ..footer };
-        assert_eq!(footer_row(&narrow, "? for shortcuts", false, 45, "wide", false).1 .1, 12);
+        assert_eq!(footer_row(&narrow, &hint, false, 45, "wide", false).1 .1, 12);
     }
 
     #[test]
@@ -2401,7 +2429,7 @@ mod tests {
             cells[..n].iter().filter(|c| c.fg.as_deref() == Some(accent.as_str())).count()
         };
         let footer = Footer { model: "m".into(), level: Some(0.5), tail: String::new() };
-        let (row, _) = footer_row(&footer, "", false, 100, "wide", false);
+        let (row, _) = footer_row(&footer, &[], false, 100, "wide", false);
         assert!(row.contains("\x1b[38;2;164;139;255m━") && row.contains("\x1b[38;2;85;85;92m━"), "{row:?}");
         // (share, cells, cells filled), from Python's meter.footer for its default wide bar
         for (level, n, want) in [
@@ -2713,6 +2741,36 @@ mod tests {
         keys(&mut empty, "  ");
         empty.give_back("first\n\nsecond");
         assert_eq!(empty.text, "first\n\nsecond");
+    }
+
+    #[test]
+    fn narrow_search_prefers_the_current_match_to_the_model() {
+        let mut input = Input::new(vec![]);
+        let now = Instant::now();
+        assert!(input.navigate(&Key::Find, &ScreenLog::default(), now));
+        let frame = input_frame(&input, 24, &footer(), now);
+        assert!(frame.rows.last().unwrap().contains(&paint("accent", "type to search")));
+    }
+
+    #[test]
+    fn queue_and_command_previews_have_a_separate_rule() {
+        let busy = busy_rows(&[], &["next".into()], 100);
+        assert!(busy[2].starts_with(&paint("rule", " │  ")));
+        let preview = waiting("test", Duration::ZERO, "a\nb\nc\nd\ne\nf\n", false, 80, 20);
+        assert!(preview.rows[1..].iter().all(|r| r.starts_with(&paint("rule", "   │ "))));
+    }
+
+    #[test]
+    fn prompt_shell_rules_and_shortcut_labels_follow_the_interface_palette() {
+        let mut input = Input::new(vec![]);
+        keys(&mut input, "!ls");
+        let f = input_frame(&input, 100, &footer(), Instant::now());
+        assert!(f.rows[1].starts_with(&paint("shell", "─".repeat(100).as_str())));
+        assert!(f.rows[4].contains(&paint("shell.bold", "! shell")));
+        let accent = crate::theme::sgr("accent").unwrap();
+        assert!(help_rows(100)[0].contains(&format!("\x1b[{accent}m/")));
+        let busy = busy_rows(&[], &[], 100);
+        assert_eq!(busy[0], paint("rule", " ┆"));
     }
 
     #[test]

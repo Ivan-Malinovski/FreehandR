@@ -114,9 +114,9 @@ fn patch(text: &str, width: usize) -> Vec<Line> {
         } else if line.starts_with(['+', '-']) {
             cut += &" ".repeat(width.saturating_sub(rich::cell_len(&cut)));
             if line.starts_with('+') {
-                "diff.add"
+                "diff.add.sign"
             } else {
-                "diff.del"
+                "diff.del.sign"
             }
         } else if line.starts_with('\\') || line.starts_with("Binary") {
             "dim"

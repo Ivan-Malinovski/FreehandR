@@ -51,6 +51,7 @@ impl Log {
     }
 
     fn append(&mut self, text: &str) {
+        let text = super::color::log(text);
         let mut parts = text.split('\n');
         if let (Some(first), Some(last)) = (parts.next(), self.lines.last_mut()) {
             last.push_str(first);
@@ -393,9 +394,12 @@ impl Log {
     fn decorate(&self, n: usize) -> String {
         let text = shown(&self.lines[n]);
         let mut ranges = vec![];
+        let (current, matched);
         if !self.query.is_empty() {
+            current = format!("\x1b[{}m", crate::theme::sgr("search.current").unwrap());
+            matched = format!("\x1b[{}m", crate::theme::sgr("search").unwrap());
             for (a, b) in hits(&clean(&text), &self.query) {
-                let style = if self.found == Some((n, a)) { "\x1b[1;30;43m" } else { "\x1b[7m" };
+                let style = if self.found == Some((n, a)) { current.as_str() } else { matched.as_str() };
                 ranges.push((a, b, style));
             }
         }

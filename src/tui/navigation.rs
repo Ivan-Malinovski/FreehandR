@@ -14,16 +14,15 @@ pub(super) struct Find {
 }
 
 impl Find {
-    pub(super) fn hint(&self) -> String {
+    pub(super) fn count(&self) -> String {
         let (which, count) = self.found;
-        let got = if self.editor.text.is_empty() {
+        if self.editor.text.is_empty() {
             "type to search".into()
         } else if count == 0 {
             "no match".into()
         } else {
             format!("{which} of {count}")
-        };
-        format!("{got} · enter/n older · N newer · esc close")
+        }
     }
 
     pub(super) fn row(&self, width: usize) -> (String, usize) {
@@ -182,9 +181,9 @@ mod tests {
         for k in [Key::Find, Key::Char('n'), Key::Char('e'), Key::Enter] {
             assert!(i.navigate(&k, &log, now));
         }
-        assert!(i.find.as_ref().unwrap().hint().contains("1 of 2"));
+        assert!(i.find.as_ref().unwrap().count().contains("1 of 2"));
         assert!(i.navigate(&Key::Char('N'), &log, now));
-        assert!(i.find.as_ref().unwrap().hint().contains("2 of 2"));
+        assert!(i.find.as_ref().unwrap().count().contains("2 of 2"));
         assert!(i.navigate(&Key::Esc, &log, now));
         assert!(i.find.is_none());
         assert_eq!(i.text, "a draft");

@@ -1,6 +1,7 @@
 //! Review checkpoints and explicitly choose whether to restore the conversation, the working files, or both.
 use super::Repl;
 use crate::export;
+use crate::rich::seg;
 use crate::snapshots::{self, Changes, Error, Restore};
 use crate::tui::{self, Choices};
 use crate::util::{self, s};
@@ -147,7 +148,7 @@ impl Repl {
             }
             return;
         }
-        let mut show = format!("Restore the files to how they were before “{title}”:");
+        let mut show = vec![seg(format!("Restore the files to how they were before “{title}”:"), "")];
         for (status, path) in changes.iter().take(30) {
             let name = match status.as_str() {
                 "A" => "remove (added)",
@@ -155,12 +156,13 @@ impl Repl {
                 "D" => "restore (deleted)",
                 other => other,
             };
-            show += &format!("\n  {name:<18}{path}");
+            show.push(seg(format!("\n  {name:<18}"), "dim"));
+            show.push(seg(path, ""));
         }
         if changes.len() > 30 {
-            show += &format!("\n  … {} more", changes.len() - 30)
+            show.push(seg(format!("\n  … {} more", changes.len() - 30), "dim"));
         }
-        self.report(&show, "");
+        self.renderer.lock().unwrap().info_parts(show);
         if !self.confirm("Undo these changes?", ("No, keep them", ""), ("Yes, restore these files", "")) {
             return self.report("Kept.", "dim");
         }

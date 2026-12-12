@@ -364,7 +364,10 @@ const STANDARD: [(i64, i64, i64); 16] = [
 /// give them: the colour itself, the nearest of the 256 (a greyish one on the grey ramp), or the nearest of the 16.
 pub fn fg_codes(hex: &str, system: ColorSystem) -> String {
     let channel = |i: usize| i64::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0);
-    let (r, g, b) = (channel(1), channel(3), channel(5));
+    rgb_codes([channel(1), channel(3), channel(5)], system)
+}
+
+pub(crate) fn rgb_codes([r, g, b]: [i64; 3], system: ColorSystem) -> String {
     match system {
         ColorSystem::TrueColor => format!("38;2;{r};{g};{b}"),
         ColorSystem::EightBit => {
@@ -401,6 +404,14 @@ pub fn fg_codes(hex: &str, system: ColorSystem) -> String {
             let n = (0..STANDARD.len()).min_by_key(|&i| distance(&STANDARD[i])).unwrap_or(0) as i64;
             (if n < 8 { 30 + n } else { 82 + n }).to_string()
         }
+    }
+}
+
+pub(crate) fn background(code: &str) -> String {
+    if let Ok(n) = code.parse::<u8>() {
+        (n + 10).to_string()
+    } else {
+        code.replacen("38;", "48;", 1)
     }
 }
 
