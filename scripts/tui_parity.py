@@ -124,6 +124,14 @@ SCENARIOS: dict[str, dict] = {
         ("wait", "nothing anywhere"), ("shot","thinking"), ("key","Down","Enter"),
         ("wait", "Reasoning summaries: full"), ("shot","chosen"), ("key", "C-d"), ("exit", "exit"),
     ]),
+    "models": dict(size=(100, 32), key=True, saved=["gpt-6.1-sol","example","another"],replies=[],steps=[
+        ("wait", "Ask anything"), ("type", "/model"), ("key","Enter"), ("wait", "Used for this session"),
+        ("shot","choose"), ("type","exam"), ("shot","filter"), ("key","Enter"), ("wait","Model: example"),
+        ("shot","chosen"), ("type","/effort"), ("key","Enter"), ("wait","Reasoning effort"), ("shot","effort"),
+        ("key","Up","Enter"), ("wait","Reasoning effort: medium"), ("shot","changed"),
+        ("type","/model exampel"), ("key","Enter"), ("wait","Did you mean one"), ("shot","typo"),
+        ("key","Escape"), ("key","C-d"), ("exit","exit"),
+    ]),
     "menus": dict(size=(100, 30), key=True, replies=[], steps=[
         ("wait", r"Ask anything"),
         ("type", "/"), ("shot", "commands"), ("key", "BSpace"),
@@ -321,6 +329,9 @@ def run(side: str, scenario: dict, base: Path, mask) -> Run:
     settings = {"theme": "dark", "session_titles": "off", **scenario.get("settings", {})}
     if srv:
         settings["api_base"] = srv.url
+    if "saved" in scenario:
+        settings["connections"] = {"current":{"name":"local", "config":{"api_base":srv.url},
+                                               "models":scenario["saved"]}}
     env = environment(home, freehand_home)
     subprocess.run([sys.executable, "-c", SETUP, json.dumps(settings), str(work)], env=env, check=True)
     if scenario.get("key"):

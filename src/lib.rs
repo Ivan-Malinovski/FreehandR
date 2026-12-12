@@ -10,6 +10,8 @@ pub mod gui;
 pub mod inputs;
 pub mod markdown;
 pub mod meter;
+pub mod modelmetadata;
+pub mod models;
 mod process;
 pub mod pyjson;
 pub mod render;

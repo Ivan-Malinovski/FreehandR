@@ -75,6 +75,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | `urllib` calls in the runtime | [src/runtime/http.rs](src/runtime/http.rs) (`ureq`, cancellable streams) |
 | `json.dumps` | [src/pyjson.rs](src/pyjson.rs) |
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
+| `src/freehand/modelmetadata.py`, `model-metadata.json` | [catalog](src/modelmetadata.rs), [bundled data](assets/model-metadata.json), [discovery](src/models.rs), [picker](src/repl/models.rs) |
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/export.py` (timeline), `ui.py` (replay and recovery) | [src/export.rs](src/export.rs), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
 | `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
@@ -97,6 +98,7 @@ types the same keys into both and compares the screens. Its docstring says how t
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
+| Model capabilities, reasoning effort per service, saved model lists, `models --sync` | ported, with the upstream catalog bundled for offline use |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Resume replay, /copy and /copy code, /diff, /undo, Esc Esc rewind | ported, including recovery after an explicit overwrite |
 | Per-turn file snapshots in a private Git repository, diffs and conflict-aware restore | ported for terminal and native app sessions |
@@ -120,7 +122,6 @@ types the same keys into both and compares the screens. Its docstring says how t
 | User slash commands (Markdown files) | `usercommands.py` | A headless run must read the workdir from the session's config.json before it attaches them: `Agent::new` keeps `default_config()` until `start()` (upstream 1abb49f) |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
-| Model metadata (efforts per model, effort fitting), models.dev catalog sync | `modelmetadata.py`, `session.py` | `--effort` is sent as given |
 | HTML export | `export.py`, `html_preview.py` | Markdown export is ported |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |

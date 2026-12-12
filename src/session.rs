@@ -534,6 +534,36 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
+pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
+    let settings = load_settings();
+    let profile = settings.get("connections")?.get(cfg.get("connection_id")?.as_str()?)?;
+    let config = profile.get("config")?.as_object()?;
+    if cfg.get("gateway").unwrap_or(&Value::Null) != config.get("gateway").unwrap_or(&Value::Null)
+        || !truthy(cfg.get("gateway")) && identity(cfg) != identity(config)
+    {
+        return None;
+    }
+    let models = profile.get("models")?.as_array().filter(|m| !m.is_empty())?;
+    models.iter().map(|m| m.as_str().filter(|m| !m.is_empty()).map(str::to_owned)).collect()
+}
+
+/// An older session must not change the defaults of a newer connection, even on the same provider.
+pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
+    let _lock = settings_lock().map_err(|e| e.to_string())?;
+    let mut data = read_settings()?;
+    if truthy(data.get("active_connection")) && config.get("connection_id") != data.get("active_connection") {
+        return Ok(());
+    }
+    if config.get("gateway").unwrap_or(&Value::Null) != data.get("gateway").unwrap_or(&Value::Null)
+        || !truthy(config.get("gateway")) && identity(config) != identity(&data)
+    {
+        return Ok(());
+    }
+    data.insert(key.into(), value);
+    sync_connection(&mut data);
+    write_settings(&data).map_err(|e| e.to_string())
+}
+
 /// (provider, api_base, api_key_env, auth mode, gateway): what makes two connections the same.
 fn identity(config: &Map<String, Value>) -> (String, String, String, String, Value) {
     let name =
@@ -724,15 +754,82 @@ pub fn remember_models(models: &[(String, String, Option<i64>)]) -> std::io::Res
     util::write_json(&auth::home().join("models.json"), &Value::Object(cache)).map(|_| ())
 }
 
+/// Catalog updates are explicit. Credentials and private model lists never go to the catalog service.
+pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
+    let settings = load_settings();
+    let target = url.unwrap_or_else(|| match settings.get("model_catalog_url") {
+        Some(v) => v.as_str().unwrap_or(""),
+        None => "https://models.dev/api.json",
+    });
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let data =
+        crate::runtime::http::get_json(target, None, std::time::Duration::from_secs(15)).map_err(|e| e.to_string())?;
+    let updates = crate::modelmetadata::catalog_updates(&data);
+    let count = updates.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut efforts = crate::modelmetadata::build_efforts(&data);
+    let _lock = settings_lock().map_err(|e| e.to_string())?;
+    let mut cache = models_cache();
+    let mut known = cache.remove("models").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    for (name, entry) in updates {
+        let mut merged = known.get(&name).and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Value::Object(fields) = entry {
+            merged.extend(fields)
+        }
+        known.insert(name, Value::Object(merged));
+    }
+    if !truthy(Some(&efforts)) {
+        efforts = cache.remove("efforts").filter(Value::is_object).unwrap_or_else(|| json!({}));
+    }
+    let updated = json!({"fetched":util::float(util::now()),"catalog_synced":util::float(util::now()),
+        "models":known,"efforts":efforts});
+    util::write_json(&auth::home().join("models.json"), &updated).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+pub fn model_efforts(config: &Map<String, Value>, model: Option<&str>) -> Vec<&'static str> {
+    let cache = models_cache();
+    let name = model.or_else(|| config.get("model").and_then(Value::as_str)).unwrap_or("");
+    let base = config.get("api_base").and_then(Value::as_str).unwrap_or("");
+    crate::modelmetadata::efforts(cache.get("efforts"), base, name)
+        .unwrap_or_else(|| crate::modelmetadata::DEFAULT_EFFORTS.to_vec())
+}
+
 pub fn context_window(model: &str) -> Option<i64> {
     let cache = models_cache();
-    let cached =
-        cache.get("models").and_then(|m| m.get(model)).and_then(|e| e.get("context_window")).and_then(Value::as_i64);
+    window_with(model, cache.get("models"))
+}
+
+fn window_with(model: &str, cache: Option<&Value>) -> Option<i64> {
     let bm = base_model(model);
-    cached
+    cache
+        .and_then(|m| m[model]["context_window"].as_i64())
+        .filter(|w| (1..=100_000_000).contains(w))
         .or_else(|| known_context_window(model))
         .or_else(|| known_context_window(&bm))
         .or_else(|| known_context_window(&bm.to_lowercase()))
+        .or_else(|| crate::modelmetadata::lookup(model).get("context_window")?.as_i64())
+        .or_else(|| crate::modelmetadata::lookup(&bm).get("context_window")?.as_i64())
+}
+
+pub fn model_metadata(model: &str, known: Option<&Value>) -> Map<String, Value> {
+    let mut metadata = crate::modelmetadata::lookup(model);
+    if metadata.is_empty() {
+        metadata = crate::modelmetadata::lookup(&base_model(model))
+    }
+    let cache = known.is_none().then(models_cache);
+    let known = known.or_else(|| cache.as_ref()?.get("models"));
+    if let Some(entry) = known.and_then(|m| m.get(model)) {
+        metadata.extend(crate::modelmetadata::clean(entry))
+    }
+    if let Some(window) = window_with(model, known) {
+        metadata.insert("context_window".into(), json!(window));
+    }
+    crate::modelmetadata::clean(&Value::Object(metadata))
 }
 
 /// Only explicitly configured per-model options override connection defaults.
@@ -767,6 +864,13 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
                 changed.insert("context_window".into(), json!(context_window(model)));
             }
         }
+    }
+    let mut effective = config.clone();
+    effective.extend(changed.clone());
+    let effort = effective.get("reasoning_effort").unwrap_or(&Value::Null);
+    let fitted = crate::modelmetadata::fit_effort(effort, &model_efforts(&effective, Some(model)));
+    if &fitted != effort {
+        changed.insert("reasoning_effort".into(), fitted);
     }
     changed
 }
@@ -842,6 +946,9 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
         let w = pick(Some(&config), "model").and_then(|m| context_window(&m));
         config.insert("context_window".into(), json!(w));
     }
+    let effort = config.get("reasoning_effort").unwrap_or(&Value::Null);
+    let fitted = crate::modelmetadata::fit_effort(effort, &model_efforts(&config, None));
+    config.insert("reasoning_effort".into(), fitted);
     // Last, once the address is settled: the provider's own key only goes to the provider's own address.
     let name = pick(Some(&config), "provider").unwrap_or_else(|| RESPONSES.to_string());
     let env = providers::key_env(&config, &name);

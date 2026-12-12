@@ -5,7 +5,7 @@ use super::icons;
 use super::md;
 use super::models;
 use super::theme::{self, Palette};
-use crate::chat::{Chat, EFFORTS};
+use crate::chat::Chat;
 use crate::conversation::{Entry, Step, Work};
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -584,11 +584,11 @@ fn effort_label(e: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// The efforts the bar offers: the page's levels for a model it knows nothing about (app.js `effortsFor`), and the
-/// effort in use when it is not one of them, in its place among all levels.
-fn offered_efforts(effort: &str) -> Vec<&'static str> {
-    const OFFERED: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-    EFFORTS.iter().copied().filter(|e| OFFERED.contains(e) || *e == effort).collect()
+fn offered_efforts(effort: &str, offered: &[&'static str]) -> Vec<&'static str> {
+    if offered.is_empty() {
+        return vec![];
+    }
+    crate::modelmetadata::LEVELS.iter().copied().filter(|e| offered.contains(e) || *e == effort).collect()
 }
 
 /// A popup menu under or over *r*. Not justified: egui would spread a wrapped line's words to both edges.
@@ -633,7 +633,7 @@ fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions:
         .align(egui::RectAlign::TOP_END)
         .gap(6.0)
         .width(340.0)
-        .show(|ui| models_panel(ui, &model, &effort, models, actions, p));
+        .show(|ui| models_panel(ui, chat, models, actions, p));
 }
 
 pub fn popup_frame(p: &Palette) -> Frame {
@@ -720,7 +720,8 @@ fn cell_widths(ui: &Ui, choices: &[(&str, String)], width: f32) -> Vec<f32> {
 }
 
 /// The models panel (`.pop.models`): a search, the models, the effort.
-fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out: &mut Vec<Action>, p: &Palette) {
+fn models_panel(ui: &mut Ui, chat: &Chat, models: &ModelList, out: &mut Vec<Action>, p: &Palette) {
+    let (model, effort) = (&*chat.model(), &*chat.effort());
     let find_id = Id::unique("model-find");
     let mut find = ui.ctx().data(|d| d.get_temp::<String>(find_id).unwrap_or_default());
     Frame::new()
@@ -792,9 +793,15 @@ fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out:
         });
     });
     ui.add_space(6.0);
-    let choices: Vec<(&str, String)> = offered_efforts(effort).into_iter().map(|e| (e, effort_label(e))).collect();
-    if let Some(level) = segmented(ui, effort, &choices, p) {
-        out.push(Action::Effort(level.to_string()));
+    let offered = crate::session::model_efforts(&chat.cfg, None);
+    let choices: Vec<(&str, String)> = offered_efforts(effort, &offered)
+        .into_iter()
+        .map(|e| (e, if e == "high" && offered == ["none", "high"] { "On".into() } else { effort_label(e) }))
+        .collect();
+    if !choices.is_empty() {
+        if let Some(level) = segmented(ui, effort, &choices, p) {
+            out.push(Action::Effort(level.to_string()));
+        }
     }
     ui.add_space(2.0);
     ui.ctx().data_mut(|d| d.insert_temp(find_id, find));
@@ -807,10 +814,18 @@ mod tests {
     #[test]
     fn efforts_are_named_and_offered_as_on_the_python_page() {
         assert_eq!(effort_label("none"), "Off");
+        assert!(offered_efforts("high", &[]).is_empty());
+        assert_eq!(offered_efforts("high", &["none", "high"]), ["none", "high"]);
         assert_eq!(effort_label("xhigh"), "Extra high");
         assert_eq!(effort_label("medium"), "Medium");
-        assert_eq!(offered_efforts("high"), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            offered_efforts("high", crate::modelmetadata::DEFAULT_EFFORTS),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
         // an effort set elsewhere stays in the bar, in its place among the levels
-        assert_eq!(offered_efforts("none"), ["none", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            offered_efforts("none", crate::modelmetadata::DEFAULT_EFFORTS),
+            ["none", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 }

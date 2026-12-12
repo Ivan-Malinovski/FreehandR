@@ -1,0 +1,114 @@
+//! Model lists follow the session's connection even if another one is now active.
+use crate::runtime::{agent, auth, providers};
+use crate::{cli, pyjson, session, util};
+use serde_json::{json, Map, Value};
+
+pub type Config = Map<String, Value>;
+
+fn setting<'a>(cfg: &'a Config, k: &str, default: &'a str) -> &'a str {
+    cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default)
+}
+
+pub fn scope(cfg: &Config) -> String {
+    let key = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
+        let mut value = Value::Object(gw.clone());
+        value.sort_all_objects();
+        json!(["gateway", setting(gw, "api_base", ""), setting(gw, "api_key_env", ""), pyjson::dumps(&value)])
+    } else {
+        json!([
+            setting(cfg, "provider", providers::RESPONSES),
+            setting(cfg, "api_base", ""),
+            setting(cfg, "api_key_env", ""),
+            setting(cfg, "auth", "auto")
+        ])
+    };
+    util::sha_hex(pyjson::dumps(&json!([setting(cfg, "connection_id", "current"), key])).as_bytes())
+}
+
+/// Do not pass third-party response bodies through to a picker or the browser.
+pub fn discovery_error(error: &str) -> String {
+    let status = error
+        .strip_prefix("HTTP ")
+        .or_else(|| error.strip_prefix("Status { status: "))
+        .and_then(|n| n.get(..3))
+        .and_then(|n| n.parse::<u16>().ok());
+    match status {
+        Some(401) => "Authentication failed (HTTP 401). Check the API key or sign in again.".into(),
+        Some(403) => "Access denied (HTTP 403). Check this credential's permissions.".into(),
+        Some(n @ (404 | 405)) => format!(
+            "Model list endpoint not found or unsupported (HTTP {n}). \
+            Check the address; a model ID can still be entered manually."
+        ),
+        Some(408 | 504) => "Connection check timed out. Try again later.".into(),
+        Some(n) => format!("The service could not list models (HTTP {n}). Try again later."),
+        None if error.contains("Timeout") => "Connection check timed out. Try again later.".into(),
+        None => "Could not reach the service. Check the address and try again.".into(),
+    }
+}
+
+pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
+    let name = setting(cfg, "provider", providers::RESPONSES);
+    let base = setting(cfg, "api_base", providers::defaults(name).0);
+    let mode = setting(cfg, "auth", "auto");
+    let key = |cfg: &Config| providers::api_key(setting(cfg, "api_key_env", ""));
+    let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
+        (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
+    } else if mode == "google" {
+        return Err("Vertex AI does not list its models here; enter a model ID, like google/gemini-4-neon or \
+            claude-opus-5-5."
+            .into());
+    } else if name == providers::RESPONSES
+        && base.trim_end_matches('/') == providers::defaults(name).0.trim_end_matches('/')
+        && agent::plan_signs(cfg)
+    {
+        let token = auth::Store::default()
+            .access_token(false)
+            .map_err(|_| "Credentials are unavailable. Check the key variable or sign in again.")?;
+        (name, base, Some(token))
+    } else {
+        let key = if mode == "none" { None } else { key(cfg) };
+        if key.is_none() && name == providers::ANTHROPIC {
+            return Err(format!(
+                "No Anthropic API key: \x60freehand login anthropic\x60 saves one (or set \x24{}).",
+                setting(cfg, "api_key_env", "ANTHROPIC_API_KEY")
+            ));
+        }
+        if key.is_none() && name != providers::CHAT && mode != "none" {
+            return Ok(vec![]);
+        }
+        (name, base, key)
+    };
+    cli::fetch_models(provider, token.as_deref().unwrap_or_default(), base)
+        .map(|list| list.into_iter().map(|(slug, _, _)| slug).collect())
+        .map_err(|error| discovery_error(&error))
+}
+
+pub fn reply(cfg: &Config) -> Result<Value, String> {
+    let models = match session::saved_models(cfg) {
+        Some(m) => m,
+        None => list(cfg)?,
+    };
+    let cache = session::models_cache();
+    let efforts: Map<_, _> = models
+        .iter()
+        .map(|m| {
+            let offered = crate::modelmetadata::efforts(cache.get("efforts"), setting(cfg, "api_base", ""), m);
+            (m.clone(), json!(offered.unwrap_or_else(|| crate::modelmetadata::DEFAULT_EFFORTS.to_vec())))
+        })
+        .collect();
+    Ok(json!({"models":models,"current":cfg.get("model"),"models_scope":scope(cfg),"efforts":efforts}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn service_errors_are_classified_without_returning_the_body() {
+        assert_eq!(
+            discovery_error("HTTP 401: omitted"),
+            "Authentication failed (HTTP 401). Check the API key or sign in again."
+        );
+        assert!(!discovery_error("Status { status: 403, body: omitted }").contains("omitted"));
+        assert!(!discovery_error("other: omitted").contains("omitted"));
+    }
+}

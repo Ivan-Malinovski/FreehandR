@@ -4,6 +4,7 @@
 //! files across the command line, terminal and window.
 
 mod clipboard;
+mod models;
 mod recovery;
 mod sessions;
 mod setup;
@@ -201,7 +202,7 @@ pub struct Repl {
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
     /// The models the picker offers, fetched once.
-    models: Option<Vec<(String, String)>>,
+    models: Option<(String, Vec<String>)>,
     /// On the full screen: the log the renderer writes to.
     log: Option<Arc<tui::ScreenLog>>,
     /// Messages typed while the model works (Python's `Session.queued`).
@@ -771,13 +772,7 @@ impl Repl {
             "/status" => self.renderer.lock().unwrap().status(&self.agent.cfg, &self.agent.meta, &self.cwd, &self.dir),
             "/usage" => self.renderer.lock().unwrap().usage(&self.agent.meta),
             "/model" => self.set_model(arg),
-            "/effort" => match crate::chat::set_effort(&mut self.agent, &self.dir, arg) {
-                Ok(()) => self.say(&format!("Reasoning effort: {arg}.")),
-                Err(e) => {
-                    let now = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
-                    self.say(&format!("Effort is {now}. {e}"));
-                }
-            },
+            "/effort" => self.set_effort(arg),
             "/thinking" => thinking(&self.renderer, self.log.as_deref(), arg),
             "/copy" => clipboard::copy(&self.dir, self.log.as_deref(), &self.renderer, arg),
             "/diff" => self.diff(arg),
@@ -798,45 +793,6 @@ impl Repl {
             _ => unknown(&mut self.renderer.lock().unwrap(), name),
         }
         Flow::Go
-    }
-
-    /// The model picker: the provider's models, fetched the first time.
-    fn choose_model(&mut self) {
-        if self.models.is_none() {
-            self.say("Listing the models…");
-            match session_models(&self.agent) {
-                Ok(list) => self.models = Some(list),
-                Err(e) => {
-                    self.renderer.lock().unwrap().error(&e);
-                    self.say("Name the model instead: /model NAME.");
-                    return;
-                }
-            }
-        }
-        let items = self.models.clone().unwrap_or_default();
-        let mut picker = tui::Picker::new("Switch model", items, &self.agent.model());
-        let chosen = match &self.log {
-            Some(log) => tui::pick_over(log, &mut picker),
-            None => tui::pick(&mut picker),
-        };
-        match chosen {
-            Ok(Some(model)) if model != self.agent.model() => self.set_model(&model),
-            Ok(_) => {}
-            Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
-        }
-    }
-
-    fn set_model(&mut self, arg: &str) {
-        if arg.is_empty() {
-            self.choose_model();
-            return;
-        }
-        if let Err(e) = crate::chat::switch_model(&mut self.agent, &self.dir, arg) {
-            self.renderer.lock().unwrap().error(&e);
-            return;
-        }
-        let model = arg;
-        self.say(&format!("Model: {model}."));
     }
 
     /// /context: the model's editable transcript in $EDITOR; the edit is adopted before the next call.
@@ -1495,20 +1451,6 @@ impl Live {
         let _ = out.flush();
         0
     }
-}
-
-/// The models of the session's own API, asked with the credential its calls use: (slug, display name).
-fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
-    let name = agent.provider.name();
-    let default_base = crate::runtime::providers::defaults(name).0;
-    let base = agent.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(default_base);
-    let token = agent.credentials(false).map_err(|e| format!("{e:?}"))?.0;
-    if token.is_none() && base.trim_end_matches('/') == default_base.trim_end_matches('/') {
-        return Err(session::credentials_problem(&agent.cfg).unwrap_or_else(|| "No credential.".into()));
-    }
-    let list = crate::cli::fetch_models(name, &token.unwrap_or_default(), base)
-        .map_err(|e| format!("Could not list the models at {base}: {e}"))?;
-    Ok(list.into_iter().map(|(slug, n, _)| (slug, n)).collect())
 }
 
 #[derive(PartialEq)]

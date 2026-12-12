@@ -134,6 +134,12 @@ pub enum Cmd {
         /// default: the provider of new sessions
         #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT])]
         provider: Option<String>,
+        /// refresh model capabilities and pricing from the catalog
+        #[arg(long)]
+        sync: bool,
+        /// override the catalog JSON URL for --sync
+        #[arg(long)]
+        catalog_url: Option<String>,
     },
     /// list, export or delete sessions
     Sessions {
@@ -266,7 +272,13 @@ pub fn main(argv: Vec<String>) -> i32 {
             }
             Cmd::Logout { service, key_env } => cmd_logout(&service, key_env),
             Cmd::Status => cmd_status(),
-            Cmd::Models { provider } => cmd_models(provider),
+            Cmd::Models { provider, sync, catalog_url } => {
+                if sync {
+                    cmd_sync(catalog_url.as_deref().filter(|s| !s.is_empty()))
+                } else {
+                    cmd_models(provider)
+                }
+            }
             Cmd::Sessions { action, id, all, limit, output, yes } => cmd_sessions(&action, id, all, limit, output, yes),
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
             Cmd::Skills => cmd_skills(),
@@ -293,6 +305,21 @@ pub fn main(argv: Vec<String>) -> i32 {
 --model <model id> --api-key-env OPENROUTER_API_KEY)."
         );
         return 2;
+    }
+    if let Some(level) = args.effort.as_deref().filter(|_| !args.cont && args.resume.is_none()) {
+        let mut probe = overrides.clone();
+        probe.shift_remove("reasoning_effort");
+        let cfg = session::new_config(&cwd, false, &probe);
+        let offered = session::model_efforts(&cfg, None);
+        if !offered.contains(&level) {
+            let model = cfg.get("model").and_then(Value::as_str).unwrap_or_default();
+            if offered.is_empty() {
+                eprintln!("The reasoning effort of {model} cannot be set.");
+            } else {
+                eprintln!("{model} takes the reasoning effort {}.", offered.join(", "));
+            }
+            return 2;
+        }
     }
     if let Some(task) = args.task.clone() {
         return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone());
@@ -925,6 +952,18 @@ pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, 
 }
 
 /// The models of the provider new sessions use (or --provider), with whatever credential a session would.
+fn cmd_sync(url: Option<&str>) -> i32 {
+    match session::sync_catalog(url) {
+        Ok(0) => println!("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries."),
+        Ok(n) => println!("Synced {n} model entries into {}.", auth::home().join("models.json").display()),
+        Err(e) => {
+            eprintln!("Could not sync model catalog: {e}");
+            return 1;
+        }
+    }
+    0
+}
+
 fn cmd_models(provider: Option<String>) -> i32 {
     let settings = session::load_settings();
     let gw = if provider.is_some() { None } else { session::gateway() };
@@ -949,7 +988,8 @@ fn cmd_models(provider: Option<String>) -> i32 {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;
     }
-    let token = if name == RESPONSES && gw.is_none() && auth::Store::default().has_login() {
+    let official = base.trim_end_matches('/') == default_base.trim_end_matches('/');
+    let token = if name == RESPONSES && gw.is_none() && official && auth::Store::default().has_login() {
         match auth::Store::default().access_token(false) {
             Ok(t) => t,
             Err(e) => {

@@ -926,3 +926,42 @@ fn thinking_picker_persists_the_choice_and_undo_in_a_new_session_does_not_touch_
     p.wait_for("Nothing to undo in this session.", 1);
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn effort_follows_the_service_and_an_older_session_cannot_rewrite_new_connection_defaults() {
+    let fake = serve(vec![responses_text("done")]);
+    let mut p = Pty::start(&fake.base);
+    p.wait_for("Ask anything", 1);
+    let home = &p.freehand_home;
+    let settings = home.join("config.json");
+    let mut data = freehand::util::read_json(&settings).unwrap();
+    data["active_connection"] = json!("new");
+    data["reasoning_effort"] = json!("max");
+    data["connections"] = json!({"current":{"name":"local","config":{"api_base":fake.base},
+        "models":["gpt-6.1-sol","think","fixed"]}});
+    freehand::util::write_json(&settings, &data).unwrap();
+    freehand::util::write_json(
+        &home.join("models.json"),
+        &json!({"efforts":{
+            "127.0.0.1":{"think":"none high","fixed":"","gpt-6.1-sol":"low medium high"}
+        }}),
+    )
+    .unwrap();
+    p.send("/effort low\r");
+    p.wait_for("Reasoning effort: low", 1);
+    assert_eq!(freehand::util::read_json(&settings).unwrap()["reasoning_effort"], "max");
+    p.send("/model\r");
+    p.wait_for("Used for this session and new ones", 1);
+    p.send("thin\r");
+    p.wait_for("Model: think", 1);
+    p.wait_for("Reasoning effort: low → on", 1);
+    p.send("/effort off\r");
+    p.wait_for("Reasoning effort: off", 1);
+    let cfg = freehand::util::read_json(&p.session_dir().join("config.json")).unwrap();
+    assert_eq!(cfg["reasoning_effort"], "none");
+    p.send("/model fixed\r");
+    p.wait_for("Model: fixed", 1);
+    p.send("/effort\r");
+    p.wait_for("The reasoning effort of fixed cannot be set.", 1);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}

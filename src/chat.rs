@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
-pub const EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: &[&str] = crate::modelmetadata::LEVELS;
 
 /// Called from the worker thread when there is something new, e.g. to ask the window to repaint.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -40,12 +40,16 @@ pub fn save_config(agent: &Agent, dir: &Path, keys: &[&str]) {
 /// Switch a session to another model. With a gateway the model's name picks the API; otherwise the session stays on
 /// its own API. The default model of new sessions changes too when they use the same API.
 pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), String> {
-    let target = match session::gateway() {
-        Some(gw) => session::gateway_route(model, &gw),
+    let _lock = agent.session_lock().map_err(|e| e.to_string())?;
+    agent.sync();
+    let target = match agent.cfg.get("gateway").and_then(Value::as_object) {
+        Some(gw) => session::gateway_route(model, gw),
         None => Map::new(),
     };
     let provider = target.get("provider").and_then(Value::as_str).unwrap_or(agent.provider.name()).to_string();
-    let mut settings = session::model_changes(&agent.cfg, model);
+    let mut probe = agent.cfg.clone();
+    probe.extend(target.clone());
+    let mut settings = session::model_changes(&probe, model);
     settings.extend(target.into_iter().filter(|(k, _)| k != "provider"));
     if provider != agent.provider.name() {
         agent.switch_api(model, &provider, settings)?;
@@ -56,24 +60,41 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
     save_config(
         agent,
         dir,
-        &["model", "provider", "api_base", "context_window", "reasoning_effort", "api_key_env", "auth"],
+        &[
+            "model",
+            "provider",
+            "api_base",
+            "context_window",
+            "reasoning_effort",
+            "api_key_env",
+            "auth",
+            "max_output_tokens",
+            "request_extra",
+            "service_tier",
+        ],
     );
-    let defaults = session::load_settings();
-    if defaults.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == agent.provider.name() {
-        let _ = session::save_setting("model", json!(model));
+    session::save_session_setting(&agent.cfg, "model", json!(model))
+}
+
+fn validate_effort(cfg: &Map<String, Value>, level: &str) -> Result<(), String> {
+    let efforts = session::model_efforts(cfg, None);
+    if efforts.is_empty() {
+        return Err("This model has no adjustable reasoning effort.".into());
+    }
+    if !efforts.contains(&level) {
+        return Err(format!("Choose one of: {}.", efforts.join(", ")));
     }
     Ok(())
 }
 
 /// Set a session's reasoning effort, and the default of new sessions.
 pub fn set_effort(agent: &mut Agent, dir: &Path, level: &str) -> Result<(), String> {
-    if !EFFORTS.contains(&level) {
-        return Err(format!("Choose one of: {}.", EFFORTS.join(", ")));
-    }
+    let _lock = agent.session_lock().map_err(|e| e.to_string())?;
+    agent.sync();
+    validate_effort(&agent.cfg, level)?;
     agent.cfg.insert("reasoning_effort".into(), json!(level));
     save_config(agent, dir, &["reasoning_effort"]);
-    let _ = session::save_setting("reasoning_effort", json!(level));
-    Ok(())
+    session::save_session_setting(&agent.cfg, "reasoning_effort", json!(level))
 }
 
 pub struct Chat {
@@ -336,9 +357,7 @@ impl Chat {
     }
 
     pub fn set_effort(&mut self, level: &str) -> Result<(), String> {
-        if !EFFORTS.contains(&level) {
-            return Err(format!("Choose one of: {}.", EFFORTS.join(", ")));
-        }
+        validate_effort(&self.cfg, level)?;
         match (self.agent.as_mut(), &self.dir) {
             (Some(agent), Some(dir)) => {
                 set_effort(agent, dir, level)?;
