@@ -313,12 +313,21 @@ impl Snapshots {
         }
         let mut add = self.cmd();
         add.args(["add", "-A", "--", "."]);
+        let mut list = self.cmd();
+        list.args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
         for path in [&self.home, &self.git_dir] {
             if let Ok(rel) = path.strip_prefix(&self.workdir) {
-                add.arg(format!(":(exclude,literal){}", rel.display()));
+                // Without an escape in the first component Git treats an ignored directory as an
+                // explicit add. Keep the exclusion effective even if .gitignore unignores the files.
+                let rel = rel.to_str().ok_or_else(|| Error::Failed("cannot exclude a non-UTF-8 folder".into()))?;
+                let pattern = literal(rel)?;
+                let escape = if pattern.starts_with('\\') { "" } else { "\\" };
+                let exclude = format!(":(exclude,glob){escape}{pattern}/**");
+                list.arg(&exclude);
+                add.arg(exclude);
             }
         }
-        let listing = run(self.cmd().args(["ls-files", "--others", "--exclude-standard", "-z"]))?;
+        let listing = run(&mut list)?;
         if !listing.status.success() {
             return git_text(listing);
         }

@@ -259,3 +259,39 @@ fn executable_files_links_and_literal_pathspecs_survive_a_round_trip() {
     assert!(f.work.join("link").is_symlink());
     assert_ne!(fs::metadata(f.work.join("link")).unwrap().permissions().mode() & 0o111, 0);
 }
+
+#[test]
+fn a_home_inside_the_working_folder_is_never_snapshotted_or_restored() {
+    for folder_name in ["freehand-home", "private [a]* folder", "[cache]", "data/home"] {
+        check_nested_data(folder_name);
+    }
+}
+
+fn check_nested_data(folder_name: &str) {
+    let folder = Folder::new();
+    let home = folder.work.join(folder_name);
+    let dir = home.join("sessions").join("abc");
+    std::fs::create_dir_all(&dir).unwrap();
+    folder.write("made.txt", "before");
+    if folder_name == "data/home" {
+        folder.write(".gitignore", "!data/home/\n!data/home/**\n");
+    }
+    std::fs::write(home.join("private"), "local state").unwrap();
+    let snaps = Snapshots::at(&home, &dir, &folder.work);
+    let start = snaps.checkpoint("before");
+    assert!(start.is_some(), "{:?}", snaps.disabled());
+    let start = start.unwrap();
+    folder.write("made.txt", "after");
+    std::fs::write(home.join("private"), "keep this").unwrap();
+    let end = snaps.finish(&start).unwrap();
+    for id in [&start, &end] {
+        let tree = git(&snaps.git_dir, &["ls-tree", "-r", "--name-only", id]);
+        assert!(tree.lines().all(|name| matches!(name, "made.txt" | ".gitignore")), "{tree}");
+    }
+    let report = snaps.diff(&start, Some(&end), 1000, &[]).unwrap();
+    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+    assert_eq!(report["files"][0]["path"], "made.txt");
+    snaps.restore_to(&start, true, false).unwrap();
+    assert_eq!(std::fs::read_to_string(home.join("private")).unwrap(), "keep this");
+    assert_eq!(std::fs::read_to_string(folder.work.join("made.txt")).unwrap(), "before");
+}
