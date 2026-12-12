@@ -31,8 +31,22 @@ fn socket_path(name: &str, spec: &Value) -> Result<PathBuf> {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let file = format!("fh-mcp-{uid}-{signature}.sock");
-    let tmp = std::env::temp_dir().join(&file);
-    Ok(if tmp.as_os_str().len() < 103 { tmp } else { Path::new("/tmp").join(file) })
+    // Match tempfile.gettempdir(). With TMPDIR unset, macOS's std::env::temp_dir() picks a
+    // per-user directory while Python uses /tmp. Both clients have to reach the very same socket.
+    let dirs = ["TMPDIR", "TEMP", "TMP"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .chain(["/tmp", "/var/tmp", "/usr/tmp"].map(PathBuf::from));
+    for dir in dirs {
+        let Ok(dir) = std::path::absolute(dir) else { continue };
+        let socket = dir.join(&file);
+        if socket.as_os_str().len() < 103 && tempfile::tempfile_in(dir).is_ok() {
+            return Ok(socket);
+        }
+    }
+    Err("No usable temporary directory for the persistent MCP socket.".into())
 }
 
 fn io(e: std::io::Error) -> String {

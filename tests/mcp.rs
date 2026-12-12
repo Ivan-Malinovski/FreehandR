@@ -292,3 +292,49 @@ fn context_includes_the_upstream_usage_note_but_never_a_transport_setting() {
     assert!(with.ends_with(&(expected + "\n</context>\n\n")));
     assert!(!freehand::session::context_with_servers(tmp.path(), 40000, false, &[]).contains("<mcp_servers>"));
 }
+
+#[test]
+fn a_long_home_finds_the_same_socket_as_python_when_only_temp_is_set() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("用".repeat(30));
+    fs::create_dir(&home).unwrap();
+    let command = home.join("unused-test-server");
+    let spec = json!({"command":command,"persistent":true});
+    util::write_json(&home.join("config.json"), &json!({"mcp_servers":{"files":spec}})).unwrap();
+    let body = json!({"args":[],"command":command,"cwd":null,"env":{}});
+    let hash = util::sha_hex(freehand::pyjson::dumps(&body).as_bytes());
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let path = tmp.path().join(format!("fh-mcp-{uid}-{}.sock", &hash[..12]));
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = cli(&home)
+        .env("TEMP", tmp.path())
+        .args(["mcp", "tools", "files", "--timeout", "2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mut received = vec![];
+    while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(6) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = String::new();
+                std::io::BufReader::new(&stream).read_line(&mut request).unwrap();
+                let v: Value = serde_json::from_str(&request).unwrap();
+                received.push(v["op"].clone());
+                writeln!(stream, r#"{{"ok":true,"tools":[{{"name":"shared"}}]}}"#).unwrap();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let _ = child.kill();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(received, ["ping", "tools"]);
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout).unwrap().contains("shared"));
+}
