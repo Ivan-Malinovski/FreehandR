@@ -232,6 +232,7 @@ fn listing_models_respects_explicit_no_auth_even_when_an_environment_variable_is
 
 #[test]
 fn explicit_refresh_lists_visible_models_and_keeps_only_the_shared_metadata_fields() {
+    let home = test_home!();
     let body = json!({"models":[
         {"slug":"hidden","display_name":"Hidden","context_window":32768,
          "visibility":"hide","input_modalities":["text","image"],"extra":"unrelated"},
@@ -240,7 +241,6 @@ fn explicit_refresh_lists_visible_models_and_keeps_only_the_shared_metadata_fiel
           "model_messages":{"persistent_instructions":"untrusted catalog prompt"}},
         {"display_name":"No ID"}]});
     let fake = serve(vec![Reply::Status(200, body.to_string())]);
-    let home = setup();
     let list = freehand::cli::fetch_models("openai-responses", "", &fake.base).unwrap();
     assert_eq!(list, [("shown".into(), "Shown".into(), Some(131072))]);
     let cache = util::read_json(&home.join("models.json")).unwrap();

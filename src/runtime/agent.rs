@@ -31,7 +31,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1991,22 +1990,8 @@ because waiting does not start a server"),
             .stderr(f)
             .env_clear()
             .envs(&env);
-        // SAFETY: setsid in the child before exec: the command gets its own session and process group, so the
-        // person's Ctrl-C does not reach it and a timeout can kill the whole group.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        crate::platform::new_session(&mut command);
         let mut child = command.spawn()?;
-        let pid = child.id() as i32;
-        let kill = || {
-            // SAFETY: signalling the process group this command leads.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
-        };
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
         let wake_on_input = self.cfg.get("reasoning_effort").and_then(Value::as_str)
             == Some(crate::modelmetadata::PERSISTENT)
@@ -2017,19 +2002,19 @@ because waiting does not start a server"),
                 break st;
             }
             if self.shared.is_cancelled() {
-                kill();
+                crate::platform::signal_group(&child, rustix::process::Signal::KILL);
                 let _ = child.wait();
                 return Err(TurnError::Cancelled); // the turn ends, the output is not shown to the model
             }
             if wake_on_input && !self.shared.inbox.lock().unwrap().is_empty() {
-                kill();
+                crate::platform::signal_group(&child, rustix::process::Signal::KILL);
                 let status = child.wait()?;
                 writeln!(std::fs::OpenOptions::new().append(true).open(&outfile)?, "[woken by user input]")?;
                 break status;
             }
             if Instant::now() >= deadline {
                 killed = true;
-                kill();
+                crate::platform::signal_group(&child, rustix::process::Signal::KILL);
                 break child.wait()?;
             }
             std::thread::sleep(Duration::from_millis(20));

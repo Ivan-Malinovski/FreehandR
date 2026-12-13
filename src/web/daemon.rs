@@ -8,7 +8,6 @@ use crate::{
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -106,10 +105,7 @@ pub(super) fn ensure() -> io::Result<Value> {
         fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["web", "--daemon"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-    // SAFETY: setsid is async-signal-safe and the server needs to outlive the launching terminal.
-    unsafe {
-        cmd.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
-    }
+    crate::platform::new_session(&mut cmd);
     let mut child = cmd.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline && child.try_wait()?.is_none() {

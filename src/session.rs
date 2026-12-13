@@ -1654,15 +1654,9 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
 }
 
 fn uname() -> (String, String, String) {
-    // SAFETY: uname fills a zeroed struct of fixed-size C strings.
-    unsafe {
-        let mut u: libc::utsname = std::mem::zeroed();
-        if libc::uname(&mut u) != 0 {
-            return (String::new(), String::new(), String::new());
-        }
-        let s = |f: &[libc::c_char]| std::ffi::CStr::from_ptr(f.as_ptr()).to_string_lossy().into_owned();
-        (s(&u.sysname), s(&u.release), s(&u.machine))
-    }
+    let u = rustix::system::uname();
+    let text = |s: &std::ffi::CStr| s.to_string_lossy().into_owned();
+    (text(u.sysname()), text(u.release()), text(u.machine()))
 }
 
 pub fn environment(cwd: &Path) -> String {
@@ -1845,18 +1839,11 @@ pub fn uses_plan(cfg: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// FREEHAND_HOME is process-wide: tests that set it run one at a time.
-    pub static HOME: Mutex<()> = Mutex::new(());
-
-    fn with_home<T>(f: impl FnOnce(&Path) -> T) -> T {
-        let _g = HOME.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("FREEHAND_HOME", dir.path());
-        let r = f(dir.path());
-        std::env::remove_var("FREEHAND_HOME");
-        r
+    fn with_home(f: impl FnOnce(&Path)) {
+        if let Some(home) = crate::common::isolated(|_| {}) {
+            f(&home);
+        }
     }
 
     #[test]
@@ -1879,15 +1866,13 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         with_home(|tmp| {
             let fresh = tmp.join("parent/fresh");
-            std::env::set_var("FREEHAND_HOME", &fresh);
-            assert_eq!(auth::home(), fresh);
+            assert_eq!(auth::private_home(fresh.clone()), fresh);
             assert_eq!(mode(&fresh), 0o700);
             assert_ne!(mode(&tmp.join("parent")), 0o700, "only the home itself is closed");
             let old = tmp.join("old");
             std::fs::create_dir(&old).unwrap();
             std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::env::set_var("FREEHAND_HOME", &old);
-            auth::home();
+            auth::private_home(old.clone());
             assert_eq!(mode(&old), 0o700);
         });
     }

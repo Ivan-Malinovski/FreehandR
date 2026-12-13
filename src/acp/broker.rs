@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::{
     fs::PermissionsExt,
     net::{UnixListener, UnixStream},
@@ -139,10 +139,8 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // SAFETY: we created the group and have not reaped its leader. Its PID cannot have been reused.
-        unsafe {
-            libc::killpg(self.child.id() as i32, libc::SIGKILL);
-        }
+        // We created the group and have not reaped its leader. Its PID cannot have been reused.
+        crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
         let _ = self.child.wait();
     }
 }
@@ -266,18 +264,15 @@ impl Broker {
         let (wake, stop) = UnixStream::pair()?;
         listener.set_nonblocking(true)?;
         let handle = thread::Builder::new().name("acp-mcp".into()).spawn(move || {
-            let mut fds = [listener.as_raw_fd(), stop.as_raw_fd()].map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+            let mut fds = [listener.as_fd(), stop.as_fd()].map(|fd| PollFd::new(fd, PollFlags::POLLIN));
             loop {
-                // SAFETY: both descriptors and both entries are live for this call.
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-                if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                    Ok(_) => {}
                 }
-                if ready < 0 || fds[1].revents != 0 || shared.closed.load(Ordering::Acquire) {
+                if fds[1].any() != Some(false) || shared.closed.load(Ordering::Acquire) {
                     break;
                 }
                 let stream = match listener.accept() {

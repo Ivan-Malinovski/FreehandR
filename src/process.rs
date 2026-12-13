@@ -42,10 +42,8 @@ pub fn capture(cmd: &mut Command, input: &[u8], timeout: Duration, limit: usize)
             break status;
         }
         if Instant::now() >= end {
-            // SAFETY: the child is a new process group leader and has not been reaped.
-            unsafe {
-                libc::killpg(child.id() as _, libc::SIGKILL);
-            }
+            // The child is a new process group leader and has not been reaped.
+            crate::platform::signal_group(&child, rustix::process::Signal::KILL);
             let _ = child.wait();
             return Err(timed_out());
         }

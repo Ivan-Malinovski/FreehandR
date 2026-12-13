@@ -120,49 +120,38 @@ impl FileLock {
     /// Shared probes from two readers must not mistake each other for an active writer.
     pub(crate) fn held(path: &Path) -> bool {
         let Ok(file) = File::open(path) else { return false };
-        flock(&file, libc::LOCK_SH | libc::LOCK_NB).is_err()
+        file.try_lock_shared().is_err()
     }
 
     /// Lock an existing directory for short metadata updates. A late background result must never
     /// recreate a session that the person has moved to Trash.
     pub(crate) fn directory(path: &Path) -> io::Result<FileLock> {
         let file = File::open(path)?;
-        flock(&file, libc::LOCK_EX)?;
+        file.lock()?;
         Ok(FileLock { file })
     }
 
     /// Wait for the lock.
     pub fn exclusive(path: &Path) -> io::Result<FileLock> {
         let file = Self::open(path)?;
-        flock(&file, libc::LOCK_EX)?;
+        file.lock()?;
         Ok(FileLock { file })
     }
 
     /// The lock now, or None when another process holds it.
     pub fn try_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
         let file = Self::open(path)?;
-        match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+        match file.try_lock() {
             Ok(()) => Ok(Some(FileLock { file })),
-            Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
-            Err(e) => Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = flock(&self.file, libc::LOCK_UN);
-    }
-}
-
-fn flock(file: &File, op: libc::c_int) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a file descriptor this File owns.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        let _ = self.file.unlock();
     }
 }
 

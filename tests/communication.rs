@@ -17,7 +17,7 @@ fn wait(chat: &mut Chat) {
 
 #[test]
 fn native_communication_settings_respect_scope_and_apply_after_the_running_turn() {
-    let home = setup();
+    let home = test_home!();
     let work = tempfile::tempdir().unwrap();
     let cwd = work.path().canonicalize().unwrap();
     let fake = serve(vec![responses_text("first"), responses_text("second")]);

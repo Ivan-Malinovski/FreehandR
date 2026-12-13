@@ -208,12 +208,9 @@ fn direct_reply(agent: &Agent) -> Option<String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
-mod fake;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common as fake;
 
     #[test]
     fn codex_titles_use_the_plan_and_only_send_the_task_and_final_reply() {

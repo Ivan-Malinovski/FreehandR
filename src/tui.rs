@@ -1961,7 +1961,8 @@ fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize
 
 /// An external editor has the terminal to itself. Suspending in this interval would leave the screen half-drawn.
 pub fn editor(command: &mut std::process::Command) -> io::Result<std::process::ExitStatus> {
-    let _keys = NoSuspend::on(libc::STDIN_FILENO);
+    let stdin = io::stdin();
+    let _keys = disable_suspend(&stdin);
     command.status()
 }
 
@@ -1972,38 +1973,15 @@ const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP, libc::VDSUSP], 0xff);
 #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
 const SUSPEND: (&[usize], libc::cc_t) = (&[libc::VSUSP], 0);
 
-/// The suspend keys of the terminal on `fd`, off while this lives. Dropping it, also in a panic, puts back the settings
-/// it found; when `fd` is not a terminal there is nothing to do.
-struct NoSuspend {
-    fd: libc::c_int,
-    kept: Option<libc::termios>,
-}
-
-impl NoSuspend {
-    fn on(fd: libc::c_int) -> NoSuspend {
-        // SAFETY: tcgetattr fills in the struct, which is plain data
-        let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
-            return NoSuspend { fd, kept: None };
-        }
-        let kept = t;
+/// A non-terminal has no suspend keys. Otherwise restore them even if the editor panics.
+fn disable_suspend(fd: &impl std::os::fd::AsFd) -> Option<crate::platform::TerminalSettings<'_>> {
+    crate::platform::TerminalSettings::change(fd.as_fd(), |t| {
         let (keys, off) = SUSPEND;
         for &key in keys {
-            t.c_cc[key] = off;
+            t.control_chars[key] = off;
         }
-        // SAFETY: as above
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
-        NoSuspend { fd, kept: Some(kept) }
-    }
-}
-
-impl Drop for NoSuspend {
-    fn drop(&mut self) {
-        if let Some(t) = self.kept {
-            // SAFETY: the settings came from tcgetattr on the same terminal
-            unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &t) };
-        }
-    }
+    })
+    .ok()
 }
 
 /// The picker on the full screen, the log above it, until the person chooses or backs out.
@@ -2932,31 +2910,17 @@ mod tests {
     fn the_suspend_keys_come_back_also_when_the_command_panics() {
         // a `[command` on the full screen turns Ctrl-Z off; a bug while it runs must not leave the key off in the
         // shell afterwards, which the full screen's guard cannot help: raw mode is already off by then
-        let (mut master, mut slave) = (0, 0);
-        let none = std::ptr::null_mut();
-        // SAFETY: openpty fills in two new descriptors, owned from here on
-        let rc = unsafe { libc::openpty(&mut master, &mut slave, none, std::ptr::null_mut(), std::ptr::null_mut()) };
-        assert_eq!(rc, 0, "openpty");
-        let suspend = || {
-            // SAFETY: tcgetattr fills in the struct, which is plain data
-            let mut t: libc::termios = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::tcgetattr(slave, &mut t) }, 0, "tcgetattr");
-            t.c_cc[libc::VSUSP]
-        };
+        let pair = nix::pty::openpty(None, None).unwrap();
+        let suspend = || nix::sys::termios::tcgetattr(&pair.slave).unwrap().control_chars[libc::VSUSP];
         let before = suspend();
         assert_ne!(before, SUSPEND.1);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _keys = NoSuspend::on(slave);
+            let _keys = disable_suspend(&pair.slave);
             assert_eq!(suspend(), SUSPEND.1, "the key is off while the command runs");
             panic!("a bug while the command runs");
         }));
         assert!(ran.is_err());
         assert_eq!(suspend(), before, "the key is back");
-        // SAFETY: both descriptors came from openpty above and are not used again
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
     }
 }
 

@@ -2,16 +2,12 @@
 use super::{workbench::problem, Error, Result};
 use crate::util::{self, s};
 use nix::pty::{openpty, Winsize};
-use rustix::{
-    fs::{fcntl_getfl, fcntl_setfl, OFlags},
-    io::{fcntl_setfd, FdFlags},
-};
+use rustix::io::{fcntl_setfd, FdFlags};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{
@@ -81,10 +77,8 @@ fn read_output(mut file: File, buffer: Arc<Mutex<Scroll>>, stop: Arc<AtomicBool>
             Ok(n) => buffer.lock().unwrap().push(&bytes[..n], false),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let mut poll = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                // SAFETY: the reader owns the descriptor for the call and supplies exactly one pollfd.
-                unsafe {
-                    libc::poll(&mut poll, 1, 100);
+                if crate::platform::ready(&file, nix::poll::PollFlags::POLLIN).is_err() {
+                    break;
                 }
             }
             Err(_) => break,
@@ -108,7 +102,7 @@ impl Terminal {
         let pair = openpty(&size(&Value::Null), None)?;
         fcntl_setfd(&pair.master, FdFlags::CLOEXEC)?;
         fcntl_setfd(&pair.slave, FdFlags::CLOEXEC)?;
-        fcntl_setfl(&pair.master, fcntl_getfl(&pair.master)? | OFlags::NONBLOCK)?;
+        crate::platform::nonblocking(&pair.master)?;
         let master = File::from(pair.master);
         let slave = File::from(pair.slave);
         let file = master.try_clone()?;
@@ -126,15 +120,7 @@ impl Terminal {
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave);
-        // SAFETY: the child has the slave on fd 0. Only raw session/terminal syscalls run before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::platform::terminal_session(&mut cmd);
         let mut term = Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             name: util::clip(name, 60),
@@ -191,10 +177,13 @@ impl Terminal {
     fn resize(&mut self, d: &Value) -> Result<()> {
         if self.running() {
             let size = size(d);
-            // SAFETY: the kernel copies one initialized winsize from the supplied pointer.
-            if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
+            let size = rustix::termios::Winsize {
+                ws_row: size.ws_row,
+                ws_col: size.ws_col,
+                ws_xpixel: size.ws_xpixel,
+                ws_ypixel: size.ws_ypixel,
+            };
+            rustix::termios::tcsetwinsize(&self.master, size).map_err(io::Error::from)?;
         }
         Ok(())
     }
@@ -203,18 +192,13 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.running() {
-            let pid = self.child.id() as i32;
-            // SAFETY: the shell is the leader of a private session, and hasn't been reaped.
-            unsafe {
-                libc::killpg(pid, libc::SIGHUP);
-            }
+            // The shell is the leader of a private session, and hasn't been reaped.
+            crate::platform::signal_group(&self.child, rustix::process::Signal::HUP);
             let deadline = Instant::now() + Duration::from_secs(2);
             while self.running() {
                 if Instant::now() >= deadline {
-                    // SAFETY: the same process group is still owned by this live child.
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
+                    // The same process group is still owned by this live child.
+                    crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
                     let _ = self.child.wait();
                     break;
                 }
