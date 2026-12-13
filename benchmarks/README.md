@@ -44,6 +44,9 @@ To inspect the [published samples](samples.csv) without installing either CLI, r
 python3 benchmarks/cli.py --summary benchmarks/samples.csv
 ```
 
+To regenerate the README charts from the CSV, run `python3 benchmarks/chart.py`. The bars start at zero
+and share a scale within each column: 600 ms for time and 50 MiB for peak resident memory.
+
 ## Workload
 
 Each trial starts with an empty profile and a project containing one file, `value.txt`, with `42` and a newline.

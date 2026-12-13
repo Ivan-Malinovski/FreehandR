@@ -290,21 +290,35 @@ copies private. Sessions and traces can include prompts, local files and command
 
 ## CLI benchmarks
 
-On the same Linux VM, FreehandR took **37 ms** to start a session and print a scripted reply, compared
-with **522 ms** for Microsoft FreeHand. Median peak memory for that command was **23.1 MiB** and
-**45.8 MiB**, respectively.
+FreehandR finished a new session with one scripted reply in **37 ms**, compared with **522 ms** for
+Microsoft FreeHand. Median peak resident memory for that command was **23.1 MiB** and **45.8 MiB**, respectively.
 
-| Command | FreehandR 0.1.5-r1 (Rust) | FreeHand 0.1.5 (Python) |
+<picture>
+  <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="benchmarks/mobile-dark.svg">
+  <source media="(max-width: 700px)" srcset="benchmarks/mobile-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/desktop-dark.svg">
+  <img src="benchmarks/desktop-light.svg" width="960"
+       alt="Median time and peak memory for four CLI commands. FreehandR used less of both in all four. Values below.">
+</picture>
+
+**This measures CLI overhead, not model speed.** A local server returned the same scripted replies to
+both CLIs. Real requests also include network and inference time.
+
+<details>
+<summary>Exact results · FreehandR 0.1.5-r1 vs Microsoft FreeHand 0.1.5</summary>
+
+Each cell shows the median time from process start to exit and the median peak resident memory (RSS).
+
+| Command | FreehandR (Rust) | FreeHand (Python) |
 | --- | ---: | ---: |
-| Print the version | 2.48 ms | 130.41 ms |
-| Start a session and get one reply | 36.73 ms | 522.28 ms |
-| Resume, run `cat value.txt` and get a reply | 45.39 ms | 528.55 ms |
-| Export the two-turn session to Markdown | 3.01 ms | 130.86 ms |
+| Print the version | 2.48 ms · 5.88 MiB | 130.41 ms · 22.12 MiB |
+| Start a session and get one reply | 36.73 ms · 23.14 MiB | 522.28 ms · 45.80 MiB |
+| Resume, run `cat value.txt` and get a reply | 45.39 ms · 12.91 MiB | 528.55 ms · 43.77 MiB |
+| Export the two-turn session to Markdown | 3.01 ms · 8.00 MiB | 130.86 ms · 22.62 MiB |
 
-These are median times from process start to exit across 30 paired runs on one Google Colab CPU VM
-(2 vCPUs, Intel Xeon, Python 3.13.18). A local server returned the same scripted replies to both CLIs.
-**This measures CLI overhead, not model speed.** Real requests also include network and inference time.
+</details>
 
+We ran 30 pairs on one Google Colab CPU VM (2 vCPUs, Intel Xeon, Python 3.13.18), alternating which CLI ran first.
 [Method, p95 times and reproduction steps](benchmarks/README.md) · [Raw samples](benchmarks/samples.csv)
 
 ## Development
