@@ -303,30 +303,27 @@ impl App {
         let mut review = vec![];
         let filtered: Vec<_> = inbox.items.iter().filter(|i| i.matches(filter)).collect();
         let height = (ui.ctx().content_rect().height() - 230.).clamp(140., 460.);
-        ScrollArea::vertical().id_salt(("activity", filter as u8)).max_height(height).auto_shrink([false, false]).show(
-            ui,
-            |ui| {
-                if filtered.is_empty() {
-                    ui.add_space(28.);
-                    ui.vertical_centered(|ui| body(ui, FILTERS[filter as usize].2, p));
+        overlay_scroll(height).id_salt(("activity", filter as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            if filtered.is_empty() {
+                ui.add_space(28.);
+                ui.vertical_centered(|ui| body(ui, FILTERS[filter as usize].2, p));
+            }
+            for item in &filtered {
+                let local = self.open.iter().find(|o| o.chat.busy() && o.chat.dir.as_ref() == Some(&item.dir));
+                let response = card(ui, item, local.map(|o| &o.chat), p);
+                if response.open {
+                    open = Some(item.dir.clone())
                 }
-                for item in &filtered {
-                    let local = self.open.iter().find(|o| o.chat.busy() && o.chat.dir.as_ref() == Some(&item.dir));
-                    let response = card(ui, item, local.map(|o| &o.chat), p);
-                    if response.open {
-                        open = Some(item.dir.clone())
-                    }
-                    if response.review {
-                        review.push(item.dir.clone())
-                    }
-                    if response.stop {
-                        if let Some(o) = local {
-                            o.chat.stop();
-                        }
+                if response.review {
+                    review.push(item.dir.clone())
+                }
+                if response.stop {
+                    if let Some(o) = local {
+                        o.chat.stop();
                     }
                 }
-            },
-        );
+            }
+        });
         hairline(ui, p);
         ui.horizontal(|ui| {
             if inbox.undo && button(ui, "Undo review", false, p) {

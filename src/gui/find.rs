@@ -213,7 +213,7 @@ impl Search {
         let mut run = None;
         let room = (ui.ctx().content_rect().height() - 190.).clamp(160., 420.);
         ui.add_space(6.);
-        ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
+        overlay_scroll(room).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.;
             let mut group = "";
             for (i, hit) in self.results.iter().enumerate() {

@@ -546,7 +546,11 @@ pub fn composer(
             ui.set_width(ui.available_width());
             media::strip(ui, draft, loading);
             let hint = RichText::new(question.unwrap_or("Ask anything, or describe a task")).color(p.faint);
-            let max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
+            let mut max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
+            if chat.dir.is_none() {
+                // The welcome screen shares its space with the editor. Leave the toolbar and hint visible.
+                max = max.min((ui.available_height() - 76.0).max(64.0));
+            }
             ScrollArea::vertical().id_salt("composer-scroll").max_height(max).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
@@ -604,9 +608,12 @@ pub fn composer(
         ui.add_space(6.0);
         ui.label(RichText::new(hint).font(theme::font(11.5)).color(p.faint));
     });
-    if busy && !media::showing(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
-        actions.push(Action::Stop);
-    }
+}
+
+pub(super) fn stop_shortcut(ctx: &egui::Context) -> bool {
+    !egui::Popup::is_any_open(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
 }
 
 /// The round button (`.round`): an arrow to send, a square to stop; faded while there is nothing to send.
@@ -734,7 +741,7 @@ pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Resp
 
 /// Equal parts side by side on a tint, the chosen one raised (`.seg`); the value clicked, if any.
 pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p: &Palette) -> Option<&'a str> {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    let (rect, bar) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
     ui.painter().rect_filled(rect, 8.0, p.hover);
     let inner = rect.shrink(2.0);
     let widths = cell_widths(ui, choices, inner.width());
@@ -743,8 +750,8 @@ pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p:
     for (i, (v, text)) in choices.iter().enumerate() {
         let cell = Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(widths[i], inner.height()));
         x += widths[i] + 2.0;
-        // two controls side by side share a parent: their first choice tells their cells apart
-        let r = ui.interact(cell, Id::unique(("seg", choices[0].0, i)), Sense::click());
+        // Several settings start with “Off”; identify each cell by its own bar, not its label.
+        let r = ui.interact(cell, bar.id.with(i), Sense::click());
         let on = *v == value;
         if on {
             ui.painter().rect_filled(cell.translate(egui::vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(46));

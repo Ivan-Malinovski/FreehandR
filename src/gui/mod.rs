@@ -9,6 +9,8 @@ mod copilot;
 mod details;
 mod find;
 mod icons;
+#[cfg(test)]
+mod interaction_tests;
 mod jobs;
 mod math;
 mod md;
@@ -39,6 +41,7 @@ use view::{Action, MdCache, ModelList};
 
 /// The sidebar's width (`#app { grid-template-columns: 264px … }`).
 const SIDEBAR: f32 = 264.0;
+const SESSION_MENU_WIDTH: f32 = 248.0;
 /// On macOS the window has no title bar: its buttons sit over the sidebar, as in the Python desktop app.
 const MAC: bool = cfg!(target_os = "macos");
 
@@ -552,12 +555,12 @@ impl App {
                         ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
                     });
                 }
-                for (gi, g) in groups.iter().enumerate() {
+                for g in &groups {
                     let key = g.path.as_ref().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
                     let fold_id = Id::unique(("folded", &key));
                     let folded = query.is_empty() && ui.ctx().data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
                     let here = g.path.is_some() && g.path == shown_cwd;
-                    match project_head(ui, g, folded, here, gi, p) {
+                    match project_head(ui, g, folded, here, p) {
                         Some(HeadClick::Toggle) => {
                             ui.ctx().data_mut(|d| d.insert_temp(fold_id, !folded));
                         }
@@ -703,7 +706,7 @@ impl App {
             if dir.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let r = view::icon_button(ui, "moreVertical", 16.0, 28.0, p.muted, "");
-                    view::menu(&r, p).width(220.0).show(|ui| {
+                    view::menu(&r, p).width(SESSION_MENU_WIDTH).show(|ui| {
                         chosen = session_menu(ui, pinned, archived);
                     });
                     let tint = if self.drawer.open { p.violet } else { p.muted };
@@ -741,16 +744,23 @@ impl App {
 
     /// A conversation not started yet (`.welcome`): the logo, the tagline, the folder, and the composer, centred.
     fn welcome(&mut self, ui: &mut Ui, models: &ModelList, actions: &mut Vec<Action>, p: &Palette) {
+        // On short windows leave room for the draft, its attachments and the send controls.
+        let compact = ui.available_height() < 600.0;
         let height = 86.0 + 22.0 + 52.0 + 40.0 + 30.0 + 26.0 + 130.0;
-        ui.add_space(((ui.available_height() - height) / 2.0 - 20.0).max(16.0));
+        ui.add_space(if compact { 16.0 } else { (ui.available_height() - height) / 2.0 - 20.0 });
         ui.vertical_centered(|ui| {
-            ui.add(icons::logo(p.dark, 86.0));
-            ui.add_space(22.0);
-            ui.add(icons::tagline(52.0));
-            ui.add_space(40.0);
+            if compact {
+                ui.add(icons::logo(p.dark, 52.0));
+                ui.add_space(12.0);
+            } else {
+                ui.add(icons::logo(p.dark, 86.0));
+                ui.add_space(22.0);
+                ui.add(icons::tagline(52.0));
+                ui.add_space(40.0);
+            }
             self.work_in(ui, actions, p);
         });
-        ui.add_space(26.0);
+        ui.add_space(if compact { 12.0 } else { 26.0 });
         view::column(ui, 32.0, |ui| {
             let o = &mut self.open[self.current];
             view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, actions);
@@ -805,16 +815,19 @@ impl App {
         let current = (!loose).then(|| chat.cwd.clone());
         let projects = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
         view::menu(&r, p).width(280.0).show(|ui| {
-            for g in projects.iter().filter(|g| !g.missing) {
-                let Some(path) = &g.path else { continue };
-                if view::menu_row(ui, &g.name, current.as_ref() == Some(path), p.ink)
-                    .on_hover_text(path.display().to_string())
-                    .clicked()
-                {
-                    actions.push(Action::WorkIn(Some(path.clone())));
-                    ui.close();
+            let room = (ui.ctx().content_rect().height() - 130.0).clamp(64.0, 300.0);
+            overlay_scroll(room).show(ui, |ui| {
+                for g in projects.iter().filter(|g| !g.missing) {
+                    let Some(path) = &g.path else { continue };
+                    if view::menu_row(ui, &g.name, current.as_ref() == Some(path), p.ink)
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        actions.push(Action::WorkIn(Some(path.clone())));
+                        ui.close();
+                    }
                 }
-            }
+            });
             if view::menu_row(ui, "No project", loose, p.ink).clicked() {
                 actions.push(Action::WorkIn(None));
                 ui.close();
@@ -839,7 +852,7 @@ impl App {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(22, 20))
             .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(60) });
-        let modal = egui::Modal::new(Id::unique("dialog")).frame(frame);
+        let modal = egui::Modal::new(Id::unique(("dialog", std::mem::discriminant(&dialog)))).frame(frame);
         let dialog = match dialog {
             Dialog::Rename { dir, mut text } => {
                 let r = modal.show(&ctx, |ui| {
@@ -1029,7 +1042,7 @@ impl App {
         });
         // the dialog stays inside the window: its head stays, the rest scrolls
         let room = (ui.ctx().content_rect().height() - 64.0 - 40.0 - 30.0).max(160.0);
-        ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+        overlay_scroll(room).show(ui, |ui| {
             ui.set_width(560.0);
             self.settings_body(ui, p);
         });
@@ -1356,9 +1369,10 @@ fn section_head(ui: &mut Ui, text: &str, p: &Palette) -> bool {
 }
 
 /// A project's line (`.proj-head`): its folder and name; on hover, a new conversation and a menu.
-fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, i: usize, p: &Palette) -> Option<HeadClick> {
+fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, p: &Palette) -> Option<HeadClick> {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
-    let hot = r.hovered() || ui.rect_contains_pointer(rect);
+    let menu_id = Id::unique(("proj-menu", &g.path));
+    let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
     if hot {
         ui.painter().rect_filled(rect, 8.0, p.hover);
     }
@@ -1391,7 +1405,7 @@ fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, i: us
         );
         tools.spacing_mut().item_spacing.x = 2.0;
         let more = view::icon_button(&mut tools, "more", 15.0, 24.0, p.muted, "");
-        view::menu(&more, p).width(220.0).id(Id::unique(("proj-menu", i))).show(|ui| {
+        view::menu(&more, p).width(220.0).id(menu_id).show(|ui| {
             if view::menu_row(ui, "New conversation", false, p.ink).clicked() {
                 out = Some(HeadClick::New);
                 ui.close();
@@ -1421,7 +1435,9 @@ fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, i: us
 /// A conversation's line (`#sessions .row`): title and age; a dot while it works or when it finished unseen.
 fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette) -> Option<Click> {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 29.0), Sense::click());
-    let hot = r.hovered() || ui.rect_contains_pointer(rect);
+    // Keep drawing the anchor when the pointer moves onto the popup, even if the list reorders.
+    let menu_id = Id::unique(("session-menu", &row.dir));
+    let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
     if s.current {
         ui.painter().rect_filled(rect, 8.0, p.press);
     } else if hot {
@@ -1455,9 +1471,8 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
         let more_rect = Rect::from_center_size(egui::pos2(rect.right() - 15.0, cy), egui::vec2(24.0, 24.0));
         let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(more_rect));
         let more = view::icon_button(&mut tools, "more", 15.0, 24.0, p.muted, "");
-        let pinned = flag_of(&row.dir, "pinned");
-        view::menu(&more, p).width(220.0).show(|ui| {
-            if let Some(item) = session_menu(ui, pinned, false) {
+        view::menu(&more, p).id(menu_id).width(SESSION_MENU_WIDTH).show(|ui| {
+            if let Some(item) = session_menu(ui, row.pinned, false) {
                 out = Some(Click::Menu(row.dir.clone(), row.title.clone(), item));
             }
         });
@@ -1507,6 +1522,11 @@ fn short_path(path: &str) -> String {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => format!("~{}", &path[home.len()..]),
         _ => path.to_string(),
     }
+}
+
+// A maximum alone lets egui cap a scroll area at the modal's *previous* height, even after a resize.
+fn overlay_scroll(room: f32) -> ScrollArea {
+    ScrollArea::vertical().min_scrolled_height(room).max_height(room).auto_shrink([false, true])
 }
 
 /// A dialog's title (`dialog h2`).
@@ -1603,17 +1623,16 @@ fn setting_row(ui: &mut Ui, label: &str, p: &Palette, control: impl FnOnce(&mut 
 /// A setting with a line under its name (`.setting` with `small`), its control on the right.
 fn detail_row(ui: &mut Ui, label: &str, detail: &str, p: &Palette, control: impl FnOnce(&mut Ui)) {
     let size = egui::vec2(ui.available_width(), 54.0);
-    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(Align::Center), |ui| {
         ui.add_space(14.0);
-        ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        control(ui);
+        // Reserve the controls first: a long account name must not push them out of the dialog.
+        let labels = egui::vec2((ui.available_width() - 14.0).max(0.0), 34.0);
+        ui.allocate_ui_with_layout(labels, egui::Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(label).font(theme::font(13.5)).color(p.ink));
-            ui.label(RichText::new(detail).font(theme::font(12.0)).color(p.muted));
-        });
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(14.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            control(ui);
+            ui.add(egui::Label::new(RichText::new(label).font(theme::font(13.5)).color(p.ink)).truncate());
+            ui.add(egui::Label::new(RichText::new(detail).font(theme::font(12.0)).color(p.muted)).truncate());
         });
     });
 }
@@ -1676,11 +1695,16 @@ impl eframe::App for App {
         let p = theme::pal(ui);
         let room = ui.available_width() - if self.sidebar { SIDEBAR } else { 0. };
         let modal = self.dialog.is_some() || media::showing(&ctx) || self.drawer.overlay(room);
+        // Check before drawing the sidebar: its popup closes on Escape, but the chat must not stop too.
+        let popup = egui::Popup::is_any_open(&ctx);
         if !modal {
             let o = &mut self.open[self.current];
             media::input(&ctx, &mut o.draft, &mut o.imports, self.notify.clone());
         }
-        self.questions(&ctx, modal);
+        self.questions(&ctx, modal || popup);
+        if !modal && self.chat().busy() && view::stop_shortcut(&ctx) {
+            self.chat().stop();
+        }
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             let here = self.here();
             self.new_conversation(here.as_deref(), &ctx);

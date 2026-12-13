@@ -46,7 +46,7 @@ impl Review {
         ui.set_width(480.);
         title(ui, "Go back to before this message?", p);
         let max = (ui.ctx().content_rect().height() - 180.).max(120.);
-        ScrollArea::vertical().auto_shrink([false, true]).max_height(max).show(ui, |ui| {
+        overlay_scroll(max).show(ui, |ui| {
             if let Some(msg) = self.error.as_deref() {
                 body(ui, msg, p);
                 return;
