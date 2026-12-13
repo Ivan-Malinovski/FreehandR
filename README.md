@@ -35,7 +35,7 @@ FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-R
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
 `bash` tool and the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
 share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.md) track the exact upstream
-commit and the remaining differences.
+commit and the remaining differences. [Compare CLI benchmarks](#cli-benchmarks).
 
 > **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
 > By default, the model's `bash` commands inherit environment variables that may contain credentials.
@@ -287,6 +287,25 @@ copies private. Sessions and traces can include prompts, local files and command
 | `trace/<id>/` | every request as sent, for `freehand trace` |
 | `auth.json` | the sign-in and saved API keys (mode 0600) |
 | `config.json` | your settings |
+
+## CLI benchmarks
+
+On the same Linux VM, FreehandR took **37 ms** to start a session and print a scripted reply, compared
+with **522 ms** for Microsoft FreeHand. Median peak memory for that command was **23.1 MiB** and
+**45.8 MiB**, respectively.
+
+| Command | FreehandR 0.1.5-r1 (Rust) | FreeHand 0.1.5 (Python) |
+| --- | ---: | ---: |
+| Print the version | 2.48 ms | 130.41 ms |
+| Start a session and get one reply | 36.73 ms | 522.28 ms |
+| Resume, run `cat value.txt` and get a reply | 45.39 ms | 528.55 ms |
+| Export the two-turn session to Markdown | 3.01 ms | 130.86 ms |
+
+These are median times from process start to exit across 30 paired runs on one Google Colab CPU VM
+(2 vCPUs, Intel Xeon, Python 3.13.18). A local server returned the same scripted replies to both CLIs.
+**This measures CLI overhead, not model speed.** Real requests also include network and inference time.
+
+[Method, p95 times and reproduction steps](benchmarks/README.md) · [Raw samples](benchmarks/samples.csv)
 
 ## Development
 
