@@ -1,4 +1,28 @@
-# FreehandR
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-on-dark.svg">
+    <img src="assets/logo-on-light.svg" width="416" alt="FreehandR">
+  </picture>
+</h1>
+
+<p align="center">
+  <strong>A coding agent written in Rust</strong><br>
+  Start a session in your terminal and pick it up in the desktop app or your browser.
+</p>
+
+<p align="center">
+  <a href="#install-a-release">Install</a> ·
+  <a href="#run-this-checkout">Build</a> ·
+  <a href="#sign-in">Sign in</a> ·
+  <a href="#use">Usage</a> ·
+  <a href="#windows-and-editors">Editors</a>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/github/browser-dark.png">
+  <img src="docs/github/browser-light.png" width="1180"
+       alt="FreehandR in the browser: a sample session explains how to remove duplicate Rust tags without sorting them.">
+</picture>
 
 FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-Rust) of
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
