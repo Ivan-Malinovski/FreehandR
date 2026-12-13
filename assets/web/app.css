@@ -199,7 +199,8 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
 .proj-head > .fold-mark { flex: none; width: 15px; height: 15px; color: var(--muted); }
 .proj-head:hover > .fold-mark, .proj.here .proj-head > .fold-mark { color: var(--soft); }
 .proj-head .name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.proj-head .tools { display: none; margin: -3px -5px -3px auto; }
+.proj-head .tools { display: flex; margin: -3px -5px -3px auto; }
+@media (hover: hover) { .proj-head .tools { display: none; } }
 .proj-head:hover .tools, .proj-head:focus-within .tools, .proj-head .tools:has(.open) { display: flex; }
 .proj .none, .proj .all, #conversation-list .none, #conversation-list .all, #project-list > .none {
   display: block; font-size: 12px; color: var(--faint); padding: 3px 8px 4px 24px;
@@ -257,8 +258,9 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
   display: none; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 3px 9px; align-items: center;
   padding: 12px 14px; background: var(--raised); border: 1px solid var(--hair); border-radius: 10px;
   box-shadow: var(--shadow); font-size: 12.5px; color: var(--ink); }
-#service-wrap:hover #service-card:not([hidden]), #service:focus-visible + #service-card:not([hidden]) {
-  display: grid; }
+#service:focus-visible + #service-card:not([hidden]) { display: grid; }
+/* a tap would show the card and spend itself on it, not on opening the usage page */
+@media (hover: hover) { #service-wrap:hover #service-card:not([hidden]) { display: grid; } }
 #service-card b { grid-column: 1 / -1; font-weight: 600; margin-bottom: 5px; text-transform: capitalize; }
 #service-card .row { display: contents; }
 #service-card .left { font-variant-numeric: tabular-nums; font-weight: 500; }
@@ -1814,4 +1816,176 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
   dialog.settings :is([data-section="models"], [data-section="advanced"]) .unit input {
     width: 0; flex: 1; min-width: 0;
   }
+}
+
+/* ---- phones and touch screens ------------------------------------------------------------------------------------
+   The page is drawn edge to edge (viewport-fit=cover), so what meets an edge keeps clear of the notch, the rounded
+   corners and the home indicator itself. env() is 0 on a screen without them: a desktop window is unchanged. */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; --screen-top: 0px; --screen-height: 100dvh; }
+/* Absolute children such as the find bar and timeline measure from inside the border. */
+main { border: 0 solid transparent; border-left-width: env(safe-area-inset-left);
+       border-right-width: env(safe-area-inset-right); }
+@media (min-width: 761px) { #app.drawer main { border-right-width: 0; } }   /* the drawer is the right edge */
+#head { padding-top: max(10px, env(safe-area-inset-top)); }
+#findbar { top: calc(52px + env(safe-area-inset-top)); }
+#dock { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+.termdock { padding-bottom: env(safe-area-inset-bottom); }
+#side { padding-top: max(16px, env(safe-area-inset-top)); padding-bottom: max(12px, env(safe-area-inset-bottom));
+        padding-left: max(12px, env(safe-area-inset-left)); }
+#drawer { padding-top: env(safe-area-inset-top); padding-right: env(safe-area-inset-right);
+          padding-bottom: env(safe-area-inset-bottom); }
+dialog.settings {
+  width: min(1120px, calc(100vw - 48px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  height: min(800px, calc(var(--screen-height) - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); }
+dialog.picture { padding-top: max(0px, calc(env(safe-area-inset-top) - 16px));   /* it stands 16px from each edge */
+  padding-right: max(0px, calc(env(safe-area-inset-right) - 16px));
+  padding-bottom: max(0px, calc(env(safe-area-inset-bottom) - 16px));
+  padding-left: max(0px, calc(env(safe-area-inset-left) - 16px)); }
+@media (max-width: 760px) {
+  #drawer { padding-left: env(safe-area-inset-left); }   /* over the whole page */
+  dialog.settings { width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    height: calc(var(--screen-height) - max(8px, env(safe-area-inset-top)) - max(8px, env(safe-area-inset-bottom)));
+    margin-top: max(8px, env(safe-area-inset-top)); margin-bottom: max(8px, env(safe-area-inset-bottom)); }
+  /* The timeline has no marks until the second turn. Keep the welcome page and single replies centred. */
+  #log:has(+ .timeline[hidden]) { padding-left: 14px; }
+  #log:has(.welcome .setup) { padding-block: 10px; }
+  .welcome:has(.setup) { padding-top: 0; }
+  .welcome:has(.setup) .welcome-brand { width: 150px; margin-bottom: 10px; }
+  .welcome:has(.setup) .welcome-title { font-size: 21px; }
+  .setup { margin-top: 10px; }
+  .setup-tiles { gap: 6px; }
+  .setup-tile { padding: 8px 12px; }
+  .welcome .where b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #hint:has(> span:only-child) { display: none; }
+}
+/* A scroll that reaches its end stops there: no pull-to-refresh reloading the page from the top of a conversation. */
+#log, #sessions { overscroll-behavior-y: contain; }
+
+/* Let wide controls wrap below their labels so descriptions stay readable. */
+@media (max-width: 480px) {
+  #head { gap: 4px; min-height: 54px; padding: max(5px, env(safe-area-inset-top)) 6px 5px; }
+  .head-tools { gap: 0; }
+  #head .head-tools #more:disabled { display: none; }
+  #dock { padding: 0 10px max(10px, env(safe-area-inset-bottom)); }
+  #composer { padding: 10px 6px 6px 14px; }
+  #composer .bar { align-items: center; gap: 2px; }
+  #composer .bar > .icon, #composer .bar > .chip { margin-bottom: 0; }
+  #composer .bar #model { padding-inline: 5px; max-width: none; }
+  .welcome .where { min-height: 44px; }
+  .settings-select { min-height: 40px; margin-block: 8px; }
+  .settings-close { top: 8px; }
+  .settings-page { padding: 12px 16px 32px; }
+  dialog.settings .pane { margin-top: 24px; }
+  dialog.settings .section-head, dialog .row { flex-wrap: wrap; }
+  dialog.settings .section-head { gap: 6px; }
+  dialog.settings :is(.card, .wb-field, .appearance-row) { flex-wrap: wrap; row-gap: 10px; }
+  dialog.settings :is(.card .what, .wb-field > span, .appearance-row > span) { flex: 1 1 60%; }
+  dialog.settings :is(.card, .wb-field, .appearance-row) > :is(select, input[type="text"], input[type="password"],
+    input[type="url"]) { flex: 1 1 160px; width: auto; min-width: 0; max-width: none; }
+}
+
+/* Long drafts, notices and attachments share the space above the send controls. */
+@media (max-width: 760px), (pointer: coarse), (max-width: 1000px) and (max-height: 500px) {
+  main { container: chat / size; }
+  #thumbs { flex-wrap: nowrap; align-items: center; overflow-x: auto; overscroll-behavior: contain; }
+  #thumbs .file { flex: none; flex-wrap: nowrap; max-width: min(300px, 90%); }
+  #thumbs .file-card { flex: none; max-width: min(232px, 90%); }
+  #thumbs .file-card-preview { display: none; }
+  #thumbs .file :is(.attachment-type, small) { flex: none; }
+  #thumbs .file > span:not(.attachment-type) { flex: 1; }
+  #outbox, #notice { max-height: min(120px, calc(var(--screen-height) * .16)); overflow: auto; }
+  #popup.menu { left: 10px; right: 10px; max-height: min(300px, calc(var(--screen-height) * .38)); }
+  #composer #input { max-height: min(200px, calc(var(--screen-height) * .28)); }
+  #head .icon, #findbar .icon, #drawer > header .icon, #composer .bar > .icon, #composer .round {
+    width: 44px; height: 44px; }
+  #composer .bar .chip { min-height: 44px; }
+  #composer .round { border-radius: 13px; }
+  #composer .round .i, #attach .i, #menu .i { width: 20px; height: 20px; }
+  #composer #input, #composer.shell #input, #composer #next-question {
+    font-size: max(16px, var(--user-font-size, 14.5px)); }
+  #composer #input { padding: 4px 2px 8px; }
+  .pop button, .pop [role="menuitem"], .menu button, .list button, .timeline-row {
+    min-height: 40px; align-items: center; }
+  .pop.models .efforts .seg button { text-align: center; line-height: 1.2; }
+  .pop.models input[type="search"] { height: 40px; }
+  .pop.models .model-list button { flex-shrink: 0; }
+}
+
+/* What a pointer reveals on hover is always in sight without one. */
+@media (hover: none) {
+  dialog.settings .card .reveal { opacity: 1; }
+  .pop.models .star { visibility: visible; }
+}
+
+/* A finger: controls a finger can hit, and fields Safari does not zoom into (it does for text under 16px). */
+@media (pointer: coarse) {
+  #app { position: fixed; top: var(--screen-top); width: 100%; height: var(--screen-height); }
+  #side, #drawer { max-height: var(--screen-height); }
+  dialog { top: var(--screen-top); bottom: calc(100% - var(--screen-height) - var(--screen-top)); }
+  dialog:not(.settings, .picture) { max-height: calc(var(--screen-height) - 24px); }
+  /* Search stays reachable as the keyboard opens, even if the button it came from moves. */
+  .pop:is(.models, .projects-menu, .branches-menu) {
+    left: max(8px, env(safe-area-inset-left)) !important; right: max(8px, env(safe-area-inset-right));
+    top: calc(var(--screen-top) + max(8px, env(safe-area-inset-top))) !important;
+    bottom: calc(100% - var(--screen-height) - var(--screen-top) + max(8px, env(safe-area-inset-bottom)));
+    margin: auto; height: fit-content; overflow-y: auto;
+    max-height: calc(var(--screen-height) - max(8px, env(safe-area-inset-top)) - max(8px, env(safe-area-inset-bottom)));
+  }
+  .pop.models .model-list, .pop.branches-menu .branch-list { min-height: 44px; }
+  .pop.models .efforts, .pop.models input, .pop.projects-menu input { flex-shrink: 0; }
+  :is(input, textarea, select):not(#input) { font-size: max(16px, 1em) !important; }
+  .settings-close { width: 40px; height: 40px; }
+  .primary-nav kbd, .overview-terminal .overview-hint { display: none; }
+  .new, .nav-action, .side-foot #settings { min-height: 44px; }
+  #sessions .row, .proj-head { min-height: 44px; align-items: center; }
+  .proj-head .icon { width: 30px; height: 30px; }
+  #sessions .row .x { width: 32px; height: 32px; }
+  /* the section heads keep their height, which stacks them when they stick: the button reaches past its box */
+  .side-head .icon { position: relative; }
+  .side-head .icon::after { content: ""; position: absolute; inset: -6px 0; }
+  .palette-option { min-height: 44px; }
+  .d-list button { min-height: 36px; align-items: center; }
+  .seg button, .drawer-tabs button { min-height: 32px; }
+  dialog.settings { --set-h: 40px; }
+  #thumbs .image-remove, #thumbs .file button { width: 28px; height: 28px; }
+  .picture-control, .picture-close { height: 40px; min-width: 40px; }
+  /* with no keys to explain, an empty hint takes no room under the composer */
+  #hint:has(> span:only-child:not(:empty)) { display: flex; }
+  #hint:not(:has(> :not(:empty))) { display: none; }
+  /* what the send button does while the model works, in one line, even where the key hints give way */
+  #hint span:only-child { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  .pop.models .star { padding: 8px; margin: -8px -10px -8px -2px; }
+}
+@media (pointer: coarse) and (max-width: 760px) {
+  #app #side, #app #drawer { top: var(--screen-top); }
+}
+
+/* Sideways, or above the keyboard: a short screen keeps its height for the conversation and the message. */
+@container chat (max-height: 500px) {
+  #head { min-height: 46px; padding-top: max(4px, env(safe-area-inset-top)); padding-bottom: 4px; }
+  #findbar { top: calc(44px + env(safe-area-inset-top)); }
+  #log { padding-top: 10px; padding-bottom: 14px; }
+  #dock { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  #composer { padding-top: 8px; padding-bottom: 4px; }
+  #hint { min-height: 0; padding-top: 3px; }
+  main:has(#log > .welcome) #log { padding-block: 8px; }
+  .welcome { padding-top: 0; }
+  .welcome-brand { width: min(180px, 55%); margin-bottom: 4px; }
+  .welcome-tagline { display: none; }
+  .welcome .where { margin-top: 4px; }
+  .welcome:has(.setup) .welcome-brand { display: none; }
+  #dock:has(+ .termdock:not([hidden])) { display: none; }
+}
+@container chat (max-height: 300px) {
+  #log { padding-block: 0; }
+  #composer #input { max-height: 18cqh; padding-block: 0; }
+  #thumbs { padding-block: 0 4px; }
+  #thumbs .image-thumb { width: 40px; height: 40px; }
+  #app #hint:has(> span:only-child) { display: none; }
+}
+@media (max-height: 500px) and (max-width: 1000px) {
+  #side { overflow-y: auto; gap: 4px; }
+  #side .brand, .primary-nav { margin-bottom: 0; padding-bottom: 0; }
+  #sessions { min-height: 86px; }
 }

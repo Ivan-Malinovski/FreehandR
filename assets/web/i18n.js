@@ -187,6 +187,8 @@
     "queue until the current turn finishes": "排队，当前任务完成后发送",
     "Esc stops the model · Enter steers it as it works": "Esc 停止模型 · Enter 在其工作时引导它",
     "Esc stops the model · Enter queues a message for its next step": "Esc 停止模型 · Enter 为下一步排队一条消息",
+    "A message sent now steers the model as it works": "现在发送的消息会在模型工作时引导它",
+    "A message sent now waits for the model's next step": "现在发送的消息会等待模型的下一步",
     "Working in another Freehand window or terminal: followed here as it goes": "正在另一个 Freehand 窗口或终端中工作：这里同步显示",
     "Stopping…": "正在停止…",
     "Working": "工作中",

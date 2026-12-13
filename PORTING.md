@@ -14,6 +14,9 @@ Python version it follows, how the files map, what is ported, and what is not.
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
 
+FreehandR adapts the [web interface](assets/web) for phone screens and touch keyboards. When updating
+the bundled page, keep these changes and run the [mobile layout checks](docs/desktop.md#development).
+
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`

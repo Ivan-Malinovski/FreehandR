@@ -83,6 +83,25 @@ const activityGlyph = () => {
 };
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
+const touchScreen = matchMedia("(hover: none) and (pointer: coarse)");
+// Safari can pan the layout viewport as the keyboard comes up. Leave pinch zoom under the browser's control.
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  const fitScreen = () => {
+    const root = document.documentElement;
+    if (touchScreen.matches && viewport.scale === 1 && viewport.height < innerHeight - 1) {
+      root.style.setProperty("--screen-height", `${viewport.height}px`);
+      root.style.setProperty("--screen-top", `${viewport.offsetTop}px`);
+    } else {
+      root.style.removeProperty("--screen-height");
+      root.style.removeProperty("--screen-top");
+    }
+  };
+  viewport.addEventListener("resize", fitScreen);
+  viewport.addEventListener("scroll", fitScreen);
+  touchScreen.addEventListener("change", fitScreen);
+  fitScreen();
+}
 const view = {
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
@@ -446,12 +465,15 @@ function leaveMenu() {
 }
 
 function watchMenu(pop, anchor) {
+  const width = innerWidth;
   const away = (event) => {
     const trigger = event.target.closest?.("[data-menu]");
     if (pop.contains(event.target) || anchor.contains(event.target) || (trigger && sameMenu(trigger))) return;
     closeMenus();
   };
   const resized = () => {
+    // A search field's keyboard changes the height. The touch picker stays inside the visible viewport in CSS.
+    if (touchScreen.matches && innerWidth === width && pop.querySelector('input[type="search"]')) return;
     if (pop.contains(document.activeElement)) leaveMenu(); else closeMenus();
   };
   pop._cleanup = () => {
@@ -707,7 +729,8 @@ let lastScrollTop = 0;                                // where the page last put
 const toBottom = () => {
   view.stuck = true;
   view.unseenContent = false;
-  log.scrollTop = log.scrollHeight;
+  // The first-run service list starts with its instructions, even when the screen can't fit all the choices.
+  log.scrollTop = log.firstElementChild?.matches(".welcome:has(.setup)") ? 0 : log.scrollHeight;
   lastScrollTop = log.scrollTop;
   syncLatest();
 };
@@ -2777,10 +2800,14 @@ function drawModel() {
 function hint() {
   const busy = view.state && view.state.busy;
   const stopping = busy && view.state && view.state.stopping;
+  const steer = view.state && view.state.steer;
   const left = stopping ? "Stopping…"
-    : busy ? (view.state && view.state.steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
+    : busy && touchScreen.matches ? (steer ? "A message sent now steers the model as it works"
+      : "A message sent now waits for the model's next step")
+    : busy ? (steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
+      : touchScreen.matches ? ""
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
   $("hint").replaceChildren(el("span", "", left));
 }
@@ -3411,7 +3438,7 @@ function pickProject(anchor) {
   pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
   growFrom(pop, box, left, below);
   mark();
-  (searchable ? search : pop).focus({ preventScroll: true });
+  (searchable && !touchScreen.matches ? search : pop).focus({ preventScroll: true });
   watchMenu(pop, anchor);
   return pop;
 }
@@ -3525,7 +3552,7 @@ function clearSession(loading = false) {
   window.freehandSuggestions?.resume();
   if (view.overview) drawSessions();
   // drawn again under a menu opened meanwhile (a project that has loaded): the menu keeps the focus, and stays open
-  if (!document.querySelector(".pop")) $("input").focus();
+  if (!document.querySelector(".pop") && !touchScreen.matches) $("input").focus();
 }
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
@@ -3571,8 +3598,9 @@ async function openSession(id, carry = false) {
   setState(data.state);
   window.freehandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.
-  if (typeof document === "undefined" || document.activeElement === focusStart
-    || document.activeElement === document.body) $("input").focus();
+  // On a touch screen focus raises the keyboard over the conversation just opened, so the person taps in instead.
+  if (!touchScreen.matches && (typeof document === "undefined" || document.activeElement === focusStart
+    || document.activeElement === document.body)) $("input").focus();
   const project = data.state.project === undefined ? data.state.cwd : data.state.project;
   loadCommands(project);
   // a session whose folder is gone still opens: the sidebar then stays where it was
@@ -4531,7 +4559,7 @@ function pickModelAndEffort() {
     // back to the row that was clicked, not to another connection's row that lists the same model id
     at = shown.findIndex((row) => row.name === name && row.connection === connection);
     mark();
-    search.focus();
+    if (!touchScreen.matches) search.focus();          // a keyboard would rise over the list just starred in
   };
   // A connection's models with its favorites first, then the ones it used last, then the rest in listed order.
   const ordered = (connection, available) => {
@@ -4738,7 +4766,7 @@ function pickModelAndEffort() {
   draw();
   document.body.append(pop);
   place();
-  search.focus({ preventScroll: true });
+  if (!touchScreen.matches) search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
   if (!view.session) {
@@ -5905,10 +5933,11 @@ input.addEventListener("keydown", (event) => {
              && !event.metaKey && !event.ctrlKey && input.selectionStart === input.selectionEnd
              && backlogStep(event.key === "ArrowUp")) {
     event.preventDefault();
-  } else if (event.key === "Enter" && !event.shiftKey) {
+  } else if (event.key === "Enter" && !event.shiftKey && (!touchScreen.matches || event.metaKey || event.ctrlKey)) {
     event.preventDefault();
     send(event.metaKey || event.ctrlKey ? "queue" : "steer");
-  } else if (event.key === "Enter" && event.shiftKey && input.selectionStart === input.selectionEnd) {
+  } else if (event.key === "Enter" && input.selectionStart === input.selectionEnd) {
+    // Shift+Enter, or Enter on a touch screen: a new line, which carries a list on
     const next = continueList(input.value, input.selectionStart);
     if (!next) return;
     event.preventDefault();
@@ -5997,9 +6026,12 @@ function drawSideButtons() {
   const focusWasInside = $("side").contains(document.activeElement);
   $("side").inert = sideHidden;
   $("side").setAttribute("aria-hidden", String(sideHidden));
-  document.querySelector("main").inert = overlay;
+  const panelOver = app.classList.contains("drawer") && innerWidth <= 760;
+  document.querySelector("main").inert = overlay || panelOver;
   $("drawer").inert = overlay;
-  if (sideHidden && focusWasInside && !dialog.open) $("menu").focus();
+  if (panelOver && !overlay && !dialog.open && !$("drawer").contains(document.activeElement)
+    && !document.querySelector(".pop")) $("drawer-close").focus({ preventScroll: true });
+  else if (sideHidden && focusWasInside && !dialog.open) $("menu").focus();
   $("hide-side").title = docked ? `Hide the sidebar (${MOD}B)` : "Close the sidebar";
   $("menu").title = hidden ? `Show the sidebar (${MOD}B)` : "Sessions";
   $("menu").setAttribute("aria-label", hidden ? "Show the sidebar" : "Sessions");
@@ -6017,8 +6049,10 @@ $("scrim").addEventListener("click", () => {
 });
 $("settings").addEventListener("click", () => openSettings());
 $("service").addEventListener("click", () => openSettings("usage"));
-for (const kind of ["mouseenter", "focus"]) {
-  $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
+for (const kind of ["mouseenter", "focus"]) {     // fresh numbers for the card, which a tap does not show
+  $("service").addEventListener(kind, () => {
+    if (kind === "focus" || !touchScreen.matches) drawService(serviceLimits.name || "", true);
+  });
 }
 $("model").addEventListener("click", () => pickModelAndEffort());
 $("drawer-close").addEventListener("click", closeDrawer);

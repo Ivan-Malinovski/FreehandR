@@ -73,3 +73,9 @@ Pass an app executable to test a packaged build, for example on Apple Silicon fr
 ```sh
 npm run smoke -- "../build/workbench/mac-arm64/Freehand Workbench.app/Contents/MacOS/Freehand Workbench"
 ```
+
+To check the phone layout, run `cargo build --locked` from the checkout after editing the web assets.
+Then run `npm run test:mobile` in `desktop/` with its dependencies installed. This test loads the browser
+interface in Chromium with touch emulation. It checks phone layouts in portrait and landscape, including
+the reduced height above a keyboard. The test uses a temporary project and profile, needs a graphical
+session and makes no model calls.

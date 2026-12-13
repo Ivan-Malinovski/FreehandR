@@ -167,7 +167,9 @@
 .act-review .i { width: 14px; height: 14px; }
 .act-review:hover { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
 .act-stop:hover { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
-.act-card:not(:hover, :focus-within) :is(.act-review, .act-stop:not(:disabled)) { opacity: 0; }
+@media (hover: hover) {
+  .act-card:not(:hover, :focus-within) :is(.act-review, .act-stop:not(:disabled)) { opacity: 0; }
+}
 .act-stop:disabled { opacity: .6; }
 .act-card .act-empty { grid-column: 1 / -1; }
 

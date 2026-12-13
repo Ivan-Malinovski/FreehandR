@@ -16,6 +16,7 @@ function conversationTimeline(log, beforeJump) {
   rail.hidden = preview.hidden = true;
   log.after(rail, preview);
   let turns = [], active = -1, shape = "", anchor = null, frame = 0, closeTimer = 0, dirty = true;
+  const canHover = matchMedia("(hover: hover)");
   // Pixel pitch of a dot and of a bar (kept in step with app.css), and the most height the rail may take: a short
   // column reads as one control, where marks spread over the whole window read as scattered noise.
   const DOT = 10, BAR = 16, REACH = 168;
@@ -98,7 +99,8 @@ function conversationTimeline(log, beforeJump) {
       : `Turns ${start + 1}–${end + 1}: ${turns[start].text}`);
     button.setAttribute("aria-controls", preview.id);
     button.setAttribute("aria-expanded", "false");
-    button.addEventListener("mouseenter", () => show(button, start, end));
+    // A tap sends a mouseenter first; showing the preview then would make iOS spend that tap on it, not the jump.
+    button.addEventListener("mouseenter", () => { if (canHover.matches) show(button, start, end); });
     button.addEventListener("focus", () => show(button, start, end));
     button.addEventListener("click", () => jump(start));
     return button;

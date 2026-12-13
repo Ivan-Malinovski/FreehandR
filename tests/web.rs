@@ -1289,6 +1289,19 @@ fn a_cli_turn_cannot_reopen_a_previous_workbench_suggestion() {
 }
 
 #[test]
+fn phone_viewport_in_the_bundled_page() {
+    let app = App::start(None);
+    let page = app.client.get(&app.base).call().unwrap().into_string().unwrap();
+    let viewport = page.split_once("name=\"viewport\"").unwrap().1.split_once('>').unwrap().0;
+    for setting in ["width=device-width", "initial-scale=1", "viewport-fit=cover", "interactive-widget=resizes-content"]
+    {
+        assert!(viewport.contains(setting), "{setting}");
+    }
+    assert!(!viewport.contains("user-scalable=no"));
+    assert!(!page.contains("autofocus"));
+}
+
+#[test]
 fn cliproxy_preset_checks_the_local_pool_without_pasting_or_saving_a_key() {
     let (tmp, cwd, home, mut cmd) = sandbox();
     let fake = serve(vec![proxy_catalog(), proxy_catalog()]);

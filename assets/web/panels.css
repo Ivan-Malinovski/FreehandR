@@ -16,6 +16,18 @@
 #composer .bar .chip.branch.worktree { color: var(--violet);
   border-color: color-mix(in srgb, var(--violet) 40%, transparent); }
 #composer .bar .chip.branch .i { width: 13px; height: 13px; flex: none; }
+@media (max-width: 760px), (pointer: coarse) {
+  /* Keep the branch name in the accessibility tree when only its icon fits beside the model. */
+  @container (max-width: 440px) {
+    #composer .bar .chip.branch:has(~ #model:not([hidden])) { flex: none; padding-inline: 6px; gap: 2px; }
+    #composer .bar .chip.branch:has(~ #model:not([hidden])) span {
+      position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+    #composer .bar .chip.branch .i:first-child { width: 17px; height: 17px; }
+  }
+  @container (max-width: 310px) {
+    #composer .bar #model .effort { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  }
+}
 
 /* The side panel's tabs, in its header where a title would be: one segmented control, as the window's own */
 .drawer-tabs { display: inline-flex; gap: 0; padding: 2px; border-radius: 9px; background: var(--fill);
@@ -29,6 +41,19 @@
 #drawer.tabbed > header > h2 { visibility: hidden; }
 #drawer > header > .drawer-back { margin-left: -6px; }
 #drawer-tools .icon.toggle[aria-pressed="true"] { background: var(--press); color: var(--ink); }
+@media (max-width: 760px), (pointer: coarse) {
+  #drawer.tabbed > header { flex-wrap: nowrap; gap: 2px; padding: 5px 6px; }
+  #drawer.tabbed > header > h2 { display: none; }
+  .drawer-tabs { flex: 0 1 auto; min-width: 0; }
+  .drawer-tabs button { min-width: 40px; min-height: 40px; padding-inline: 8px; }
+  #drawer.tabbed #drawer-tools { margin-left: auto; min-width: 0; overflow-x: auto; }
+  #drawer.tabbed #drawer-tools:empty { display: none; }
+  #drawer-close { margin-left: auto; }
+  #drawer-tools:not(:empty) + #drawer-close { margin-left: 0; }
+  #drawer .file-row .file-name.btn { min-height: 44px; }
+  #drawer .file-row .row-more { width: 40px; height: 40px; }
+  #drawer .wb-filter { min-height: 42px; }
+}
 
 /* the terminal drawer, under the conversation */
 .termdock { --term-bg: #111113; --term-fg: #e4e4e7; flex: none; height: var(--term-height, 260px);
@@ -60,6 +85,12 @@
 .termdock:not(:focus-within) .terminal-screen .cursor { background: none; color: inherit;
             outline: 1px solid rgba(228, 228, 231, .6); outline-offset: -1px; }
 .term-input { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
+@media (max-width: 760px), (pointer: coarse) {
+  .termdock { max-height: calc(var(--screen-height) * .45); min-height: 0; }
+  .term-grip { touch-action: none; }
+  .term-bar button { min-height: 36px; }
+  .term-input { left: 10px; bottom: 10px; }
+}
 .term-status { font-size: 11px; color: #71717a; padding: 2px 10px 4px; flex: none; white-space: nowrap;
   overflow: hidden;
                text-overflow: ellipsis; }

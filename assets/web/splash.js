@@ -10,7 +10,8 @@
     sessionStorage.setItem(KEY, "1");
   } catch { /* storage refused: show it */ }
   // nobody wants to sit through it under automation or with reduced motion
-  if (navigator.webdriver || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // The phone sidebar is off screen. Let the welcome page draw the logo once, without a blocking overlay.
+  if (navigator.webdriver || matchMedia("(prefers-reduced-motion: reduce), (pointer: coarse)").matches) return;
 
   const root = document.documentElement;
   const overlay = document.createElement("div");

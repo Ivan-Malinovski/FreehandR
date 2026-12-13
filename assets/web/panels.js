@@ -389,7 +389,7 @@
     // Filtering keeps the popup attached to the chip, on the same side as the unfiltered list.
     search.addEventListener("input", () => { draw(); place(); });
     place();
-    search.focus({ preventScroll: true });
+    if (!touchScreen.matches) search.focus({ preventScroll: true });
     watchMenu(pop, branchChip);
   }
   branchChip.addEventListener("click", () => {
