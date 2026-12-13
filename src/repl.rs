@@ -37,6 +37,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/new", "start a new session in this directory"),
     ("/resume", "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)"),
     ("/rename", "give this session a title"),
+    ("/titles", "choose automatic titles for new chats (auto, codex, off)"),
     ("/status", "model, credentials, context and cost of this session"),
     ("/quit", "leave (Ctrl-D also works)"),
     ("/model", "switch the model"),
@@ -763,7 +764,7 @@ impl Repl {
                 let replied = status == "replied" || status == "done";
                 if replied {
                     r.finish_reply(&summary);
-                    self.titling.start(&self.dir, |_| {});
+                    self.titling.start(&self.dir, text, &summary, |_| {});
                 }
                 r.end_turn(&status, &summary, elapsed);
                 // Python checks the last reported usage here, even if the footer shows an edit estimate.
@@ -855,6 +856,7 @@ impl Repl {
                 }
             }
             "/fork" | "/branch" => self.fork(),
+            "/titles" => self.titles(arg),
             "/rename" => {
                 if arg.is_empty() {
                     self.report("Usage: /rename <title>", "dim");

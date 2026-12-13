@@ -472,6 +472,25 @@ pub fn load_settings() -> Map<String, Value> {
     read_settings().unwrap_or_default()
 }
 
+pub(crate) const TITLE_MODES: &[&str] = &["off", "auto", "codex"];
+
+pub(crate) fn title_preference(settings: &Map<String, Value>) -> Option<&str> {
+    settings.get("session_titles").and_then(Value::as_str).filter(|v| TITLE_MODES.contains(v))
+}
+
+pub(crate) fn default_title_mode(signed_in: bool) -> &'static str {
+    if signed_in {
+        "codex"
+    } else {
+        "auto"
+    }
+}
+
+/// Resolve the default at use time so signing in or out never rewrites an explicit choice.
+pub(crate) fn title_mode(settings: &Map<String, Value>) -> &str {
+    title_preference(settings).unwrap_or_else(|| default_title_mode(auth::Store::default().has_login()))
+}
+
 /// The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages API
 /// with one key (such as LiteLLM). With it, the model's name picks the API.
 pub fn gateway() -> Option<Map<String, Value>> {

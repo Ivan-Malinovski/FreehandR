@@ -5654,6 +5654,30 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
+        if ("session_titles" in v) {
+          const titles = el("select");
+          titles.setAttribute("aria-label", "Conversation titles");
+          for (const [value, label] of [["auto", "Chat model"], ["codex", "Codex · GPT-6.2 Sol"], ["off", "Off"]]) {
+            const option = el("option", "", label);
+            option.value = value;
+            titles.append(option);
+          }
+          const mode = v.session_titles;
+          titles.value = mode;
+          titles.addEventListener("change", async () => {
+            titles.disabled = true;
+            if (!await set("session_titles", titles.value)) {
+              titles.value = mode;
+              titles.disabled = false;
+            }
+          });
+          const signedIn = data.credentials.some(c => c.id === "chatgpt" && c.plan_usage);
+          const detail = mode === "codex" && !signedIn
+            ? "Sign in with ChatGPT under Models to use your plan. Until then, chats use the first line."
+            : "With ChatGPT plan access, Codex is the default. It sends excerpts from the first exchange "
+              + "to GPT-6.2 Sol.";
+          pane.append(card("Conversation titles", detail, titles));
+        }
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],
           ["zed", "Zed"]]) {

@@ -7,7 +7,7 @@ pub(super) struct Preferences {
     confirming: bool,
     progress: bool,
     question: bool,
-    titles: bool,
+    titles: Option<String>,
 }
 
 impl Preferences {
@@ -16,7 +16,7 @@ impl Preferences {
         Self {
             progress: settings.get("progress_updates").and_then(|v| v.as_bool()).unwrap_or(true),
             question: settings.get("next_question").and_then(|v| v.as_bool()).unwrap_or(false),
-            titles: settings.get("session_titles").is_none_or(|v| v != "off"),
+            titles: session::title_preference(&settings).map(str::to_owned),
             ..Default::default()
         }
     }
@@ -75,7 +75,7 @@ impl Preferences {
         Ok(())
     }
 
-    fn controls(&mut self, ui: &mut Ui, chat: &mut Chat, p: &Palette) -> Result<(), String> {
+    fn controls(&mut self, ui: &mut Ui, chat: &mut Chat, signed_in: bool, p: &Palette) -> Result<(), String> {
         if chat.dir.is_some() {
             setting_row(ui, "Apply changes to", p, |ui| {
                 let mut selected = if self.defaults_only { "new" } else { "current" }.to_string();
@@ -91,25 +91,47 @@ impl Preferences {
         hairline(ui, p);
         self.toggle(ui, chat, "next_question", self.question, p)?;
         hairline(ui, p);
-        let mut titles = if self.titles { "auto" } else { "off" }.to_string();
-        detail_row(ui, "Conversation titles", "All new chats · Auto uses a separate request", p, |ui| {
-            segmented(ui, &mut titles, &[("off", "Off"), ("auto", "Auto")], p)
-        });
-        if (titles == "auto") != self.titles {
+        let current = self.titles.as_deref().unwrap_or(session::default_title_mode(signed_in));
+        let mut titles = current.to_owned();
+        title_picker(ui, &mut titles, p);
+        if titles != current {
             session::save_setting("session_titles", json!(titles))?;
-            self.titles = titles == "auto";
+            self.titles = Some(titles);
         }
         Ok(())
     }
+}
+
+fn title_picker(ui: &mut Ui, titles: &mut String, p: &Palette) {
+    let detail = match titles.as_str() {
+        "codex" => "GPT-6.2 Sol · ChatGPT plan",
+        "off" => "Use the first line of the message",
+        _ => "One extra request to the chat model",
+    };
+    detail_row(ui, "Conversation titles", detail, p, |ui| {
+        segmented(ui, titles, &[("auto", "Chat model"), ("codex", "Codex"), ("off", "Off")], p)
+    });
 }
 
 impl App {
     pub(super) fn communication(&mut self, ui: &mut Ui, p: &Palette) {
         group_label(ui, "Conversation", p);
         group(ui, p, |ui| {
-            if let Err(e) = self.preferences.controls(ui, &mut self.open[self.current].chat, p) {
+            if let Err(e) = self.preferences.controls(ui, &mut self.open[self.current].chat, self.signed_in, p) {
                 self.say(e, true);
             }
+            Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
+                if self.preferences.titles.as_deref() == Some("codex") && !self.signed_in {
+                    body(ui, "Sign in with ChatGPT below to generate titles. Until then, chats use the first line.", p);
+                } else {
+                    body(
+                        ui,
+                        "With ChatGPT plan access, Codex is the default. It sends excerpts from the first exchange \
+                        to GPT-6.2 Sol.",
+                        p,
+                    );
+                }
+            });
         });
     }
 
@@ -153,6 +175,36 @@ fn question_keys(ctx: &egui::Context, chat: &mut Chat, draft: &mut Draft) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn title_picker_fits_the_settings_dialog_and_selects_codex() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut mode = "auto".to_string();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(560.);
+                title_picker(ui, &mut mode, &theme::palette(false));
+                assert!(ui.min_rect().width() <= 561.);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let pos = interaction_tests::text(&frame(vec![]), "Codex").center();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        frame(vec![]);
+        assert_eq!(mode, "codex");
+    }
 
     #[test]
     fn accepting_a_cached_question_edits_the_composer_without_triggering_send() {

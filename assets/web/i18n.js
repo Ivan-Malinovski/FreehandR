@@ -433,6 +433,11 @@
       + "the interface. Stop and restart freehand web, then reopen its address."]:
       "重启本地服务后即可使用下一问建议。请停止并重新启动 freehand web，然后打开新的地址；仅刷新页面不会更新后端。",
     "Applies after the current turn": "将在当前轮次结束后生效",
+    "Conversation titles": "会话标题", "Chat model": "当前会话模型",
+    "With ChatGPT plan access, Codex is the default. It sends excerpts from the first exchange to GPT-6.2 Sol.":
+      "已授权使用 ChatGPT 订阅时，默认由 Codex 生成标题。它会将首轮对话的节选发送给 GPT-6.2 Sol。",
+    "Sign in with ChatGPT under Models to use your plan. Until then, chats use the first line.":
+      "请在「模型」中登录 ChatGPT 以使用订阅。登录前，会话将使用首行作为标题。",
     "This conversation and new ones": "当前会话及新会话",
     "How conversations behave, and when Freehand asks for your attention.": "会话如何运作，以及 Freehand 何时提醒你。",
     "Theme, type and spacing. The theme follows you to every window.": "主题、文字与间距。主题会同步到每个窗口。",

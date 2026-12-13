@@ -18,6 +18,47 @@ impl Repl {
         self.renderer.lock().unwrap().info(&crate::render::clean(text), style);
     }
 
+    pub(super) fn titles(&self, arg: &str) {
+        let modes = session::TITLE_MODES;
+        let settings = session::load_settings();
+        let signed_in = auth::Store::default().has_login();
+        let default = session::default_title_mode(signed_in);
+        let current = session::title_preference(&settings).unwrap_or(default);
+        let mut mode = arg;
+        if arg.is_empty() {
+            let details = ["keep the first line", "use the chat model", "use GPT-6.2 Sol on your ChatGPT plan"];
+            let rows = modes
+                .iter()
+                .zip(details)
+                .map(|(&name, detail)| {
+                    let suffix = if name == default { " (default)" } else { "" };
+                    (name.to_owned(), format!("{detail}{suffix}"))
+                })
+                .collect();
+            let at = modes.iter().position(|m| *m == current).unwrap_or_default();
+            let picker = Choices::new("Conversation titles", rows)
+                .subtitle("One extra request with excerpts from the message and reply.")
+                .initial(at)
+                .fixed();
+            mode = self.log.as_deref().and_then(|log| picker.pick(log)).map(|i| modes[i]).unwrap_or(current);
+        }
+        if !modes.contains(&mode) {
+            return self.report("Usage: /titles auto | codex | off", "err");
+        }
+        if mode != current || !arg.is_empty() {
+            if let Err(e) = session::save_setting("session_titles", json!(mode)) {
+                return self.report(&e, "err");
+            }
+        }
+        self.report(&format!("Conversation titles: {mode}"), "");
+        if mode == "codex" && !signed_in {
+            self.report(
+                "Sign in with ChatGPT using /login to generate titles. Until then, chats use the first line.",
+                "dim",
+            );
+        }
+    }
+
     pub(super) fn login(&mut self) -> bool {
         let Some(log) = self.log.clone() else {
             self.say("Use freehand login in a terminal.");

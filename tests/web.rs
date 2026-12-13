@@ -732,6 +732,56 @@ fn a_conflicting_merge_back_is_aborted_without_changing_the_project() {
 }
 
 #[test]
+fn title_source_is_a_global_preference_independent_of_the_chat_connection() {
+    let fake = serve(vec![]);
+    let app = App::start(Some(&fake));
+    let api = "/api/settings";
+    let file = app.home.join("config.json");
+    let mut expected = util::read_json(&file).unwrap();
+    assert_eq!(app.get(api)["values"]["session_titles"], "off");
+    for mode in ["codex", "auto", "off"] {
+        let updated = app.ok(api, json!({"key":"session_titles","value":mode}));
+        assert_eq!(updated["values"]["session_titles"], mode);
+        expected["session_titles"] = json!(mode);
+        assert_eq!(util::read_json(&file).unwrap(), expected);
+    }
+    for bad in [json!(true), json!("other")] {
+        assert_eq!(app.post(api, json!({"key":"session_titles","value":bad})).0, 400);
+    }
+    assert_eq!(util::read_json(&file).unwrap(), expected);
+    app.ok(api, json!({"key":"session_titles","value":null}));
+    assert!(util::read_json(&file).unwrap().get("session_titles").is_none());
+    assert_eq!(app.get(api)["values"]["session_titles"], "auto");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn default_titles_follow_chatgpt_plan_access_without_saving_a_choice() {
+    let app = App::start(None);
+    let api = "/api/settings";
+    let mode = || app.get(api)["values"]["session_titles"].clone();
+    let sign_in = |plan: bool| {
+        // Only presence flags are needed for the settings page. Never start a turn with this account.
+        let data = json!({"active":"test","accounts":{"test":{"refresh_token":true,"plan_usage":plan}}});
+        util::write_json(&app.home.join("auth.json"), &data).unwrap();
+    };
+    assert_eq!(mode(), "auto");
+    sign_in(false);
+    assert_eq!(mode(), "auto");
+    sign_in(true);
+    assert_eq!(mode(), "codex");
+    assert!(!app.home.join("config.json").exists());
+    for explicit in ["auto", "off"] {
+        app.ok(api, json!({"key":"session_titles","value":explicit}));
+        assert_eq!(mode(), explicit);
+    }
+    app.ok(api, json!({"key":"session_titles","value":null}));
+    assert_eq!(mode(), "codex");
+    std::fs::remove_file(app.home.join("auth.json")).unwrap();
+    assert_eq!(mode(), "auto");
+}
+
+#[test]
 fn the_settings_page_manages_keys_skills_and_mcp_without_echoing_values() {
     let a = App::start(None);
     let settings = "/api/settings";

@@ -1282,6 +1282,29 @@ fn mcp_picker_only_contacts_the_selected_server_and_shows_its_tools() {
 }
 
 #[test]
+fn titles_picker_saves_codex_and_signed_out_chats_never_send_title_requests_to_the_chat_model() {
+    let fake = serve(vec![responses_text("First reply"), responses_text("Second reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("/titles\r");
+    pty.wait_for("GPT-6.2 Sol", 1);
+    pty.send("\x1b[B\x1b[B\r");
+    pty.wait_input("Sign in with ChatGPT", "Ask anything");
+    let file = pty.freehand_home.join("config.json");
+    assert_eq!(freehand::util::read_json(&file).unwrap()["session_titles"], "codex");
+    pty.send("Fix the parser\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("How did you test it?\r");
+    pty.wait_for("Second reply", 1);
+    pty.wait_for("Worked for", 2);
+    assert_eq!(freehand::session::info(&pty.session_dir()).unwrap().title, "Fix the parser");
+    pty.send("/titles auto\r");
+    pty.wait_input("Conversation titles: auto", "Ask anything");
+    assert_eq!(freehand::util::read_json(&file).unwrap()["session_titles"], "auto");
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn the_first_successful_terminal_turn_names_the_conversation_once() {
     let fake = serve(vec![responses_text("Welcome."), responses_text("Greeting the model"), responses_text("Again.")]);
     let mut pty = Pty::start(&fake.base);

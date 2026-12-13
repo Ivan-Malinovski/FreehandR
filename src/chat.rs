@@ -473,9 +473,22 @@ impl Chat {
                     self.conv.apply(&kind, &data, util::now());
                 }
                 Msg::Done(agent, result, asked, notify) => {
-                    let replied = matches!(&result, Ok((st, _)) if st == "replied" || st == "done")
-                        && !agent.shared.is_cancelled();
+                    let reply = match &result {
+                        Ok((status, text)) if matches!(status.as_str(), "replied" | "done") => Some(text),
+                        _ => None,
+                    }
+                    .filter(|_| !agent.shared.is_cancelled());
+                    let replied = reply.is_some();
                     self.fresh = agent.items.is_empty();
+                    if let Some(reply) = reply.filter(|_| self.named.is_none()) {
+                        let (tx, rx) = mpsc::channel();
+                        let wake = notify.clone();
+                        self.titling.start(&agent.h, &asked.text, reply, move |name| {
+                            let _ = tx.send(name);
+                            wake();
+                        });
+                        self.named = Some(rx);
+                    }
                     if !agent.submitted {
                         // A lock error or an early stop precedes the first journal entry. Remove only the
                         // optimistic bubble, leaving any previous messages and the draft in the window.
@@ -504,15 +517,6 @@ impl Chat {
                     self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
-                    if replied && self.named.is_none() {
-                        let (tx, rx) = mpsc::channel();
-                        let wake = notify.clone();
-                        self.titling.start(&agent.h, move |name| {
-                            let _ = tx.send(name);
-                            wake();
-                        });
-                        self.named = Some(rx);
-                    }
                     self.agent = Some(*agent);
                     for (key, value) in std::mem::take(&mut self.options) {
                         if let Err(e) = self.set_communication(&key, value == true, true) {

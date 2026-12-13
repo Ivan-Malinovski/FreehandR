@@ -19,13 +19,15 @@ use std::{
     time::Duration,
 };
 
-const SIMPLE: &[&str] = &["show_thinking", "web_theme", "notify", "progress_updates", "next_question"];
+const SIMPLE: &[&str] =
+    &["show_thinking", "web_theme", "notify", "progress_updates", "next_question", "session_titles"];
 fn preference(d: &Value) -> Result<()> {
     let (key, value) = (s(d, "key"), &d["value"]);
     let valid = match key {
         "show_thinking" => matches!(value.as_str(), Some("titles" | "full" | "off")),
         "web_theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         "notify" => matches!(value.as_str(), Some("bell" | "system" | "off")),
+        "session_titles" => value.as_str().is_some_and(|v| session::TITLE_MODES.contains(&v)),
         "progress_updates" | "next_question" => value.is_boolean(),
         _ => false,
     };
@@ -51,7 +53,8 @@ pub(super) fn credentials() -> Vec<Value> {
     let ready = copilot::ready();
     let mut rows = vec![
         json!({"id":"chatgpt","name":"ChatGPT","label":"ChatGPT","present":signed,"primary":true,
-            "source":if signed{"sign-in"}else{""},"detail":if signed{detail}else{""}}),
+            "source":if signed{"sign-in"}else{""},"detail":if signed{detail}else{""},
+            "plan_usage":signed && util::truthy(account.get("plan_usage"))}),
         json!({"id":"copilot","name":"GitHub Copilot","label":"GitHub Copilot","present":ready,
             "primary":true,"provider":providers::COPILOT,"source":if ready{"sign-in"}else{""},
             "detail":s(&copilot::cached_status(),"login")}),
@@ -311,7 +314,9 @@ impl Hub {
             "kind":if spec["url"].is_string(){"url"}else{"command"}})
             })
             .collect::<Vec<_>>();
-        let values = SIMPLE.iter().map(|k| (k.to_string(), cfg.get(*k).cloned().unwrap_or_default())).collect::<Obj>();
+        let mut values =
+            SIMPLE.iter().map(|k| (k.to_string(), cfg.get(*k).cloned().unwrap_or_default())).collect::<Obj>();
+        values.insert("session_titles".into(), json!(session::title_mode(&cfg)));
         let trusted = cwd.as_deref().and_then(session::trust) == Some(true);
         let skills=session::skills(cwd.as_deref().unwrap_or(&auth::home()),trusted).iter().map(|sk|{
             json!({"name":sk.name,"path":sk.path,"description":sk.description,"model_invocation":sk.model_invocation})

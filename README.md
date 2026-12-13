@@ -189,11 +189,25 @@ freehand mcp call NAME TOOL '{}'
 `freehand mcp add` also accepts `--url URL` for an HTTP server. Freehand tells the model the configured server
 names and how to use the CLI through Bash. It keeps the same single model tool.
 
-A separate request can name a conversation after the first exchange. Set `"session_titles": "off"` in
-`config.json` to disable it. Suggested next questions in the desktop and browser use a separate request
-when you enable `"next_question": true`. `freehand models --sync` fetches model metadata. `freehand check`
+Suggested next questions in the desktop and browser use a separate request when you enable
+`"next_question": true`. `freehand models --sync` fetches model metadata. `freehand check`
 runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.
 `freehand gc --dry-run` previews cleanup.
+
+### Conversation titles
+
+When you sign in with ChatGPT in FreehandR (`freehand login`) and allow plan usage, **Codex (GPT-6.2 Sol)**
+names new conversations by default. Without plan access, the default is the chat model. Your chat keeps its
+own model and connection.
+
+After the first successful reply, Codex sends up to 2,000 characters of the request and 1,000 of the final
+reply to OpenAI in a separate request on your ChatGPT plan. If that request fails, the first line stays
+visible. A manual title always wins.
+
+Choose **Conversation titles** in Settings (under **General** in the browser and workbench), or run
+`/titles` in the terminal. Explicit choices survive sign-in changes. Use `/titles auto` for the chat model,
+`/titles codex` for Codex only, or `/titles off` to skip the extra request. Remove `session_titles` from
+`config.json` to follow the sign-in default again.
 
 ## Files
 

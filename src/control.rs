@@ -132,10 +132,11 @@ impl Session {
         if self.agent.submitted {
             self.refresh = false;
         }
-        if let Ok((status, _)) = &result {
+        if let Ok((status, reply)) = &result {
             hooks::post_turn(&self.agent.h, &self.cwd, status, util::round(begin.elapsed().as_secs_f64(), 1));
             if matches!(status.as_str(), "replied" | "done") {
-                self.titling.start(&self.agent.h, move |title| emit(json!({"type":"title","title":title})));
+                self.titling
+                    .start(&self.agent.h, asked, reply, move |title| emit(json!({"type":"title","title":title})));
             }
         }
         result
