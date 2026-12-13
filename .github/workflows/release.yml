@@ -9,11 +9,11 @@ on:
         required: true
         type: string
       destination:
-        description: Preview only, publish here, or publish to the separate public downloads repo
+        description: Preview privately (public-preview uses public update links), or publish to a repository
         required: true
         type: choice
         default: preview
-        options: [preview, repository, public-downloads]
+        options: [preview, public-preview, repository, public-downloads]
       macos:
         description: Include the signed and notarized Apple Silicon DMG (requires apple-signing secrets)
         type: boolean
@@ -31,12 +31,12 @@ env:
   FH_DOWNLOADS_REPO: ${{ vars.FH_DOWNLOADS_REPO }}
   PLATFORMS: ${{ inputs.macos && 'both' || 'linux' }}
   # The compiled `update` command must point at the same release host as the downloaded binary.
-  FH_RELEASE_REPO: ${{ inputs.destination == 'public-downloads' && vars.FH_DOWNLOADS_REPO || github.repository }}
+  FH_RELEASE_REPO: ${{ startsWith(inputs.destination, 'public-') && vars.FH_DOWNLOADS_REPO || github.repository }}
 
 jobs:
-  linux:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,14 +50,25 @@ jobs:
           source scripts/release-lib.sh
           [[ "$GITHUB_REF" == refs/heads/main ]] || fh_die 'run Release from main'
           [[ "$VERSION" == "$(fh_version Cargo.toml)" ]] || fh_die 'version must match Cargo.toml'
-          if [[ "$DESTINATION" == public-downloads && -z "$FH_DOWNLOADS_REPO" ]]; then
-            fh_die 'configure FH_DOWNLOADS_REPO before selecting public-downloads'
+          if [[ "$DESTINATION" == public-* && -z "$FH_DOWNLOADS_REPO" ]]; then
+            fh_die 'configure FH_DOWNLOADS_REPO before building for public downloads'
           fi
+
+  linux:
+    needs: validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
       - name: Test CLI and release tooling
         run: |
           python3 -m unittest discover -s tests -p 'test_release.py'
           cargo test --locked --no-default-features
       - run: scripts/package-cli.sh
+      - name: Check packaged Linux update link
+        run: |
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP"/freehandr-*-linux-x86_64/freehandr update --check | grep -F "https://github.com/$FH_RELEASE_REPO/releases/latest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-linux
@@ -67,7 +78,7 @@ jobs:
           overwrite: true
 
   macos:
-    needs: linux
+    needs: validate
     if: inputs.macos
     environment: apple-signing
     runs-on: macos-15
@@ -87,6 +98,9 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: scripts/ci-macos.sh
+      - name: Check packaged Mac update link without Homebrew
+        run: |
+          PATH=/usr/bin:/bin build/FreehandR.app/Contents/MacOS/freehand update --check | grep -F "https://github.com/$FH_RELEASE_REPO/releases/latest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-macos
@@ -98,7 +112,8 @@ jobs:
   preview:
     needs: [linux, macos]
     if: >-
-      !cancelled() && inputs.destination == 'preview' && needs.linux.result == 'success' &&
+      !cancelled() && (inputs.destination == 'preview' || inputs.destination == 'public-preview') &&
+      needs.linux.result == 'success' &&
       (!inputs.macos || needs.macos.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -124,7 +139,8 @@ jobs:
   release:
     needs: [linux, macos]
     if: >-
-      !cancelled() && inputs.destination != 'preview' && needs.linux.result == 'success' &&
+      !cancelled() && (inputs.destination == 'repository' || inputs.destination == 'public-downloads') &&
+      needs.linux.result == 'success' &&
       (!inputs.macos || needs.macos.result == 'success')
     environment: ${{ inputs.destination }}
     permissions:

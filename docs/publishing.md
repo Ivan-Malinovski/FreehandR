@@ -6,6 +6,7 @@ There is no release on push. The workflow must first be merged to the default br
 | Destination | Where people download it | Requirements |
 | --- | --- | --- |
 | `preview` (default) | The run's **preview** artifact for seven days | Repository access; no release or tag |
+| `public-preview` | Private **preview** artifact with public update links | `FH_DOWNLOADS_REPO`; no release or tag |
 | `repository` | [Releases](https://github.com/Xanawer/FreehandR/releases) | Built-in token; repository access |
 | `public-downloads` | Releases in a **separate** public repository | One-time setup below; no source sync |
 
@@ -53,13 +54,22 @@ reviewers where the GitHub plan allows. Review changes to workflows and packagin
    The public tag refers to the public site's commit, **not** a private source commit. GitHub's automatic source
    archives will contain only that public repository. Keep the Actions run as the source revision record.
 2. In the **source repository**, set the Actions **repository variable** `FH_DOWNLOADS_REPO` to the public
-   `owner/name`. Create the `public-downloads` environment. Give it the secret `FH_DOWNLOADS_TOKEN`: a
+   `owner/name`. For direct publishing from Actions, create the `public-downloads` environment. Give it the secret `FH_DOWNLOADS_TOKEN`: a
    fine-grained token limited to the **public downloads repository only**, with **Contents: read and write**.
    The regular Actions token can't publish across repositories. Don't put a token in the site or a download URL.
 3. Publish with `public-downloads`. The public Releases page hosts the files. For an optional landing page,
    enable **Settings → Pages → Deploy from a branch → main / (root)** in the **public repo only**. Its README
    doubles as the site entry page; GitHub Pages serves the instructions, not the binaries. The example address
    is `https://xanawer.github.io/FreehandR-releases/`. A custom domain can be configured there later.
+
+### Public builds without a cross-repository token
+
+Choose `public-preview` to test the public update URL **without publishing**. Select macOS for both
+platforms. Both preview choices are read-only; only `public-downloads` and `repository` can publish from
+Actions. For manual publication, use a fresh checkout of the same `main` commit, a local `gh` login with
+write access to the downloads repo, and the successful `public-preview` run's `preview` artifact. Verify
+its checksums and test the installers before publishing. Never promote a regular `preview` build: its
+update link points to the source repository.
 
 ## Apple signing (optional)
 
