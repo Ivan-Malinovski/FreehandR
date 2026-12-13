@@ -32,6 +32,14 @@ short_version="${version%%-r*}"
 bundle_version="$short_version.0"
 [[ "$version" == *-r* ]] && bundle_version="$short_version.${version##*-r}"
 
+# Only local Git builds opt into tracking main. Release and Homebrew apps keep their own update path.
+revision=""
+if [[ "$identity" == "-" && -e "$ROOT/.git" ]]; then
+    revision="$(git -C "$ROOT" rev-parse --verify HEAD)"
+    changes="$(git -C "$ROOT" status --porcelain)"
+    if [[ -n "$changes" ]]; then revision="$revision-local"; fi
+fi
+
 fh_say "Building freehand $version"
 (cd "$ROOT" && cargo build --locked --release --quiet)
 
@@ -57,6 +65,9 @@ if [[ ! -f "$icon_cache" || "$ROOT/assets/icon-mac.png" -nt "$icon_cache" ]]; th
     mkdir -p "$ROOT/build"
     iconutil -c icns "$tmp/AppIcon.iconset" -o "$icon_cache"
     rm -rf "$tmp"
+fi
+if [[ -n "$revision" ]]; then
+    printf '%s\n' "$revision" > "$APP/Contents/Resources/FreehandR.revision"
 fi
 cp "$icon_cache" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.freehand"

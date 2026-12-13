@@ -2,6 +2,8 @@
 
 mod check;
 mod harbor;
+#[cfg(target_os = "macos")]
+mod mac_update;
 mod maintenance;
 mod stats;
 pub(crate) mod workbench;
@@ -235,8 +237,15 @@ pub enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// update a Homebrew installation or show how to update this build
-    Update,
+    /// Update a local Mac app from Xanawer/FreehandR main, upgrade Homebrew or show instructions
+    Update {
+        /// Check for changes without building or installing anything
+        #[arg(long)]
+        check: bool,
+        /// Also rebuild the installed Workbench and T3 provider (local Mac app only)
+        #[arg(long, conflicts_with = "check")]
+        all: bool,
+    },
     /// open the desktop window: projects, conversations and a composer, on the same sessions
     App {
         /// open the full desktop workbench with the Rust service
@@ -337,7 +346,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
-    if !matches!(args.command, Some(Cmd::Web { .. } | Cmd::Run { .. } | Cmd::App { workbench: true })) {
+    if !matches!(
+        args.command,
+        Some(Cmd::Web { .. } | Cmd::Run { .. } | Cmd::App { workbench: true } | Cmd::Update { .. })
+    ) {
         if let Err(e) = session::read_settings() {
             eprintln!("{e}"); // The browser can back up and repair invalid settings from Service health.
             return 2;
@@ -405,7 +417,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             Cmd::Doctor => maintenance::doctor(),
             Cmd::Stats { days, by_model } => stats::report(days, by_model),
             Cmd::Gc { days, dry_run } => maintenance::gc(days, dry_run),
-            Cmd::Update => maintenance::update(),
+            Cmd::Update { check, all } => maintenance::update(check, all),
             Cmd::App { workbench } => cmd_app(args.resume.as_deref(), args.cont, workbench),
             Cmd::Run { prepare_harbor: true } => harbor::prepare(),
             Cmd::Run { prepare_harbor: false } => agent::container_main(),

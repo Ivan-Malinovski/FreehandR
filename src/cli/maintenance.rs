@@ -264,8 +264,16 @@ pub(super) fn gc(days: f64, dry: bool) -> i32 {
     0
 }
 
-pub(super) fn update() -> i32 {
+pub(super) fn update(check: bool, all: bool) -> i32 {
     let exe = std::env::current_exe().unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    if let Some(result) = super::mac_update::run(&exe, check, all) {
+        return result;
+    }
+    if all {
+        eprintln!("--all requires the local build in ~/Applications/FreehandR.app.");
+        return 2;
+    }
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     if exe.starts_with(source.join("target")) && source.join("Cargo.toml").is_file() {
         println!(
@@ -280,9 +288,10 @@ pub(super) fn update() -> i32 {
             let owned = process::capture(Command::new(&brew).args(args), &[], Duration::from_secs(30), 4096)
                 .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"freehand-rust "));
             if owned {
-                println!("Freehand {RUST_VERSION}: brew upgrade --cask freehand-rust");
+                let action = if check { "outdated" } else { "upgrade" };
+                println!("Freehand {RUST_VERSION}: brew {action} --cask freehand-rust");
                 return Command::new(brew)
-                    .args(["upgrade", "--cask", "freehand-rust"])
+                    .args([action, "--cask", "freehand-rust"])
                     .status()
                     .ok()
                     .and_then(|s| s.code())

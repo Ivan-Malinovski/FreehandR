@@ -27,7 +27,8 @@ The first build downloads Electron and packages a locked Cargo release. It write
 `build/workbench/`. It never publishes a release. On macOS the app is ad hoc signed for local use.
 You can keep **Freehand Workbench.app** beside **FreehandR.app**. On Linux keep the unpacked directory
 together. For another location, set `FREEHAND_WORKBENCH` to the absolute path of the workbench executable.
-There is no automatic updater. Rebuild the app when updating the checkout.
+To update both apps in `~/Applications` from `main`, run [`freehandr update --all`](../README.md#get-fixes-from-main).
+For other locations or unpushed edits, rebuild from your checkout.
 
 Select **Open in workbench** on a conversation in the native window, or use
 `freehand --resume ID app --workbench`. A second launch brings the open window forward and selects the

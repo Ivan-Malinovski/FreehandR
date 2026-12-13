@@ -54,6 +54,26 @@ With `~/.local/bin` on your PATH, use `freehandr` in place of `freehand` in the 
 The launcher preserves an existing `freehand` installation. Both use the same sign-in, provider defaults
 and sessions in `~/.freehand` unless you set `FREEHAND_HOME`.
 
+### Get fixes from `main`
+
+After the one-time install above, run these commands from any directory. If your app predates the
+updater, repeat the install once from a checkout that includes it.
+
+```sh
+freehandr update --check   # compare the installed commit with Xanawer/FreehandR main
+freehandr update           # update the native app and the CLI it contains
+freehandr update --all     # also rebuild the installed Workbench and T3 Code provider
+```
+
+Push fixes to `main` as usual. No release, tag or version bump is needed. Updates use your Git access
+to `https://github.com/Xanawer/FreehandR.git` and the same Rust and Mac build tools as the initial install.
+They build in a temporary clone, not your working checkout. A failed build leaves the installed apps alone.
+Restart open apps and provider sessions after updating. Your settings, sign-in and sessions stay in place.
+
+`--all` rebuilds companions even if the native app is current. It looks for `~/Applications/Freehand Workbench.app`
+(requires Node.js 22.12+ and npm) and the `freehandr-acp` launcher in `~/.local/share/freehandr-t3/bin`.
+Only the provider executable changes, not the launcher or its profile. Homebrew installations still use Homebrew.
+
 ## Sign in
 
 ```bash
