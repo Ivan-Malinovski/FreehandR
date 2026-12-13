@@ -18,13 +18,18 @@
   <a href="#windows-and-editors">Editors</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/github/browser-dark.png">
-  <img src="docs/github/browser-light.png" width="1180"
-       alt="FreehandR in the browser: a sample session explains how to remove duplicate Rust tags without sorting them.">
-</picture>
-
-[▶ Watch the demo](https://xanawer.github.io/FreehandR-releases/demo/) · Terminal → Mac app → Browser
+<p align="center">
+  <a href="https://xanawer.github.io/FreehandR-releases/demo/">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)"
+              srcset="docs/github/browser-dark.png">
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/github/browser-light.png">
+      <img src="docs/github/demo.webp" width="1120"
+           alt="One FreehandR session: diagnose a bug in the terminal, fix it in the Mac app and test it in the browser.">
+    </picture>
+  </a><br>
+  <a href="https://xanawer.github.io/FreehandR-releases/demo/">Watch in HD with playback controls and transcript</a>
+</p>
 
 FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-Rust) of
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
