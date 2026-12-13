@@ -45,17 +45,25 @@ const SESSION_MENU_WIDTH: f32 = 248.0;
 /// On macOS the window has no title bar: its buttons sit over the sidebar, as in the Python desktop app.
 const MAC: bool = cfg!(target_os = "macos");
 
-/// Open the window. *start*: the folder `freehand app` was run in, the first conversation's folder.
-/// Open the window in *start*, or on *session* when one is given.
-pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
+fn viewport() -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("FreehandR")
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([760.0, 480.0]);
     if MAC {
-        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+        // None makes eframe replace the bundle's Dock icon with its own when the window opens.
+        viewport = viewport
+            .with_icon(egui::IconData::default())
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    viewport
+}
+
+/// Open the window in *start*, or on *session* when one is given.
+pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
+    let options = eframe::NativeOptions { viewport: viewport(), ..Default::default() };
     match eframe::run_native("FreehandR", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start, session))))) {
         Ok(()) => 0,
         Err(e) => {
@@ -1851,6 +1859,12 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| height = ui.scope(|ui| add(ui)).response.rect.height());
         out.textures_delta.clear(); // no renderer takes the font texture here
         height
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dock_keeps_the_bundled_icon_when_the_window_opens() {
+        assert_eq!(viewport().icon.as_deref(), Some(&egui::IconData::default()));
     }
 
     #[test]
