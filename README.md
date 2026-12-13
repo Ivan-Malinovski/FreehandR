@@ -24,6 +24,8 @@
        alt="FreehandR in the browser: a sample session explains how to remove duplicate Rust tags without sorting them.">
 </picture>
 
+[▶ Watch the demo](https://xanawer.github.io/FreehandR-releases/demo/) · Terminal → Mac app → Browser
+
 FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-Rust) of
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
 `bash` tool and the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
