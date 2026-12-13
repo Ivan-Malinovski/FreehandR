@@ -77,11 +77,11 @@ jobs:
           retention-days: 3
           overwrite: true
 
-  macos:
+  sign-macos:
     needs: validate
     if: inputs.macos
     environment: apple-signing
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - *checkout
@@ -89,18 +89,59 @@ jobs:
         run: |
           cargo test --locked
           cargo build --locked --release
-      - name: Sign, notarize and validate the DMG
+      - name: Sign the app and DMG
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: scripts/ci-macos.sh
       - name: Check packaged Mac update link without Homebrew
         run: |
           PATH=/usr/bin:/bin build/FreehandR.app/Contents/MacOS/freehand update --check | grep -F "https://github.com/$FH_RELEASE_REPO/releases/latest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Private intermediate. Never match the package-* publication pattern.
+          name: signed-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  submit-macos:
+    needs: sign-macos
+    environment: apple-signing
+    runs-on: macos-26
+    timeout-minutes: 10
+    outputs:
+      submission: ${{ steps.submit.outputs.submission }}
+    steps:
+      - *checkout
+      - &signed-dmg
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-dmg
+          path: dist
+      - id: submit
+        name: Submit signed image to Apple
+        env: &notary
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: scripts/ci-notary.sh submit
+
+  macos:
+    needs: submit-macos
+    environment: apple-signing
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      SUBMISSION_ID: ${{ needs.submit-macos.outputs.submission }}
+    steps:
+      - *checkout
+      - *signed-dmg
+      - name: Wait for acceptance, staple the ticket and check Gatekeeper
+        env: *notary
+        run: scripts/ci-notary.sh wait
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-macos

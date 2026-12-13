@@ -71,6 +71,15 @@ write access to the downloads repo, and the successful `public-preview` run's `p
 its checksums and test the installers before publishing. Never promote a regular `preview` build: its
 update link points to the source repository.
 
+```sh
+export FH_DOWNLOADS_REPO=Xanawer/FreehandR-releases
+scripts/promote-preview.py RUN_ID            # verify only; use the number in the Actions run URL
+scripts/promote-preview.py RUN_ID --publish  # verify again and publish both installers with your gh login
+```
+
+The command requires both packages. It checks the workflow, version, commit, ZIP digest and installer
+checksums in a temporary directory. It never uploads a local build or sends your `gh` login to Actions.
+
 ## Apple signing (optional)
 
 Create the `apple-signing` environment in the **source** repo. Set these environment secrets, not variables:
@@ -92,8 +101,11 @@ base64 -i /path/to/AuthKey.p8 | gh secret set APPLE_API_KEY_BASE64 --env apple-s
 ```
 
 Keep originals outside the checkout. A fresh hosted Mac imports the identity into a temporary keychain after
-running tests, signs with the hardened runtime, submits the DMG to Apple, staples and validates the ticket,
-then removes the temporary keychain and key files. A failed Mac build blocks the whole selected release.
+running tests, signs the app and DMG, and removes the temporary keychain. Separate Mac jobs submit the
+private `signed-dmg` artifact, then wait for Apple, staple and validate the ticket. Only the validated
+`package-macos` can enter a release. If Apple takes longer than 30 minutes, wait for acceptance and
+**re-run failed jobs** within the three-day artifact lifetime. Retry `macos`, not the entire run: it
+uses the original submission ID and signed bytes. A failed Mac job blocks the whole selected release.
 
 For a **Mac-only** release from a clean, pushed Apple Silicon checkout, use the existing local flow instead:
 install the Developer ID Application identity, copy `scripts/notarize.env.example` to `.env.notarize`, fill it

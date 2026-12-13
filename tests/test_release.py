@@ -1,12 +1,14 @@
 """Exercise release checks offline. No Apple identity, GitHub token or real uploads."""
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 
 class Release(unittest.TestCase):
@@ -20,7 +22,8 @@ class Release(unittest.TestCase):
         self.scripts = self.root / 'scripts'
         self.scripts.mkdir()
         source = Path(__file__).resolve().parents[1]
-        for name in ('release-lib.sh', 'bump-version.sh', 'github-release.sh', 'package-cli.sh', 'update-tap.sh'):
+        for name in ('release-lib.sh', 'bump-version.sh', 'github-release.sh', 'package-cli.sh', 'update-tap.sh',
+                     'promote-preview.py', 'notarize.sh'):
             shutil.copy(source / 'scripts' / name, self.scripts)
         shutil.copytree(source / 'packaging/homebrew', self.root / 'packaging/homebrew')
         (self.root / 'Cargo.toml').write_text('[package]\nversion = "0.1.5-r1"\n')
@@ -56,6 +59,7 @@ case "$*" in
     'release create '*) touch draft ;;
     'release view '*)
         [[ -f draft ]] || exit 1
+        if [[ -f freehand-rust-0.1.5-r1.dmg ]]; then shasum -a 256 *.dmg; fi
         shasum -a 256 *.tar.gz SHA256SUMS
         if [[ -n "${CORRUPT:-}" ]]; then echo unexpected; fi ;;
     'release edit '*) [[ -f draft ]] ;;
@@ -160,3 +164,80 @@ fi''')
         self.assertIn('github.com/Xanawer/Downloads/releases/download/v0.1.5-r1/', self.log.read_text())
         self.assertIn(hashlib.sha256(b'image').hexdigest(), cask)
         self.assertNotIn('xattr', cask)
+
+    def test_promote_only_exact_public_preview_after_validation_and_explicit_publish(self):
+        self.github()
+        gh = self.scripts / 'gh'
+        gh.write_text(gh.read_text().replace('case "$*" in', '''case "$*" in
+    api*/actions/runs/42) cat run.json ;;
+    api*/actions/runs/42/artifacts) cat artifacts.json ;;
+    api*/actions/artifacts/76/zip) cat preview.zip ;;
+    api*/actions/variables/FH_DOWNLOADS_REPO) echo '{"value":"Xanawer/Downloads"}' ;;
+    api*/commits/main) cat head.json ;;'''))
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm',
+                        'release', '--allow-empty'], cwd=self.root, check=True)
+        sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.root, text=True).strip()
+        host = 'Xanawer/Downloads'
+        run = dict(head_sha=sha, head_branch='main', path='.github/workflows/release.yml', event='workflow_dispatch',
+                   conclusion='success', display_title='FreehandR 0.1.5-r1 (public-preview)')
+        (self.root / 'head.json').write_text(json.dumps({'sha': sha}))
+        (self.root / 'run.json').write_text(json.dumps(run))
+        package = self.root / 'preview.zip'
+        image = self.dist / 'freehand-rust-0.1.5-r1.dmg'
+        image.write_bytes(b'image')
+        self.assertEqual(self.script('github-release.sh', 'preview', 'both').returncode, 0)
+        with ZipFile(package, 'w') as z:
+            for p in (image, self.archive, self.dist / 'SHA256SUMS'):
+                z.write(p, p.name)
+        artifact = dict(name='preview', expired=False, id=76, digest='sha256:' + hashlib.sha256(package.read_bytes()).hexdigest())
+        (self.root / 'artifacts.json').write_text(json.dumps({'artifacts': [artifact]}))
+        self.archive.write_bytes(b'unrelated local file')
+
+        def promote(*args):
+            return self.script('promote-preview.py', '42', *args, FH_DOWNLOADS_REPO=host)
+
+        result = promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for change in (dict(head_sha='0' * 40), dict(conclusion='failure'), dict(head_branch='feature'),
+                       dict(display_title='FreehandR 0.1.5-r1 (preview)')):
+            (self.root / 'run.json').write_text(json.dumps(dict(run, **change)))
+            self.assertNotEqual(promote('--publish').returncode, 0)
+        (self.root / 'run.json').write_text(json.dumps(run))
+        data = package.read_bytes()
+        package.write_bytes(data + b'corrupt')
+        self.assertIn('ZIP checksum mismatch', promote('--publish').stderr)
+        package.write_bytes(data)
+        (self.root / 'head.json').write_text(json.dumps({'sha': '0' * 40}))
+        self.assertIn('main changed', promote('--publish').stderr)
+        self.assertNotIn('release create', self.log.read_text())
+        (self.root / 'head.json').write_text(json.dumps({'sha': sha}))
+        result = promote('--publish')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('release edit v0.1.5-r1 -R Xanawer/Downloads --draft=false --latest', self.log.read_text())
+        self.assertEqual(self.archive.read_bytes(), b'unrelated local file')
+
+    def test_notary_wait_reuses_submission_and_only_staples_after_acceptance(self):
+        image = self.dist / 'signed.dmg'
+        image.write_bytes(b'signed')
+        output = self.root / 'outputs'
+        submission = '12345678-1234-1234-1234-123456789abc'
+        self.command('codesign', '[[ "$1" == --verify ]]')
+        self.command('spctl', 'echo gatekeeper >> "$LOG"')
+        self.command('plutil', '''python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$2"''')
+        self.command('xcrun', '''echo "$1 $2" >> "$LOG"
+case "$1 $2" in
+    'notarytool submit') echo '{"id":"12345678-1234-1234-1234-123456789abc"}' ;;
+    'notarytool wait') [[ "$3" == 12345678-1234-1234-1234-123456789abc ]]; printf '{"status":"%s"}' "$STATUS" ;;
+    'stapler staple'|'stapler validate') ;;
+    *) exit 1 ;;
+esac''')
+        env = dict(APPLE_API_KEY='test.p8', APPLE_API_KEY_ID='key', APPLE_API_ISSUER='issuer')
+        result = self.script('notarize.sh', image, 'submit', GITHUB_OUTPUT=str(output), **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text().strip(), 'submission=' + submission)
+        for status in ['Invalid', 'In Progress', 'Accepted']:
+            result = self.script('notarize.sh', image, 'wait', SUBMISSION_ID=submission, STATUS=status, **env)
+            self.assertEqual(result.returncode == 0, status == 'Accepted', result.stderr)
+            self.assertEqual('stapler' in self.log.read_text(), status == 'Accepted')
+        self.assertEqual(self.log.read_text().splitlines(), ['notarytool submit'] + ['notarytool wait'] * 3 +
+                         ['stapler staple', 'stapler validate', 'gatekeeper'])

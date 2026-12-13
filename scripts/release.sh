@@ -32,6 +32,13 @@ rm -f "$DMG"
 hdiutil create -quiet -volname "$FH_APP_NAME $version" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$DMG"
 hdiutil verify -quiet "$DMG"
 
+fh_load_signing_env "$ROOT"
+identity="$(fh_developer_id "${APPLE_TEAM_ID:-}")"
+[[ -n "$identity" ]] || fh_die "no Developer ID Application identity in the keychain"
+fh_say "Signing the image"
+codesign --force --sign "$identity" --timestamp "$DMG"
+codesign --verify --strict "$DMG"
+
 if [[ $notarize == 1 ]]; then
     "$ROOT/scripts/notarize.sh" "$DMG"
 fi
