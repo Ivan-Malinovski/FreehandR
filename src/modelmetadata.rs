@@ -1,13 +1,14 @@
 //! Offline capabilities bundled with Freehand and public fields imported by an explicit catalog sync.
 //! Host-specific reasoning options intentionally remain separate from model limits.
-use crate::runtime::agent::default_config;
+use crate::runtime::{agent::default_config, pricing::base_model, providers};
 use crate::util::{self, s};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use url::Url;
 
-pub const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+pub const PERSISTENT: &str = "persistent";
+pub const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max", PERSISTENT];
 pub const DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const LIMITS: [&str; 2] = ["context_window", "max_output_tokens"];
 static BUNDLED: LazyLock<Value> = LazyLock::new(|| {
@@ -140,8 +141,15 @@ pub fn effort_levels(options: &Value) -> Option<String> {
     known.then(|| LEVELS.iter().copied().filter(|s| values.contains(s)).collect::<Vec<_>>().join(" "))
 }
 
-fn host(base: &str) -> Option<String> {
+pub(crate) fn host(base: &str) -> Option<String> {
     Url::parse(base).ok()?.host_str().map(|h| h.to_ascii_lowercase())
+}
+
+/// The Codex catalog contains provider-specific tool names and prompts. Import only recognized effort IDs.
+pub(crate) fn codex_efforts(row: &Value) -> Option<String> {
+    let choices = row["supported_reasoning_levels"].as_array()?;
+    let levels: Vec<_> = LEVELS.iter().copied().filter(|e| choices.iter().any(|c| c["effort"] == *e)).collect();
+    (!levels.is_empty()).then(|| levels.join(" "))
 }
 
 pub fn build_efforts(catalog: &Value) -> Value {
@@ -199,9 +207,44 @@ pub fn efforts(cached: Option<&Value>, base: &str, model: &str) -> Option<Vec<&'
     None
 }
 
-/// Prefer the stronger choice on a tie. Preserve an explicit "none", but never turn off thinking to fit.
+/// Bedrock and Vertex do not accept the Responses effort used by Codex Persistent.
+pub(crate) fn persistent_provider(cfg: &Object) -> bool {
+    let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES);
+    let host = cfg.get("api_base").and_then(Value::as_str).and_then(host);
+    provider == providers::RESPONSES
+        && !host.is_some_and(|h| {
+            h.ends_with(".amazonaws.com")
+                || h.ends_with(".amazonaws.com.cn")
+                || h == "aiplatform.googleapis.com"
+                || h.ends_with("-aiplatform.googleapis.com")
+                || h.ends_with(".aiplatform.googleapis.com")
+        })
+}
+
+/// Codex 0.177.3 advertises Persistent for GPT-6.3 Astra. A service's own effort list takes precedence.
+pub(crate) fn offered(cache: &Object, cfg: &Object, model: &str) -> Vec<&'static str> {
+    let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or_default();
+    let listed = efforts(cache.get("efforts"), base, model);
+    let mut levels = listed.unwrap_or_else(|| {
+        let mut levels = DEFAULT_EFFORTS.to_vec();
+        if base_model(&providers::deployment(model, cfg.get("accounts"))) == "gpt-6.3-astra" {
+            levels.push(PERSISTENT);
+        }
+        levels
+    });
+    if levels.contains(&PERSISTENT) && !persistent_provider(cfg) {
+        levels.retain(|level| *level != PERSISTENT);
+    }
+    levels
+}
+
+/// Prefer the stronger choice on a tie. Persistent is an explicit mode, never a substitute for a level.
 pub fn fit_effort(effort: &Value, offered: &[&str]) -> Value {
-    if offered.is_empty() || effort.as_str().is_some_and(|s| offered.contains(&s)) {
+    if effort.as_str().is_some_and(|s| offered.contains(&s)) {
+        return effort.clone();
+    }
+    let effort = if effort == PERSISTENT { &default_config()["reasoning_effort"] } else { effort };
+    if offered.is_empty() {
         return effort.clone();
     }
     let index = |s: &str| LEVELS.iter().position(|l| *l == s);
@@ -210,11 +253,15 @@ pub fn fit_effort(effort: &Value, offered: &[&str]) -> Value {
         .and_then(index)
         .or_else(|| default_config()["reasoning_effort"].as_str().and_then(index))
         .unwrap_or(3);
-    let best = offered.iter().filter(|&&s| s != "none").min_by_key(|s| {
+    let best = offered.iter().filter(|&&s| s != "none" && s != PERSISTENT).min_by_key(|s| {
         let i = index(s).unwrap_or(3);
         (at.abs_diff(i), std::cmp::Reverse(i))
     });
-    json!(best.copied().unwrap_or(offered[0]))
+    match best {
+        Some(level) => json!(level),
+        None if offered.contains(&"none") => json!("none"),
+        None => effort.clone(),
+    }
 }
 
 pub fn catalog_updates(catalog: &Value) -> Object {
@@ -280,5 +327,30 @@ mod tests {
         assert!(BUNDLED["models"].as_object().unwrap().len() > 1000);
         assert!(!lookup("gpt-5").is_empty());
         assert!(efforts(None, "https://api.openai.com/v1", "gpt-5").is_some());
+    }
+
+    #[test]
+    fn persistent_follows_the_responses_deployment_and_connection() {
+        let mut cfg = json!({"provider":"openai-responses", "accounts":{"team-":"work"}});
+        let available =
+            |cfg: &Value| offered(&Object::new(), cfg.as_object().unwrap(), "team-gpt-6.3-astra").contains(&PERSISTENT);
+        assert!(available(&cfg));
+        for host in [
+            "bedrock-runtime.eu-west-1.amazonaws.com",
+            "aiplatform.googleapis.com",
+            "us-central1-aiplatform.googleapis.com",
+        ] {
+            cfg["api_base"] = json!(format!("https://{host}/v1"));
+            assert!(!available(&cfg), "{host}");
+        }
+    }
+
+    #[test]
+    fn persistent_is_never_chosen_to_fit_another_effort() {
+        assert_eq!(fit_effort(&json!("max"), &["low", "high", PERSISTENT]), "high");
+        assert_eq!(fit_effort(&json!(PERSISTENT), &["low", PERSISTENT]), PERSISTENT);
+        assert_eq!(fit_effort(&json!(PERSISTENT), DEFAULT_EFFORTS), "high");
+        assert_eq!(fit_effort(&json!(PERSISTENT), &[]), "high");
+        assert_eq!(fit_effort(&json!("low"), &[PERSISTENT]), "low");
     }
 }

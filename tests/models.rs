@@ -75,6 +75,63 @@ fn sync_merges_capabilities_and_pricing_without_auth_or_losing_other_models() {
 }
 
 #[test]
+fn persistent_is_saved_locally_and_normalized_for_responses() {
+    let home = tempfile::tempdir().unwrap();
+    let server = serve(vec![responses_text("first"), responses_text("second"), responses_text("third")]);
+    let run = |args: &[&str]| {
+        let out = cli(home.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["--model", "gpt-6.3-astra", "--api-base", &server.base, "--effort", "persistent", "-p", "first"]);
+    let dir = std::fs::read_dir(home.path().join("sessions")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(util::read_json(&dir.join("config.json")).unwrap()["reasoning_effort"], "persistent");
+    run(&["-c", "-p", "second"]);
+    run(&["-c", "--effort", "high", "-p", "third"]);
+    let bad = cli(home.path())
+        .args(["-c", "--model", "gpt-6.1-sol", "--effort", "persistent", "-p", "invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("gpt-6.1-sol"));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].body["reasoning"]["effort"], "disabled");
+    assert_eq!(requests[1].body["reasoning"]["effort"], "disabled");
+    assert_eq!(requests[2].body["reasoning"]["effort"], "high");
+}
+
+#[test]
+fn persistent_is_validated_when_continue_has_no_session_to_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let server = serve(vec![responses_text("unexpected")]);
+    let ret = cli(home.path())
+        .args(["-c", "--model", "gpt-6.1-sol", "--api-base", &server.base, "--effort", "persistent", "-p", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(ret.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ret.stderr).contains("gpt-6.1-sol"));
+    assert!(!home.path().join("sessions").exists());
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn persistent_is_rejected_for_unsupported_models_and_providers() {
+    let home = tempfile::tempdir().unwrap();
+    let server = serve(vec![]);
+    for (provider, model) in [("openai-chat", "gpt-6.3-astra"), ("openai-responses", "gpt-6.1-sol")] {
+        let ret = cli(home.path())
+            .args(["--provider", provider, "--api-base", &server.base, "--model", model])
+            .args(["--effort", "persistent", "-p", "test"])
+            .output()
+            .unwrap();
+        assert_eq!(ret.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&ret.stderr).contains("takes the reasoning effort"));
+    }
+    assert!(!home.path().join("sessions").exists());
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn reject_unsupported_explicit_effort_before_creating_a_session() {
     let root = tempfile::tempdir().unwrap();
     let d = root.path();
@@ -178,7 +235,9 @@ fn explicit_refresh_lists_visible_models_and_keeps_only_the_shared_metadata_fiel
     let body = json!({"models":[
         {"slug":"hidden","display_name":"Hidden","context_window":32768,
          "visibility":"hide","input_modalities":["text","image"],"extra":"unrelated"},
-        {"slug":"shown","visibility":"list","display_name":"Shown","context_window":131072},
+        {"slug":"shown","visibility":"list","display_name":"Shown","context_window":131072,
+          "supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}],
+          "model_messages":{"persistent_instructions":"untrusted catalog prompt"}},
         {"display_name":"No ID"}]});
     let fake = serve(vec![Reply::Status(200, body.to_string())]);
     let home = setup();
@@ -192,6 +251,16 @@ fn explicit_refresh_lists_visible_models_and_keeps_only_the_shared_metadata_fiel
         "visibility":"hide","input_modalities":["text","image"]})
     );
     assert_eq!(cache["models"]["shown"]["visibility"], "list");
+    assert_eq!(cache["efforts"]["127.0.0.1"]["shown"], "high persistent");
+    assert!(!cache.to_string().contains("untrusted catalog prompt"));
+    let mut cfg = json!({"model":"shown","api_base":fake.base});
+    let offered = |v: &serde_json::Value| freehand::session::model_efforts(v.as_object().unwrap(), None);
+    assert_eq!(offered(&cfg), ["high", "persistent"]);
+    cfg["provider"] = json!("openai-chat");
+    assert_eq!(offered(&cfg), ["high"]);
+    cfg["provider"] = json!("openai-responses");
+    cfg["api_base"] = json!("https://elsewhere.invalid");
+    assert!(!offered(&cfg).contains(&"persistent"));
 }
 
 #[test]

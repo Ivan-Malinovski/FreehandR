@@ -1029,6 +1029,45 @@ fn thinking_picker_persists_the_choice_and_undo_in_a_new_session_does_not_touch_
 }
 
 #[test]
+fn persistent_on_the_command_line_does_not_carry_over_to_slash_new() {
+    let fake = serve(vec![responses_text("ordinary")]);
+    let args = ["--model", "gpt-6.3-astra", "--effort", "persistent"];
+    let mut p = Pty::start_args(&fake.base, false, &args);
+    p.wait_for("Ask anything", 1);
+    let initial = freehand::util::read_json(&p.session_dir().join("config.json")).unwrap();
+    assert_eq!(initial["reasoning_effort"], "persistent");
+    p.send("/new\r");
+    p.wait_input("New session", "Ask anything");
+    p.send("check this\r");
+    p.wait_input("Worked for", "Ask anything");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests[0].body["model"], "gpt-6.3-astra");
+    assert_eq!(requests[0].body["reasoning"]["effort"], "high");
+    assert!(!requests[0].body["input"].to_string().contains("<persistent_mode>"));
+}
+
+#[test]
+fn persistent_effort_is_an_explicit_session_choice() {
+    let fake = serve(vec![responses_text("verified")]);
+    let mut p = Pty::start_args(&fake.base, false, &["--model", "gpt-6.3-astra"]);
+    p.wait_for("Ask anything", 1);
+    p.send("/effort persistent\r");
+    p.wait_for("Reasoning effort: persistent", 1);
+    let config = p.session_dir().join("config.json");
+    assert_eq!(freehand::util::read_json(&config).unwrap()["reasoning_effort"], "persistent");
+    let defaults = freehand::util::read_json(&p.freehand_home.join("config.json")).unwrap();
+    assert_ne!(defaults["reasoning_effort"], "persistent");
+    p.send("check this\r");
+    p.wait_input("Worked for", "Ask anything");
+    p.send("/effort high\r");
+    p.wait_for("Reasoning effort: high", 1);
+    assert_eq!(freehand::util::read_json(&config).unwrap()["reasoning_effort"], "high");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests[0].body["reasoning"]["effort"], "disabled");
+    assert!(requests[0].body["input"].to_string().contains("<persistent_mode>"));
+}
+
+#[test]
 fn effort_follows_the_service_and_an_older_session_cannot_rewrite_new_connection_defaults() {
     let fake = serve(vec![responses_text("done")]);
     let mut p = Pty::start(&fake.base);

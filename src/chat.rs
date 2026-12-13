@@ -94,13 +94,16 @@ fn validate_effort(cfg: &Map<String, Value>, level: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Set a session's reasoning effort, and the default of new sessions.
+/// Persistent can spend much longer on a task. Opt this session in without changing the connection default.
 pub fn set_effort(agent: &mut Agent, dir: &Path, level: &str) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
     validate_effort(&agent.cfg, level)?;
     agent.cfg.insert("reasoning_effort".into(), json!(level));
     save_config(agent, dir, &["reasoning_effort"]);
+    if level == crate::modelmetadata::PERSISTENT {
+        return Ok(());
+    }
     session::save_session_setting(&agent.cfg, "reasoning_effort", json!(level))
 }
 

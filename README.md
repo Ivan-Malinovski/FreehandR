@@ -111,6 +111,24 @@ fetching the list in the background at launch. At 85% context usage the terminal
 A turn lasting at least 30 seconds rings the bell. Set `"notify": "off"` in `config.json` to silence it or
 `"notify": "system"` for a macOS notification.
 
+### Persistent mode
+
+For a long-running task, choose **Persistent** under **Reasoning effort** or use `/effort persistent` in the
+terminal. Start a session from the command line with a compatible OpenAI Responses model.
+
+```sh
+freehand --model gpt-6.3-astra --effort persistent -p "Fix the failing tests and verify the full suite"
+```
+
+Persistent asks the model to follow work through to completion, check the results and stay with requested
+monitoring. Each user turn gets a 24-hour budget that renews on the first request after 12 hours. The model
+can finish earlier. FreehandR must stay open, and normal turn, cost and command limits still apply.
+Longer runs can incur more charges.
+
+The choice stays with this session. Use `/effort high` or choose another effort to turn it off. Passing
+`--effort` when resuming an existing session overrides its saved choice for that invocation only.
+Esc or Ctrl-C stops the current turn in the terminal. New input wakes a standalone `sleep N` wait.
+
 ### Windows and editors
 
 ```sh

@@ -248,7 +248,8 @@ pub(crate) fn query(
     .map_err(http_failure)?;
     let rows = service_rows(data, anthropic, refresh);
     if refresh {
-        let _ = session::remember_metadata(&rows);
+        let responses = (provider == providers::RESPONSES).then_some(base);
+        let _ = session::remember_metadata(&rows, responses);
     }
     Ok(rows
         .into_iter()
@@ -295,13 +296,8 @@ pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
         None => models_now(cfg)?,
     };
     let cache = session::models_cache();
-    let efforts: Map<_, _> = models
-        .iter()
-        .map(|m| {
-            let offered = crate::modelmetadata::efforts(cache.get("efforts"), setting(cfg, "api_base", ""), m);
-            (m.clone(), json!(offered.unwrap_or_else(|| crate::modelmetadata::DEFAULT_EFFORTS.to_vec())))
-        })
-        .collect();
+    let efforts: Map<_, _> =
+        models.iter().map(|m| (m.clone(), json!(session::efforts_with_cache(cfg, m, &cache)))).collect();
     Ok(json!({"models":models,"current":cfg.get("model"),"models_scope":scope(cfg),"efforts":efforts}))
 }
 

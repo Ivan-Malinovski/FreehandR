@@ -769,16 +769,23 @@ pub fn remember_models(models: &[(String, String, Option<i64>)]) -> std::io::Res
         .iter()
         .map(|(slug, name, window)| json!({"slug":slug, "display_name":name, "context_window":window}))
         .collect::<Vec<_>>();
-    remember_metadata(&rows)
+    remember_metadata(&rows, None)
 }
 
-/// Import only service metadata fields. Keep previously synced capabilities, pricing and effort choices.
-pub(crate) fn remember_metadata(models: &[Value]) -> std::io::Result<()> {
+/// Import only service metadata fields. An explicit effort list applies only at the host that supplied it.
+pub(crate) fn remember_metadata(models: &[Value], responses_base: Option<&str>) -> std::io::Result<()> {
     let _lock = settings_lock()?;
     let previous = models_cache();
     let mut known = previous.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut efforts = previous.get("efforts").and_then(Value::as_object).cloned().unwrap_or_default();
+    let host = responses_base.and_then(crate::modelmetadata::host);
     for row in models {
         let Some(slug) = row.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        if let (Some(host), Some(levels)) = (&host, crate::modelmetadata::codex_efforts(row)) {
+            if let Some(table) = efforts.entry(host).or_insert_with(|| json!({})).as_object_mut() {
+                table.insert(slug.into(), json!(levels));
+            }
+        }
         let mut entry = known.get(slug).and_then(Value::as_object).cloned().unwrap_or_default();
         for field in ["display_name", "context_window", "visibility", "input_modalities"] {
             if let Some(value) = row.get(field).filter(|v| !v.is_null()) {
@@ -790,8 +797,8 @@ pub(crate) fn remember_metadata(models: &[Value]) -> std::io::Result<()> {
     let mut cache = Map::new();
     cache.insert("fetched".into(), util::float(util::now()));
     cache.insert("models".into(), Value::Object(known));
-    if let Some(e) = previous.get("efforts").filter(|e| truthy(Some(e))) {
-        cache.insert("efforts".into(), e.clone());
+    if !efforts.is_empty() {
+        cache.insert("efforts".into(), Value::Object(efforts));
     }
     util::write_json(&auth::home().join("models.json"), &Value::Object(cache)).map(|_| ())
 }
@@ -834,11 +841,17 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
 }
 
 pub fn model_efforts(config: &Map<String, Value>, model: Option<&str>) -> Vec<&'static str> {
-    let cache = models_cache();
     let name = model.or_else(|| config.get("model").and_then(Value::as_str)).unwrap_or("");
-    let base = config.get("api_base").and_then(Value::as_str).unwrap_or("");
-    crate::modelmetadata::efforts(cache.get("efforts"), base, name)
-        .unwrap_or_else(|| crate::modelmetadata::DEFAULT_EFFORTS.to_vec())
+    efforts_with_cache(config, name, &models_cache())
+}
+
+pub(crate) fn efforts_with_cache(
+    config: &Map<String, Value>,
+    model: &str,
+    cache: &Map<String, Value>,
+) -> Vec<&'static str> {
+    let route = config.get("gateway").and_then(Value::as_object).map(|gw| gateway_route(model, gw));
+    crate::modelmetadata::offered(cache, route.as_ref().unwrap_or(config), model)
 }
 
 pub fn context_window(model: &str) -> Option<i64> {

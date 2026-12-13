@@ -157,6 +157,10 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
     let d = match d {
         Some(d) => d,
         None => {
+            if let Some(problem) = crate::cli::new_effort_problem(cwd, &overrides) {
+                eprintln!("{problem}");
+                return 2;
+            }
             if session::trust(cwd).is_none() && ask_trust(cwd).is_none() {
                 return 0;
             }
@@ -176,20 +180,15 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
             return 1;
         }
     };
-    app.overrides = overrides.clone();
     if resumed {
-        let bound: Vec<&str> =
-            ["provider", "api_base", "api_key_env"].into_iter().filter(|k| overrides.contains_key(*k)).collect();
-        if !bound.is_empty() {
-            // the transcript is in the session's provider format
-            let flags: Vec<String> = bound.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
-            eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
+        if let Some(problem) = crate::cli::resume_overrides(&mut app.agent.cfg, &overrides) {
+            eprintln!("{problem}");
+            return 2;
         }
-        for (k, v) in overrides {
-            if !bound.contains(&k.as_str()) {
-                app.agent.cfg.insert(k, v); // model and effort apply to it, without becoming defaults
-            }
-        }
+    }
+    app.overrides = overrides;
+    if app.overrides.get("reasoning_effort").is_some_and(|e| e == crate::modelmetadata::PERSISTENT) {
+        app.overrides.shift_remove("reasoning_effort");
     }
     app.run(args.first.clone())
 }

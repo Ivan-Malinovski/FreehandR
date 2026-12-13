@@ -74,8 +74,8 @@ pub struct Cli {
     /// model for this session
     #[arg(long)]
     pub model: Option<String>,
-    /// reasoning effort for this session (none: thinking off)
-    #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh", "max"])]
+    /// reasoning effort for this session (none turns thinking off, persistent follows long-running tasks)
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::modelmetadata::LEVELS.iter().copied()))]
     pub effort: Option<String>,
     /// the model API: OpenAI Responses (default), Anthropic, Chat Completions (--api-base) or GitHub Copilot
     #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
@@ -433,25 +433,54 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
-    if let Some(level) = args.effort.as_deref().filter(|_| !args.cont && args.resume.is_none()) {
-        let mut probe = overrides.clone();
-        probe.shift_remove("reasoning_effort");
-        let cfg = session::new_config(&cwd, false, &probe);
-        let offered = session::model_efforts(&cfg, None);
-        if !offered.contains(&level) {
-            let model = cfg.get("model").and_then(Value::as_str).unwrap_or_default();
-            if offered.is_empty() {
-                eprintln!("The reasoning effort of {model} cannot be set.");
-            } else {
-                eprintln!("{model} takes the reasoning effort {}.", offered.join(", "));
-            }
-            return 2;
-        }
-    }
     if let Some(task) = args.task.clone() {
         return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone());
     }
     crate::repl::run_interactive(&cwd, &args, overrides)
+}
+
+/// Check after session selection because --continue and --resume can also start a new session.
+pub(crate) fn new_effort_problem(cwd: &Path, overrides: &Map<String, Value>) -> Option<String> {
+    let level = overrides.get("reasoning_effort")?.as_str()?;
+    let cfg = session::new_config(cwd, false, overrides);
+    let offered = session::model_efforts(&cfg, None);
+    let model = cfg.get("model").and_then(Value::as_str).unwrap_or_default();
+    if offered.contains(&level) {
+        None
+    } else if offered.is_empty() {
+        Some(format!("The reasoning effort of {model} cannot be set."))
+    } else {
+        Some(format!("{model} takes the reasoning effort {}.", offered.join(", ")))
+    }
+}
+
+/// A resumed session keeps its transcript format. Model and effort flags apply only to this invocation.
+pub(crate) fn resume_overrides(cfg: &mut Map<String, Value>, overrides: &Map<String, Value>) -> Option<String> {
+    use crate::modelmetadata::{fit_effort, PERSISTENT};
+    let bound = ["provider", "api_base", "api_key_env"];
+    let flags: Vec<_> =
+        bound.iter().filter(|k| overrides.contains_key(**k)).map(|k| format!("--{}", k.replace('_', "-"))).collect();
+    if !flags.is_empty() {
+        eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
+    }
+    for (key, value) in overrides {
+        if !bound.contains(&key.as_str()) {
+            cfg.insert(key.clone(), value.clone());
+        }
+    }
+    if cfg.get("reasoning_effort").and_then(Value::as_str) == Some(PERSISTENT)
+        && (overrides.contains_key("model") || overrides.contains_key("reasoning_effort"))
+    {
+        let offered = session::model_efforts(cfg, None);
+        if !offered.contains(&PERSISTENT) {
+            if overrides.contains_key("reasoning_effort") {
+                let model = cfg.get("model").and_then(Value::as_str).unwrap_or_default();
+                return Some(format!("Persistent mode is unavailable for {model} on this connection."));
+            }
+            cfg.insert("reasoning_effort".into(), fit_effort(&json!(PERSISTENT), &offered));
+        }
+    }
+    None
 }
 
 /// Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the task is the
@@ -489,19 +518,12 @@ pub fn run_print(
         _ => {}
     }
     let (rc, summary) = match d {
-        Some(d) => {
-            let bound: Vec<&str> =
-                ["provider", "api_base", "api_key_env"].into_iter().filter(|k| overrides.contains_key(*k)).collect();
-            if !bound.is_empty() {
-                // a session keeps the API it was started with
-                let flags: Vec<String> = bound.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
-                eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
-            }
-            let kept: Map<String, Value> =
-                overrides.into_iter().filter(|(k, _)| !bound.contains(&k.as_str())).collect();
-            run_headless(&d, as_json, Some(task.trim()), &kept)
-        }
+        Some(d) => run_headless(&d, as_json, Some(task.trim()), &overrides),
         None => {
+            if let Some(problem) = new_effort_problem(cwd, &overrides) {
+                eprintln!("{problem}");
+                return 2;
+            }
             let trusted = session::trust(cwd) == Some(true);
             if !trusted
                 && (!session::project_files(cwd).is_empty()
@@ -601,8 +623,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if let Err(e) = agent.start() {
                 return (2, e);
             }
-            agent.cfg.extend(overrides.clone());
-            if let Some(problem) = session::credentials_problem(&agent.cfg) {
+            let error =
+                resume_overrides(&mut agent.cfg, overrides).or_else(|| session::credentials_problem(&agent.cfg));
+            if let Some(problem) = error {
                 if let Some(ev) = &events {
                     ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": problem,
                         "session": d.to_string_lossy()}));

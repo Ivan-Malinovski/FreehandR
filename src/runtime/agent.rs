@@ -19,6 +19,7 @@ use super::calltrace::{trace_dir, Trace};
 use super::compaction;
 use super::http::NetError;
 use super::images;
+use super::persistent;
 use super::pricing::{self, base_model, LONG_CONTEXT_ABOVE};
 use super::progress;
 use super::providers::{self, Call, CallError, Hooks, Provider, Request};
@@ -1999,6 +2000,9 @@ because waiting does not start a server"),
             }
         };
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
+        let wake_on_input = self.cfg.get("reasoning_effort").and_then(Value::as_str)
+            == Some(crate::modelmetadata::PERSISTENT)
+            && persistent::is_wait(&cmd);
         let mut killed = false;
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -2008,6 +2012,12 @@ because waiting does not start a server"),
                 kill();
                 let _ = child.wait();
                 return Err(TurnError::Cancelled); // the turn ends, the output is not shown to the model
+            }
+            if wake_on_input && !self.shared.inbox.lock().unwrap().is_empty() {
+                kill();
+                let status = child.wait()?;
+                writeln!(std::fs::OpenOptions::new().append(true).open(&outfile)?, "[woken by user input]")?;
+                break status;
             }
             if Instant::now() >= deadline {
                 killed = true;
@@ -2324,10 +2334,26 @@ because waiting does not start a server"),
         }
     }
 
+    /// Responses sends the whole history each time. Keep these developer messages in the traced request only,
+    /// so a new effort, a summary or a fork cannot inherit stale instructions or deadlines.
+    fn call_for_turn(&mut self, persistent: Option<&mut persistent::Turn>) -> Result<Value, CallFail> {
+        let Some(turn) = persistent else { return self.call_model() };
+        let len = self.items.len();
+        self.append_note(persistent::INSTRUCTIONS);
+        self.append_note(&turn.budget(chrono::Utc::now()));
+        let result = self.call_model();
+        self.items.truncate(len);
+        result
+    }
+
     /// Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
     /// replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
     /// condition is reached.
     pub fn run_turn(&mut self, interactive: bool) -> Result<(String, String), TurnError> {
+        let mut persistent = match persistent::Turn::start(&self.cfg) {
+            Ok(turn) => turn,
+            Err(message) => return Ok(("error".into(), message)),
+        };
         let start_turn = ival(&self.meta, "turn");
         let mut empty_replies = 0;
         let mut progress = if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2390,7 +2416,7 @@ because waiting does not start a server"),
             } else {
                 None
             };
-            let resp = match self.call_model() {
+            let resp = match self.call_for_turn(persistent.as_mut()) {
                 Ok(r) => r,
                 Err(CallFail::Cancelled) => return Err(TurnError::Cancelled),
                 Err(CallFail::NeedLogin(m)) => return Ok(("error".into(), m)),

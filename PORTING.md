@@ -29,6 +29,13 @@ To read a Python file without a checkout: `git show Upstream:src/freehand/runtim
 Both programs use the same files. A session that one program writes, the other can list, resume, export and
 trace. Both read the same sign-in and settings in `$FREEHAND_HOME` (default `~/.freehand`).
 
+Persistent effort is a FreehandR extension based on [Codex 0.177.3](https://github.com/openai/codex/tree/rust-v0.177.3/codex-rs).
+The session saves `reasoning_effort` as `persistent`. The Responses request uses `disabled`, following
+[Codex's effort mapping](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/protocol/src/openai_models/reasoning_effort.rs).
+[FreehandR's runtime](src/runtime/persistent.rs) supplies the guidance, UTC clock and renewable deadline in
+the request and trace. The saved prompt and editable transcript stay unchanged. Choose a standard effort
+before continuing a Persistent session in Python Freehand 0.1.5.
+
 The JSON files are byte-identical to Python's `json.dumps`. [src/pyjson.rs](src/pyjson.rs) does this:
 
 | File | Python call | Rust function |

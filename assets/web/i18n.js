@@ -259,7 +259,7 @@
     return null;
   };
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
-    "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
+    "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高", "Persistent": "持续" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",

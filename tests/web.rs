@@ -232,6 +232,29 @@ fn draft_revisions_merge_tabs_and_roll_back_a_bad_patch() {
 }
 
 #[test]
+fn persistent_effort_follows_the_web_sessions_model() {
+    let fake = serve(vec![responses_text("verified"), responses_text("done")]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", app.create());
+    let config = format!("{path}/config");
+    let effort = json!({"key":"reasoning_effort","value":"persistent"});
+    assert!(app.post(&config, effort.clone()).0 >= 400);
+    let model = app.ok(&config, json!({"key":"model","value":"gpt-6.3-astra"}));
+    assert!(model["state"]["efforts"].as_array().unwrap().contains(&json!("persistent")));
+    assert_eq!(app.ok(&config, effort)["state"]["reasoning_effort"], "persistent");
+    app.ok(&format!("{path}/message"), json!({"text":"check"}));
+    app.wait_idle(&path);
+    let other = app.ok(&config, json!({"key":"model","value":"offline"}));
+    assert_eq!(other["state"]["reasoning_effort"], "high");
+    app.ok(&format!("{path}/message"), json!({"text":"next"}));
+    app.wait_idle(&path);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests[0].body["reasoning"]["effort"], "disabled");
+    assert_eq!(requests[1].body["reasoning"]["effort"], "high");
+    assert!(!requests[1].body["input"].to_string().contains("<persistent_mode>"));
+}
+
+#[test]
 fn a_real_turn_is_shared_with_the_cli_and_can_be_exported_and_replayed() {
     let server = serve(vec![responses_call("id", "printf ready > item.txt; cat item.txt"), responses_text("done")]);
     let a = App::start(Some(&server));

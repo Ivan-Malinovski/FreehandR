@@ -25,7 +25,9 @@ fn session(fake: &Fake, mut config: Value, task: &str) -> (tempfile::TempDir, Pa
     config["api_base"] = json!(base);
     config["api_key_env"] = json!(KEY_ENV);
     config["workdir"] = json!(work.to_string_lossy());
-    config["reasoning_effort"] = json!("low");
+    if config.get("reasoning_effort").is_none() {
+        config["reasoning_effort"] = json!("low");
+    }
     std::fs::write(root.join("config.json"), config.to_string()).unwrap();
     std::fs::write(root.join("prompt.md"), "You are a test agent.\n").unwrap();
     std::fs::write(root.join("task.md"), task).unwrap();
@@ -97,6 +99,85 @@ fn responses_turn_runs_bash_and_writes_the_session_files() {
     for k in ["model_call", "tool_call", "tool_result", "assistant", "finish"] {
         assert!(kinds.contains(&k.to_string()), "journal has {k}: {kinds:?}");
     }
+}
+
+#[test]
+fn persistent_guidance_lasts_one_turn_without_accumulating_in_history() {
+    let fake = serve(vec![responses_call("a", "echo ok"), responses_text("done"), responses_text("ordinary")]);
+    let config = json!({"model":"gpt-6.3-astra", "reasoning_effort":"persistent"});
+    let (_tmp, root) = session(&fake, config, "verify");
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.meta["model_calls"], 2);
+    assert_eq!(a.cfg["reasoning_effort"], "persistent");
+    assert!(!json!(transcript(&root)).to_string().contains("<persistent_mode>"));
+    a.cfg.insert("reasoning_effort".into(), json!("medium"));
+    assert_eq!(a.submit("next", vec![], true).unwrap().1, "ordinary");
+    let requests = fake.requests.lock().unwrap();
+    let mut deadlines = vec![];
+    for req in &requests[..2] {
+        assert_eq!(req.body["instructions"], "You are a test agent.\n");
+        assert_eq!(req.body["reasoning"]["effort"], "disabled");
+        assert_eq!(req.body["tools"].as_array().unwrap().len(), 1);
+        let notes: Vec<_> = req.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "developer")
+            .filter_map(|m| m["content"][0]["text"].as_str())
+            .collect();
+        let all = notes.join("\n");
+        for tag in ["<persistent_mode>", "<developer_instructions>", "<current_time_reminder>"] {
+            assert_eq!(all.matches(tag).count(), 1, "{tag}");
+        }
+        let deadline = all.lines().find(|s| s.starts_with("The task deadline is ")).unwrap();
+        deadlines.push(deadline.to_owned());
+    }
+    assert_eq!(deadlines[0], deadlines[1]);
+    let ordinary = &requests[2].body;
+    assert_eq!(ordinary["reasoning"]["effort"], "medium");
+    assert!(!ordinary.to_string().contains("<persistent_mode>"));
+    assert!(!ordinary.to_string().contains("task deadline"));
+    assert!(!ordinary.to_string().contains("<current_time_reminder>"));
+    let trace = freehand::runtime::calltrace::Reader::new(a.trace.dir());
+    assert!(trace.mismatches().is_empty());
+    assert_eq!(trace.body(2).unwrap(), requests[1].body);
+}
+
+#[test]
+fn persistent_sleep_wakes_for_queued_input_without_interrupting_other_commands() {
+    let fake = serve(vec![
+        responses_call("a", "sleep 5"),
+        responses_call("b", "sleep 0.1 && echo completed"),
+        responses_text("done"),
+    ]);
+    let config = json!({"model":"gpt-6.3-astra", "reasoning_effort":"persistent"});
+    let (_tmp, root) = session(&fake, config, "monitor");
+    let mut a = agent(&root);
+    let shared = a.shared.clone();
+    a.observer = Some(Box::new(move |kind, _| {
+        if kind == "tool_start" {
+            shared.queue_message("update", vec![]);
+        }
+    }));
+    assert_eq!(a.run().unwrap(), 0);
+    let requests = fake.requests.lock().unwrap();
+    let outputs: Vec<_> =
+        requests[2].body["input"].as_array().unwrap().iter().filter_map(|item| item["output"].as_str()).collect();
+    assert!(outputs[0].contains("woken by user input"), "{outputs:?}");
+    assert!(outputs[1].starts_with("completed\n[exit 0, "), "{outputs:?}");
+    assert_eq!(said_by_the_person(&root), ["monitor", "update", "update"]);
+}
+
+#[test]
+fn persistent_still_obeys_the_turn_limit() {
+    let fake = serve(vec![responses_call("a", "echo ok")]);
+    let config = json!({"model":"gpt-6.3-astra", "reasoning_effort":"persistent", "max_turns":1});
+    let (_tmp, root) = session(&fake, config, "continue");
+    let mut a = agent(&root);
+    a.run().unwrap();
+    assert_eq!(a.meta["status"], "stopped_max_turns");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -584,6 +665,27 @@ fn the_fallback_needs_a_known_window_before_the_overflow() {
     a.cfg.remove("context_window");
     assert!(!a.compact_context(false).unwrap());
     assert_eq!(fake.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn persistent_budget_survives_overflow_without_guiding_the_summary() {
+    let too_long = Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
+    let fake = serve(vec![too_long, responses_text("checkpoint"), responses_text("finished")]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+    a.cfg.insert("model".into(), json!("gpt-6.3-astra"));
+    a.cfg.insert("reasoning_effort".into(), json!("persistent"));
+    assert_eq!(a.run_turn(true).unwrap().0, "replied");
+    let requests = fake.requests.lock().unwrap();
+    let summary = requests[1].body.to_string();
+    assert!(!summary.contains("<persistent_mode>"));
+    assert!(!summary.contains("task deadline"));
+    let deadline = |index: usize| {
+        let input = requests[index].body["input"].as_array().unwrap();
+        let budget = input.last().unwrap()["content"][0]["text"].as_str().unwrap();
+        budget.lines().find(|s| s.starts_with("The task deadline is ")).unwrap().to_owned()
+    };
+    assert_eq!(deadline(0), deadline(2));
+    assert!(first_text(&a).starts_with(SUMMARIZED));
 }
 
 #[test]

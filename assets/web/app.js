@@ -395,13 +395,15 @@ const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
 const effortName = (effort, offered) => (effort === "none" ? "Off"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
   : ({ xhigh: "Extra high" })[effort] || cap(effort));
-// The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
-// and thinking is never turned off in place of a level.
+// Match modelmetadata::fit_effort. Persistent is an explicit mode and never a substitute for another level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
+  if (offered?.includes(effort)) return effort;
+  if (effort === "persistent") effort = "high";
+  if (!offered?.length) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  const choices = offered.filter((e) => e !== "none" && e !== "persistent");
+  if (!choices.length) return offered.includes("none") ? "none" : effort;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
   return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));

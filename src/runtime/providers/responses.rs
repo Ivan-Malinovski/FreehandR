@@ -57,7 +57,12 @@ pub fn uuid_form(hex: &str) -> String {
 impl Responses {
     pub fn body(&self, req: &Request, plan: bool) -> Map<String, Value> {
         let cfg = req.cfg;
-        let effort = cfg.get("reasoning_effort").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!("medium"));
+        // Codex keeps "persistent" as the local selection. Responses names that effort "disabled".
+        let effort = match cfg.get("reasoning_effort") {
+            Some(v) if v == crate::modelmetadata::PERSISTENT => json!("disabled"),
+            Some(v) if truthy(Some(v)) => v.clone(),
+            _ => json!("medium"),
+        };
         let mut body = Map::new();
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
         body.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));

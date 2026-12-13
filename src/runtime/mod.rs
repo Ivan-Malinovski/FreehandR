@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod copilot;
 pub mod http;
 pub mod images;
+mod persistent;
 pub mod pricing;
 pub mod progress;
 pub mod providers;
