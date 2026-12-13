@@ -1,0 +1,9 @@
+{
+  "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "logical_cpus": 2,
+  "kernel": "6.6.159+",
+  "python": "3.13.18",
+  "glibc": "2.39",
+  "trials": 30,
+  "warmups": 4
+}

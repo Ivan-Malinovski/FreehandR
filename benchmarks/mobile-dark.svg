@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="670" viewBox="0 0 460 670"
+  role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif" fill="#faf8f5">
+<title>Median CLI time and peak resident memory, FreehandR vs Microsoft FreeHand</title>
+<defs>
+<linearGradient id="copper"><stop stop-color="#f15c39"/><stop offset="1" stop-color="#ff9f46"/></linearGradient>
+<radialGradient id="glow" cx="0" cy="0" r="1"><stop stop-color="#ff7831" stop-opacity=".13"/>
+<stop offset="1" stop-color="#ff7831" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="1" y="1" width="458" height="668" rx="20" fill="#15151a" stroke="#35353f"/>
+<rect x="2" y="2" width="230" height="180" rx="20" fill="url(#glow)"/>
+<path transform="translate(22 29) scale(.21)" fill="url(#copper)" d="M10.1 167.37 Q6.14 168.52 2.52 166.53 Q-1.11 164.53 -2.25 160.57 Q-3.4 156.6 -1.41 152.98 Q0.58 149.36 4.55 148.21 Q27.17 141.6 51.02 123.24 Q51.86 108.67 52.62 91.19 Q52.71 89.07 52.76 88 Q52.8 87 52.89 84.98 Q53.8 64.24 54.43 53.86 Q54.49 52.81 54.61 50.67 Q55.63 32.59 58.04 24 Q62.71 7.45 74.16 -1.48 Q84.48 -9.52 97.4 -9.08 Q110.56 -8.63 119.97 0.43 Q127.37 7.55 130.91 19 Q138.19 42.51 123.19 71.27 Q110.88 94.89 88.05 117.33 Q87.46 128.81 86.94 136.69 Q86.62 141.51 86.27 146.1 Q93.83 143.09 102.1 140.37 Q133.49 130.04 171.48 124.77 Q175.58 124.21 178.87 126.7 Q182.16 129.2 182.73 133.29 Q183.29 137.39 180.8 140.68 Q178.3 143.97 174.21 144.54 Q144.04 148.72 118.23 156.28 Q99.44 161.79 84.2 168.71 Q82.51 184.18 80.33 196.03 Q76.99 214.26 73.02 224.02 Q68.2 235.91 59.6 242.9 Q49.24 251.32 36.79 250.6 Q27.75 250.07 21.33 244.74 Q11.56 236.63 12.05 221.59 Q12.44 209.95 18.46 198.04 Q25.15 184.78 38.94 173.15 Q43.08 169.65 47.76 166.36 Q48.57 158.57 49.33 148.76 Q29.33 161.75 10.1 167.37 Z M89.5 86.3 Q107.69 64.26 112.34 44.43 Q113.85 37.96 113.41 32.6 Q112.9 26.41 110.34 20.92 Q108.94 17.93 107.1 15.92 Q102.83 11.23 99.52 14.06 Q95.52 17.49 92.97 29.67 Q91.97 34.45 91.46 44.39 Q91.42 45.25 91.39 45.68 L91 53.41 L90.56 62.36 Q90.21 69.82 89.57 84.76 Q89.54 85.53 89.5 86.3 Z M43.57 196.34 Q37.07 203.82 34.19 211.89 Q32.41 216.87 32.06 220.98 Q31.51 227.48 33.3 228.44 Q33.49 228.32 33.79 228.02 Q34.99 226.8 36.35 223.94 Q38.2 220.02 39.73 214.44 Q41.5 207.98 43.57 196.34 Z"/>
+<text x="73" y="49" fill="#faf8f5" font-size="26" font-weight="700" text-anchor="start" style="font-variant-numeric:tabular-nums">CLI performance</text>
+<text x="73" y="78" fill="#bbb9c5" font-size="17" font-weight="500" text-anchor="start" style="font-variant-numeric:tabular-nums">30 runs per CLI · Lower is better</text>
+<rect x="22" y="111" width="20.000" height="13" rx="3" fill="url(#copper)"/>
+<text x="51" y="124" fill="#faf8f5" font-size="17" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">FreehandR · Rust</text>
+<rect x="231" y="111" width="20.000" height="13" rx="3" fill="#9baac6"/>
+<text x="260" y="124" fill="#faf8f5" font-size="17" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">FreeHand · Python</text>
+<text x="22" y="188" fill="#bbb9c5" font-size="17" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">Time (ms)</text>
+<text x="244" y="188" fill="#bbb9c5" font-size="17" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">Peak RSS (MiB)</text>
+<path d="M22 148H438" stroke="#35353f"/>
+<path d="M22 203H438" stroke="#35353f"/>
+<path d="M22 315H438" stroke="#35353f"/>
+<path d="M22 427H438" stroke="#35353f"/>
+<path d="M22 539H438" stroke="#35353f"/>
+<text x="22" y="231" fill="#faf8f5" font-size="19" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">Print version</text>
+<rect x="22" y="247" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="247" width="0.489" height="13" rx="3" fill="url(#copper)"/>
+<text x="214" y="260" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">2.48</text>
+<rect x="244" y="247" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="247" width="13.865" height="13" rx="3" fill="url(#copper)"/>
+<text x="436" y="260" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">5.88</text>
+<rect x="22" y="274" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="274" width="25.646" height="13" rx="3" fill="#9baac6"/>
+<text x="214" y="287" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">130.41</text>
+<rect x="244" y="274" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="274" width="52.215" height="13" rx="3" fill="#9baac6"/>
+<text x="436" y="287" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">22.12</text>
+<text x="22" y="343" fill="#faf8f5" font-size="19" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">New session</text>
+<rect x="22" y="359" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="359" width="7.224" height="13" rx="3" fill="url(#copper)"/>
+<text x="214" y="372" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">36.73</text>
+<rect x="244" y="359" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="359" width="54.621" height="13" rx="3" fill="url(#copper)"/>
+<text x="436" y="372" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">23.14</text>
+<rect x="22" y="386" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="386" width="102.715" height="13" rx="3" fill="#9baac6"/>
+<text x="214" y="399" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">522.28</text>
+<rect x="244" y="386" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="386" width="108.094" height="13" rx="3" fill="#9baac6"/>
+<text x="436" y="399" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">45.80</text>
+<text x="22" y="455" fill="#faf8f5" font-size="19" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">Resume + Bash</text>
+<rect x="22" y="471" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="471" width="8.927" height="13" rx="3" fill="url(#copper)"/>
+<text x="214" y="484" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">45.39</text>
+<rect x="244" y="471" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="471" width="30.477" height="13" rx="3" fill="url(#copper)"/>
+<text x="436" y="484" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">12.91</text>
+<rect x="22" y="498" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="498" width="103.947" height="13" rx="3" fill="#9baac6"/>
+<text x="214" y="511" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">528.55</text>
+<rect x="244" y="498" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="498" width="103.296" height="13" rx="3" fill="#9baac6"/>
+<text x="436" y="511" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">43.77</text>
+<text x="22" y="567" fill="#faf8f5" font-size="19" font-weight="600" text-anchor="start" style="font-variant-numeric:tabular-nums">Markdown export</text>
+<rect x="22" y="583" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="583" width="0.592" height="13" rx="3" fill="url(#copper)"/>
+<text x="214" y="596" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">3.01</text>
+<rect x="244" y="583" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="583" width="18.880" height="13" rx="3" fill="url(#copper)"/>
+<text x="436" y="596" fill="#ff9c60" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">8.00</text>
+<rect x="22" y="610" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="22" y="610" width="25.735" height="13" rx="3" fill="#9baac6"/>
+<text x="214" y="623" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">130.86</text>
+<rect x="244" y="610" width="118.000" height="13" rx="3" fill="#35353f"/>
+<rect x="244" y="610" width="53.386" height="13" rx="3" fill="#9baac6"/>
+<text x="436" y="623" fill="#faf8f5" font-size="18" font-weight="600" text-anchor="end" style="font-variant-numeric:tabular-nums">22.62</text>
+</svg>

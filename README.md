@@ -35,7 +35,7 @@ FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-R
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
 `bash` tool and the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
 share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.md) track the exact upstream
-commit and the remaining differences.
+commit and the remaining differences. [Compare CLI benchmarks](#cli-benchmarks).
 
 > **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
 > By default, the model's `bash` commands inherit environment variables that may contain credentials.
@@ -287,6 +287,39 @@ copies private. Sessions and traces can include prompts, local files and command
 | `trace/<id>/` | every request as sent, for `freehand trace` |
 | `auth.json` | the sign-in and saved API keys (mode 0600) |
 | `config.json` | your settings |
+
+## CLI benchmarks
+
+FreehandR finished a new session with one scripted reply in **37 ms**, compared with **522 ms** for
+Microsoft FreeHand. Median peak resident memory for that command was **23.1 MiB** and **45.8 MiB**, respectively.
+
+<picture>
+  <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="benchmarks/mobile-dark.svg">
+  <source media="(max-width: 700px)" srcset="benchmarks/mobile-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/desktop-dark.svg">
+  <img src="benchmarks/desktop-light.svg" width="960"
+       alt="Median time and peak memory for four CLI commands. FreehandR used less of both in all four. Values below.">
+</picture>
+
+**This measures CLI overhead, not model speed.** A local server returned the same scripted replies to
+both CLIs. Real requests also include network and inference time.
+
+<details>
+<summary>Exact results · FreehandR 0.1.5-r1 vs Microsoft FreeHand 0.1.5</summary>
+
+Each cell shows the median time from process start to exit and the median peak resident memory (RSS).
+
+| Command | FreehandR (Rust) | FreeHand (Python) |
+| --- | ---: | ---: |
+| Print the version | 2.48 ms · 5.88 MiB | 130.41 ms · 22.12 MiB |
+| Start a session and get one reply | 36.73 ms · 23.14 MiB | 522.28 ms · 45.80 MiB |
+| Resume, run `cat value.txt` and get a reply | 45.39 ms · 12.91 MiB | 528.55 ms · 43.77 MiB |
+| Export the two-turn session to Markdown | 3.01 ms · 8.00 MiB | 130.86 ms · 22.62 MiB |
+
+</details>
+
+We ran 30 pairs on one Google Colab CPU VM (2 vCPUs, Intel Xeon, Python 3.13.18), alternating which CLI ran first.
+[Method, p95 times and reproduction steps](benchmarks/README.md) · [Raw samples](benchmarks/samples.csv)
 
 ## Development
 
