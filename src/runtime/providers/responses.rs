@@ -9,6 +9,8 @@ use crate::pyjson;
 use crate::util::truthy;
 use serde_json::{json, Map, Value};
 
+mod pxpipe;
+
 pub struct Responses;
 
 /// Output items go back without their IDs: with store=false nothing refers to them, and an upstream that pools
@@ -165,8 +167,13 @@ pub(crate) fn send_ws(
     hooks: &mut dyn Hooks,
     shared: &crate::runtime::agent::Shared,
 ) -> Result<Result<Value, CallError>, String> {
-    let (body, url, headers) = prepare(req, token, kind);
-    crate::runtime::wsclient::exchange(&url, headers, body, hooks, shared)
+    let (mut body, url, headers) = prepare(req, token, kind);
+    let ticket = pxpipe::apply(&mut body, &url, kind);
+    let reply = crate::runtime::wsclient::exchange(&url, headers, body, hooks, shared);
+    if let Ok(Ok(response)) = &reply {
+        pxpipe::completed(ticket, response);
+    }
+    reply
 }
 
 impl Provider for Responses {
@@ -312,7 +319,8 @@ impl Provider for Responses {
         kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
-        let (body, url, headers) = prepare(req, token, kind);
+        let (mut body, url, headers) = prepare(req, token, kind);
+        let ticket = pxpipe::apply(&mut body, &url, kind);
         hooks.sending(&body, "input", &[]);
         let out = match post(hooks, &url, &headers, &body)? {
             Answer::Stream(mut s) => {
@@ -323,10 +331,12 @@ impl Provider for Responses {
             Answer::Json(v) => v,
         };
         // read_stream returns only a completed or incomplete response; a JSON answer must be one too.
-        check_json_reply(out, |d| {
+        let response = check_json_reply(out, |d| {
             matches!(d.get("status").and_then(Value::as_str), Some("completed") | Some("incomplete"))
                 && d.get("output").map(Value::is_array).unwrap_or(true)
-        })
+        })?;
+        pxpipe::completed(ticket, &response);
+        Ok(response)
     }
 }
 
