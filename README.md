@@ -7,6 +7,9 @@ share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.
 commit and the remaining differences.
 
 > **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
+> By default, the model's `bash` commands inherit environment variables that may contain credentials.
+> Set `"shell_environment_policy": {"inherit": "core"}` in `config.json` to limit what they inherit.
+> This does not restrict access to files or the network.
 > Use a container or a VM for projects you do not trust. Only enable hooks, skills and MCP servers you trust.
 
 ## Install a release

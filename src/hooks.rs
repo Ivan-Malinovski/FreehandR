@@ -70,10 +70,8 @@ fn execute(spec: Spec, body: &[u8], cwd: &Path, blocking: bool) -> io::Result<Op
             break status;
         }
         if Instant::now() >= limit {
-            // SAFETY: only the group created for this invocation is signalled. The leader has not been reaped.
-            unsafe {
-                libc::killpg(child.id() as i32, libc::SIGKILL);
-            }
+            // Only the group created for this invocation is signalled. The leader has not been reaped.
+            crate::platform::signal_group(&child, rustix::process::Signal::KILL);
             let _ = child.wait();
             return Ok(Some(format!("hook timed out after {}s", spec.timeout)));
         }

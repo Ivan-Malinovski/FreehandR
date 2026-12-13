@@ -132,10 +132,8 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
-        // SAFETY: only the test child receives the interrupt and it has not been reaped.
-        unsafe {
-            libc::kill(self.proc.id() as i32, libc::SIGINT);
-        }
+        use rustix::process::{kill_process, Pid, Signal};
+        let _ = kill_process(Pid::from_child(&self.proc), Signal::INT);
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             if let Ok(Some(exit)) = self.proc.try_wait() {

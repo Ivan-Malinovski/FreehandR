@@ -3,7 +3,6 @@
 use crate::{pyjson, util};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
@@ -78,11 +77,7 @@ impl Process {
         let tail = Arc::new(Mutex::new(String::new()));
         let (tx, inbox) = mpsc::sync_channel(32);
         let p = Self { child, own_group, stdin: Some(stdin), inbox, tail: tail.clone(), broken: false };
-        let fd = p.stdin.as_ref().unwrap().as_raw_fd();
-        // SAFETY: fd belongs to this child's input pipe and stays open here.
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        crate::platform::nonblocking(p.stdin.as_ref().unwrap()).map_err(|e| e.to_string())?;
         if let (Some(err), Some(secrets)) = (err, secrets) {
             std::thread::spawn(move || drain_errors(err, tail, secrets));
         }
@@ -171,11 +166,9 @@ impl Drop for Process {
         let stop = Instant::now() + Duration::from_millis(100);
         while let Ok(None) = self.child.try_wait() {
             if Instant::now() >= stop {
-                // SAFETY: only signal the process group this transport created, while its leader is unreaped.
+                // Only signal the process group this transport created, while its leader is unreaped.
                 if self.own_group {
-                    unsafe {
-                        libc::killpg(self.child.id() as i32, libc::SIGKILL);
-                    }
+                    crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
                 } else {
                     let _ = self.child.kill();
                 }

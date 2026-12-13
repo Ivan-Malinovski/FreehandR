@@ -15,7 +15,7 @@ use crate::rich::{self, seg, under, Line, Seg};
 use crate::runtime::agent::Agent;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -225,11 +225,6 @@ impl<W: Write + Send> JsonEvents<W> {
             _ => {}
         }
     }
-}
-
-pub fn is_tty(fd: i32) -> bool {
-    // SAFETY: isatty only reads the descriptor's state.
-    unsafe { libc::isatty(fd) == 1 }
 }
 
 // The thread: a turn hangs off one vertical line; each step is a branch, the turn's receipt closes it.
@@ -676,7 +671,7 @@ impl Renderer {
     /// The headless renderer, on stderr: on a terminal it also draws the activity line, in the colours of the theme
     /// *theme* (a setting: "dark", "light" or "auto").
     pub fn stderr(theme: Option<&str>) -> Self {
-        let tty = is_tty(2);
+        let tty = std::io::stderr().is_terminal();
         let mut r = Renderer::new(Box::new(std::io::stderr()), tty);
         let env = |k: &str| std::env::var(k).ok();
         crate::theme::select(theme.unwrap_or("auto"));
@@ -695,7 +690,7 @@ impl Renderer {
     }
 
     pub fn stdout() -> Self {
-        Renderer::new(Box::new(std::io::stdout()), is_tty(1))
+        Renderer::new(Box::new(std::io::stdout()), std::io::stdout().is_terminal())
     }
 
     fn paint(&self, code: &str, text: &str) -> String {

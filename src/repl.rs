@@ -1275,8 +1275,7 @@ impl Live {
                     continue;
                 }
                 tui::Key::Suspend => {
-                    // SAFETY: suspend only this process, with the normal screen and terminal restored for the shell.
-                    tui::suspended(|| unsafe { libc::raise(libc::SIGTSTP) });
+                    let _ = tui::suspended(|| nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP));
                     continue;
                 }
                 _ => {}

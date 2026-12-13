@@ -10,7 +10,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -28,8 +27,7 @@ fn socket_path(name: &str, spec: &Value) -> Result<PathBuf> {
     if path.as_os_str().len() <= 96 {
         return Ok(path);
     }
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     let file = format!("fh-mcp-{uid}-{signature}.sock");
     // Match tempfile.gettempdir(). With TMPDIR unset, macOS's std::env::temp_dir() picks a
     // per-user directory while Python uses /tmp. Both clients have to reach the very same socket.
@@ -55,8 +53,7 @@ fn io(e: std::io::Error) -> String {
 
 fn ident(path: &Path) -> Option<(u64, u64)> {
     let m = path.symlink_metadata().ok()?;
-    // SAFETY: getuid has no preconditions.
-    (m.file_type().is_socket() && m.uid() == unsafe { libc::getuid() }).then_some((m.dev(), m.ino()))
+    (m.file_type().is_socket() && m.uid() == rustix::process::getuid().as_raw()).then_some((m.dev(), m.ino()))
 }
 
 struct Bound(PathBuf, Option<(u64, u64)>);
@@ -132,10 +129,7 @@ impl Proxy {
         }
         let mut cmd = Command::new(std::env::current_exe().map_err(io)?);
         cmd.args(["mcp", "_daemon", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: setsid is async-signal-safe. No Rust locks or allocation in the forked child.
-        unsafe {
-            cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
-        }
+        crate::platform::new_session(&mut cmd);
         let mut daemon = cmd.spawn().map_err(io)?;
         let end = Instant::now() + t.min(Duration::from_secs(15));
         while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
@@ -188,12 +182,9 @@ fn dispatch(client: &mut Client, request: &Value) -> Result<Value> {
 pub(super) fn serve(name: &str, spec: &Value, idle: Duration) -> Result<()> {
     let path = socket_path(name, spec)?;
     // Only this dedicated, still single-threaded process changes the mask.
-    // SAFETY: umask takes a plain integer mode.
-    let mask = unsafe { libc::umask(0o177) };
+    let mask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
     let result = UnixListener::bind(&path);
-    unsafe {
-        libc::umask(mask);
-    }
+    rustix::process::umask(mask);
     let server = result.map_err(io)?;
     let bound = Bound(path.clone(), ident(&path));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(io)?;

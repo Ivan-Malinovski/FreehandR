@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 /// A session directory with the given config (api_base, key variable and workdir filled in).
 fn session(fake: &Fake, mut config: Value, task: &str) -> (tempfile::TempDir, PathBuf) {
-    setup();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("session");
     let work = tmp.path().join("work");
@@ -55,6 +54,7 @@ fn journal_kinds(root: &Path) -> Vec<String> {
 
 #[test]
 fn responses_turn_runs_bash_and_writes_the_session_files() {
+    test_home!();
     let fake = serve(vec![responses_call("call_1", "echo hi"), responses_text("All done.")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "say hi");
     let mut a = agent(&root);
@@ -103,6 +103,7 @@ fn responses_turn_runs_bash_and_writes_the_session_files() {
 
 #[test]
 fn persistent_guidance_lasts_one_turn_without_accumulating_in_history() {
+    test_home!();
     let fake = serve(vec![responses_call("a", "echo ok"), responses_text("done"), responses_text("ordinary")]);
     let config = json!({"model":"gpt-6.3-astra", "reasoning_effort":"persistent"});
     let (_tmp, root) = session(&fake, config, "verify");
@@ -146,6 +147,7 @@ fn persistent_guidance_lasts_one_turn_without_accumulating_in_history() {
 
 #[test]
 fn persistent_sleep_wakes_for_queued_input_without_interrupting_other_commands() {
+    test_home!();
     let fake = serve(vec![
         responses_call("a", "sleep 5"),
         responses_call("b", "sleep 0.1 && echo completed"),
@@ -171,6 +173,7 @@ fn persistent_sleep_wakes_for_queued_input_without_interrupting_other_commands()
 
 #[test]
 fn persistent_still_obeys_the_turn_limit() {
+    test_home!();
     let fake = serve(vec![responses_call("a", "echo ok")]);
     let config = json!({"model":"gpt-6.3-astra", "reasoning_effort":"persistent", "max_turns":1});
     let (_tmp, root) = session(&fake, config, "continue");
@@ -182,6 +185,7 @@ fn persistent_still_obeys_the_turn_limit() {
 
 #[test]
 fn a_server_error_is_retried() {
+    test_home!();
     let fake = serve(vec![Reply::Status(500, r#"{"error": {"message": "boom"}}"#.into()), responses_text("ok")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
     let mut a = agent(&root);
@@ -193,6 +197,7 @@ fn a_server_error_is_retried() {
 
 #[test]
 fn a_rejected_key_ends_the_run_with_a_readable_error() {
+    test_home!();
     let fake = serve(vec![Reply::Status(
         401,
         r#"{"error": {"message": "Incorrect API key", "code": "invalid_api_key"}}"#.into(),
@@ -207,6 +212,7 @@ fn a_rejected_key_ends_the_run_with_a_readable_error() {
 
 #[test]
 fn an_edited_transcript_is_adopted_before_the_next_call() {
+    test_home!();
     let fake = serve(vec![responses_text("first"), responses_text("second")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol", "max_turns": null}), "unused");
     let mut a = agent(&root);
@@ -230,6 +236,7 @@ fn an_edited_transcript_is_adopted_before_the_next_call() {
 
 #[test]
 fn a_resumed_session_gives_unanswered_calls_a_result() {
+    test_home!();
     let fake = serve(vec![]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
     std::fs::create_dir_all(root.join(".state")).unwrap();
@@ -247,6 +254,7 @@ fn a_resumed_session_gives_unanswered_calls_a_result() {
 
 #[test]
 fn cancelling_kills_the_running_command() {
+    test_home!();
     let fake = serve(vec![responses_call("call_1", "sleep 30")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
     let mut a = agent(&root);
@@ -266,6 +274,7 @@ fn cancelling_kills_the_running_command() {
 
 #[test]
 fn anthropic_messages_stream_with_a_tool_call() {
+    test_home!();
     let tool = sse(&[
         json!({"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant",
             "model": "claude-opus-5-5",
@@ -325,6 +334,7 @@ fn anthropic_messages_stream_with_a_tool_call() {
 
 #[test]
 fn chat_completions_stream_with_a_tool_call() {
+    test_home!();
     let chunk = |delta: Value, finish: Value| {
         json!({"model": "m", "choices": [{"index": 0, "delta": delta,
         "finish_reason": finish}]})
@@ -431,7 +441,7 @@ fn the_command_line_refuses_to_start_without_credentials() {
 #[cfg(feature = "gui")]
 #[test]
 fn the_window_stops_before_opening_when_the_session_to_resume_is_unknown() {
-    let home = setup();
+    let home = test_home!();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
         .args(["--resume", "no-such-session", "app"])
         .env("FREEHAND_HOME", home)
@@ -512,6 +522,7 @@ fn result_ids(m: &Value) -> Vec<String> {
 
 #[test]
 fn anthropic_parallel_tool_results_go_out_in_one_message() {
+    test_home!();
     // Upstream #298: one user message per result is fine for Anthropic, which joins them; a compatible endpoint
     // (DeepSeek) answers 400 to every later request of the session.
     let fake = serve(vec![
@@ -536,6 +547,7 @@ fn anthropic_parallel_tool_results_go_out_in_one_message() {
 
 #[test]
 fn anthropic_result_added_after_a_crash_joins_the_ones_already_there() {
+    test_home!();
     // The process stopped between two parallel calls: the repaired result must not sit in a message of its own.
     let fake = serve(vec![anthropic_reply(&[json!({"type": "text", "text": "resumed"})], "end_turn")]);
     let config = json!({"model": "deepseek-v4-pro", "provider": "anthropic", "api_base": fake.base,
@@ -576,6 +588,7 @@ fn session_with_history(fake: &Fake) -> (tempfile::TempDir, PathBuf, String, Str
 
 #[test]
 fn a_second_process_leaves_a_busy_session_untouched() {
+    test_home!();
     // Upstream #287: the crash handler wrote the empty state of a process that never loaded the session.
     let fake = serve(vec![]);
     let (_tmp, root, transcript, meta) = session_with_history(&fake);
@@ -590,6 +603,7 @@ fn a_second_process_leaves_a_busy_session_untouched() {
 
 #[test]
 fn a_start_on_malformed_metadata_keeps_the_transcript() {
+    test_home!();
     let fake = serve(vec![]);
     let (_tmp, root, transcript, _) = session_with_history(&fake);
     std::fs::write(root.join(".state/meta.json"), "{not json").unwrap();
@@ -602,6 +616,7 @@ fn a_start_on_malformed_metadata_keeps_the_transcript() {
 
 #[test]
 fn model_list_and_sign_in_requests_send_the_user_agent() {
+    test_home!();
     // Upstream #364: gateways such as Cloudflare refuse a request without a User-Agent of its own (HTTP 403, 1010).
     use freehand::runtime::http;
     let body = r#"{"data": [{"id": "m1"}]}"#.to_string();
@@ -638,6 +653,7 @@ const SUMMARIZED: &str = "The conversation history before this point was compact
 
 #[test]
 fn with_summaries_off_a_fallback_waits_for_the_window_edge() {
+    test_home!();
     let fake = serve(vec![responses_text("checkpoint")]);
     // a start point chosen for opted-in compaction does not apply to the fallback
     let opts = json!({"enabled": false, "threshold_tokens": 1000, "reserve_tokens": 1000, "keep_recent_tokens": 1500});
@@ -660,6 +676,7 @@ fn with_summaries_off_a_fallback_waits_for_the_window_edge() {
 
 #[test]
 fn the_fallback_needs_a_known_window_before_the_overflow() {
+    test_home!();
     let fake = serve(vec![]);
     let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "threshold_tokens": 1000}));
     a.cfg.remove("context_window");
@@ -669,6 +686,7 @@ fn the_fallback_needs_a_known_window_before_the_overflow() {
 
 #[test]
 fn persistent_budget_survives_overflow_without_guiding_the_summary() {
+    test_home!();
     let too_long = Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
     let fake = serve(vec![too_long, responses_text("checkpoint"), responses_text("finished")]);
     let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
@@ -690,6 +708,7 @@ fn persistent_budget_survives_overflow_without_guiding_the_summary() {
 
 #[test]
 fn the_fallback_summarizes_once_on_overflow_then_retries() {
+    test_home!();
     let too_long = || Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
     let fake = serve(vec![too_long(), responses_text("checkpoint"), responses_text("finished")]);
     let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
@@ -722,6 +741,7 @@ fn chat_text(text: &str) -> Reply {
 
 #[test]
 fn a_422_naming_a_message_restores_the_last_accepted_transcript() {
+    test_home!();
     // Python's test_422_missing_tool_call_id_restores_last_accepted_transcript (upstream 7011bcc). Here the edit is
     // written between turns, as in an_edited_transcript_is_adopted_before_the_next_call.
     let rejection = "Failed to deserialize the JSON body into the target type: messages[121]: missing field \
@@ -750,6 +770,7 @@ fn a_422_naming_a_message_restores_the_last_accepted_transcript() {
 
 #[test]
 fn a_schema_error_naming_image_url_is_not_an_image_rejection() {
+    test_home!();
     // Python's test of the same name (upstream 7011bcc).
     let message = "Failed to deserialize the JSON body into the target type: messages[1]: unknown variant \
         `input_text`, expected one of `text`, `image_url`, `file`";
@@ -771,6 +792,7 @@ fn a_schema_error_naming_image_url_is_not_an_image_rejection() {
 
 #[test]
 fn a_rejected_image_is_removed_before_retrying() {
+    test_home!();
     let invalid = json!({"error": {"message": "Invalid image: cannot be decoded"}}).to_string();
     let fake = serve(vec![Reply::Status(400, invalid), chat_text("went on")]);
     let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
@@ -858,6 +880,7 @@ fn responses_head() -> String {
 
 #[test]
 fn keepalives_only_anthropic_ping() {
+    test_home!();
     let config = json!({"model": "claude-opus-5-5", "provider": "anthropic"});
     let done = anthropic_reply(&[json!({"type": "text", "text": "done"})], "end_turn");
     keepalives_only_are_retried(config, &anthropic_head(), PING, done);
@@ -865,6 +888,7 @@ fn keepalives_only_anthropic_ping() {
 
 #[test]
 fn keepalives_only_anthropic_comment() {
+    test_home!();
     let config = json!({"model": "claude-opus-5-5", "provider": "anthropic"});
     let done = anthropic_reply(&[json!({"type": "text", "text": "done"})], "end_turn");
     keepalives_only_are_retried(config, &anthropic_head(), COMMENT, done);
@@ -872,6 +896,7 @@ fn keepalives_only_anthropic_comment() {
 
 #[test]
 fn keepalives_only_chat_comment() {
+    test_home!();
     let half = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "half a "}}]});
     let config = json!({"model": "some/model", "provider": "openai-chat"});
     keepalives_only_are_retried(config, &format!("data: {half}\n\n"), COMMENT, chat_text("done"));
@@ -879,11 +904,13 @@ fn keepalives_only_chat_comment() {
 
 #[test]
 fn keepalives_only_responses_comment() {
+    test_home!();
     keepalives_only_are_retried(json!({"model": "gpt-6.1-sol"}), &responses_head(), COMMENT, responses_text("done"));
 }
 
 #[test]
 fn keepalives_only_responses_keepalive() {
+    test_home!();
     let beat = event("keepalive", json!({"type": "keepalive", "sequence_number": 7}));
     keepalives_only_are_retried(json!({"model": "gpt-6.1-sol"}), &responses_head(), &beat, responses_text("done"));
 }
@@ -891,6 +918,7 @@ fn keepalives_only_responses_keepalive() {
 /// Each part of the reply comes well within the keep-alive limit; the whole of it takes longer than the limit.
 #[test]
 fn a_slow_reply_between_keepalives_is_not_cut() {
+    test_home!();
     let texts = ["slow ", "but ", "all ", "of ", "it ", "there"];
     let blocks: Vec<Value> = texts.iter().map(|t| json!({"type": "text", "text": t})).collect();
     let Reply::Sse(events) = anthropic_reply(&blocks, "end_turn") else { panic!("not an event stream") };
@@ -947,6 +975,7 @@ fn stop_at_the_first_command(a: &mut Agent) {
 
 #[test]
 fn submit_tidies_a_stopped_turn_itself() {
+    test_home!();
     // Upstream #497: the caller saved the stopped turn after the session lock was free again.
     let fake = serve(vec![responses_call("call_1", "sleep 30")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
@@ -966,6 +995,7 @@ fn submit_tidies_a_stopped_turn_itself() {
 
 #[test]
 fn output_shared_between_turns_goes_after_what_another_window_did() {
+    test_home!();
     let fake = serve(vec![responses_text("hi")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
     let (mut here, mut there) = (agent(&root), agent(&root));
@@ -979,6 +1009,7 @@ fn output_shared_between_turns_goes_after_what_another_window_did() {
 
 #[test]
 fn the_cleanup_of_a_stopped_turn_runs_under_the_session_lock() {
+    test_home!();
     let fake = serve(vec![responses_call("call_1", "sleep 30")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
     let mut a = agent(&root);
@@ -996,6 +1027,7 @@ fn the_cleanup_of_a_stopped_turn_runs_under_the_session_lock() {
 
 #[test]
 fn output_is_not_shared_into_a_turn_another_window_is_running() {
+    test_home!();
     let fake = serve(vec![responses_text("hi")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
     let mut a = agent(&root);
@@ -1012,6 +1044,7 @@ fn output_is_not_shared_into_a_turn_another_window_is_running() {
 
 #[test]
 fn a_turn_stopped_before_it_began_keeps_what_another_window_did() {
+    test_home!();
     let fake = serve(vec![responses_text("hi")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
     let (mut here, mut there) = (agent(&root), agent(&root));
@@ -1046,7 +1079,7 @@ fn headless_separates_its_final_status_from_the_reply_even_with_pipes() {
 
 #[test]
 fn a_message_stopped_on_the_command_line_is_tidied_once() {
-    let home = setup();
+    let home = test_home!();
     let fake = serve(vec![responses_text("first"), responses_call("call_1", "sleep 30")]);
     let config = json!({"api_base": format!("{}/v1", fake.base), "api_key_env": KEY_ENV, "model": "gpt-6.1-sol"});
     let work = tempfile::tempdir().unwrap();
@@ -1066,8 +1099,8 @@ fn a_message_stopped_on_the_command_line_is_tidied_once() {
     while !journal_kinds(&d).contains(&"tool_call".to_string()) && t0.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    // SAFETY: a signal to the child this test started and has not waited for.
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    use rustix::process::{kill_process, Pid, Signal};
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130), "{out:?}");
     let kinds = journal_kinds(&d);
@@ -1081,7 +1114,6 @@ const OPENAI: &str = "sk-openai-made-up";
 
 /// A session as the command line creates it, and its first turn.
 fn first_turn(config: Value) -> (PathBuf, (String, String)) {
-    setup();
     freehand::runtime::auth::Store::default().set_api_key("OPENAI_API_KEY", Some(OPENAI)).unwrap();
     let work = tempfile::tempdir().unwrap();
     let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
@@ -1097,6 +1129,7 @@ fn saved_config(d: &Path) -> Value {
 
 #[test]
 fn another_address_is_not_sent_the_openai_key() {
+    test_home!();
     // Upstream #498: an api_base without a key variable got OPENAI_API_KEY, a key of another service.
     for (provider, reply) in [("openai-chat", chat_text("ok")), ("openai-responses", responses_text("ok"))] {
         let fake = serve(vec![reply]);
@@ -1110,6 +1143,7 @@ fn another_address_is_not_sent_the_openai_key() {
 
 #[test]
 fn another_address_is_sent_the_key_that_is_named_for_it() {
+    test_home!();
     for (env, key) in [(KEY_ENV, KEY), ("OPENAI_API_KEY", OPENAI)] {
         let fake = serve(vec![chat_text("ok")]);
         let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model",
@@ -1123,6 +1157,7 @@ fn another_address_is_sent_the_key_that_is_named_for_it() {
 
 #[test]
 fn a_saved_session_without_a_key_name_does_not_fall_back_to_the_openai_key() {
+    test_home!();
     let fake = serve(vec![chat_text("first"), chat_text("second")]);
     let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
     let (d, _) = first_turn(config);
@@ -1138,6 +1173,7 @@ fn a_saved_session_without_a_key_name_does_not_fall_back_to_the_openai_key() {
 
 #[test]
 fn a_rejected_request_that_carried_no_key_says_how_to_name_one() {
+    test_home!();
     let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "missing bearer token"}}"#.into())]);
     let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
     let (_, (status, said)) = first_turn(config);

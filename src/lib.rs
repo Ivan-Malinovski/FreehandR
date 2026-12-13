@@ -19,6 +19,7 @@ pub mod meter;
 pub mod modelicons;
 pub mod modelmetadata;
 pub mod models;
+mod platform;
 mod process;
 pub mod projects;
 pub mod pyjson;
@@ -33,3 +34,7 @@ pub mod tui;
 pub mod usercommands;
 pub mod util;
 mod web;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

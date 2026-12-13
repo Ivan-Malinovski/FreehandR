@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 
 /// An agent for a session with these settings (and run metadata), in a fresh directory.
 fn agent_with(config: Value, meta: Value) -> (tempfile::TempDir, Agent) {
-    setup();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("session");
     std::fs::create_dir_all(&root).unwrap();
@@ -30,12 +29,12 @@ fn agent_with(config: Value, meta: Value) -> (tempfile::TempDir, Agent) {
 #[test]
 fn the_sign_in_is_named_as_python_names_it() {
     // Expected values are what Python's ui.plan_text returned for the same settings (upstream 1abb49f).
-    setup();
-    let home = std::path::PathBuf::from(std::env::var("FREEHAND_HOME").unwrap());
+    let Some(home) = isolated(|cmd| {
+        cmd.env("FH_PLAN_KEY", "sk-env").env_remove("GATEWAY_KEY").env_remove("FH_UNSET_KEY");
+    }) else {
+        return;
+    };
     std::fs::write(home.join("auth.json"), json!({"api_keys": {"GATEWAY_KEY": "sk-gw-test"}}).to_string()).unwrap();
-    std::env::set_var("FH_PLAN_KEY", "sk-env");
-    std::env::remove_var("GATEWAY_KEY");
-    std::env::remove_var("FH_UNSET_KEY");
     let gateway = "http://127.0.0.1:4000";
     let cases = [
         (
@@ -84,6 +83,7 @@ fn the_sign_in_is_named_as_python_names_it() {
 
 #[test]
 fn a_gateway_without_a_key_name_explains_how_to_name_one() {
+    test_home!();
     for (provider, expected) in [
         ("openai-responses", "No API key via gateway.test: --api-key-env names one"),
         ("anthropic", "Anthropic API · no API key via gateway.test: --api-key-env names one"),

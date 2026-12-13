@@ -80,7 +80,7 @@ struct Hub {
     terminals: terminals::Terminals,
     pull_requests: workbench::git::PullRequests,
     build: String,
-    closing: AtomicBool,
+    closing: Arc<AtomicBool>,
     connections: AtomicUsize,
     last: Mutex<Instant>,
     idle: f64,
@@ -102,7 +102,7 @@ impl Hub {
             terminals: terminals::Terminals::default(),
             pull_requests: workbench::git::PullRequests::default(),
             build: if background { daemon::build()? } else { String::new() },
-            closing: false.into(),
+            closing: Arc::new(AtomicBool::new(false)),
             connections: 0.into(),
             last: Mutex::new(Instant::now()),
             idle: std::env::var("FREEHAND_WEB_IDLE_S")
@@ -167,7 +167,7 @@ impl Hub {
         let idle = self.idle;
         let mut sweep = Instant::now();
         let mut fail = None;
-        while !STOP.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire) {
+        while !self.closing.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer)) => {
                     if !peer.ip().is_loopback() || self.connections.load(Ordering::Acquire) >= 256 {
@@ -229,11 +229,6 @@ impl Drop for Connection<'_> {
     }
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn stop(_: libc::c_int) {
-    STOP.store(true, Ordering::Release);
-}
-
 fn launch(port: u16, no_open: bool, background: bool, daemon: bool, as_json: bool) -> io::Result<()> {
     if background && !daemon {
         println!("{}", pyjson::dumps(&daemon::ensure()?));
@@ -242,11 +237,7 @@ fn launch(port: u16, no_open: bool, background: bool, daemon: bool, as_json: boo
     let listener = TcpListener::bind(("127.0.0.1", if daemon { 0 } else { port }))
         .map_err(|e| io::Error::other(format!("Could not listen on 127.0.0.1:{port} ({e}).")))?;
     let hub = Arc::new(Hub::new(listener.local_addr()?.port(), daemon)?);
-    // SAFETY: this subcommand owns the process. The handlers only store to a static atomic.
-    unsafe {
-        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-    }
+    crate::platform::stop_on_signal(&hub.closing)?;
     let _published = if daemon {
         Some(daemon::Published::open(&hub)?)
     } else {

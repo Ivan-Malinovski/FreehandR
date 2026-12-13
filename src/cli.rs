@@ -754,24 +754,14 @@ fn read_secret(prompt: &str) -> std::io::Result<String> {
         stdin.lock().read_line(&mut line)?;
         return Ok(line.trim().to_string());
     }
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    // SAFETY: termios calls on stdin's descriptor; the old settings are restored before returning.
-    let old = unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        libc::tcgetattr(0, &mut t);
-        let old = t;
-        t.c_lflag &= !libc::ECHO;
-        libc::tcsetattr(0, libc::TCSANOW, &t);
-        old
-    };
-    let mut line = String::new();
-    let r = stdin.lock().read_line(&mut line);
-    unsafe {
-        libc::tcsetattr(0, libc::TCSANOW, &old);
-    }
-    eprintln!();
-    r.map(|_| line.trim().to_string())
+    crate::platform::without_echo(&stdin, || {
+        eprint!("{prompt}");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        eprintln!();
+        Ok(line.trim().to_string())
+    })
 }
 
 /// A line typed at a terminal, or *offered* when nothing is typed or nobody is there to type it.

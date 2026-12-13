@@ -10,12 +10,8 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn isolated_home() {
-    static HOME: std::sync::Once = std::sync::Once::new();
-    HOME.call_once(|| {
-        let path = setup().join("config.json");
-        freehand::util::write_json(&path, &json!({"session_titles":"off"})).unwrap();
-    });
+fn chat_home(home: std::path::PathBuf) {
+    freehand::util::write_json(&home.join("config.json"), &json!({"session_titles":"off"})).unwrap();
 }
 
 fn overrides(fake: &Fake) -> Map<String, Value> {
@@ -25,7 +21,6 @@ fn overrides(fake: &Fake) -> Map<String, Value> {
 }
 
 fn new_chat(fake: &Fake) -> (tempfile::TempDir, Chat) {
-    isolated_home();
     let work = tempfile::tempdir().unwrap();
     let cwd = work.path().canonicalize().unwrap();
     freehand::session::set_trust(&cwd, true).unwrap();
@@ -77,6 +72,7 @@ fn untimed(entries: &[Entry]) -> Vec<Entry> {
 
 #[test]
 fn a_message_runs_a_turn_and_the_session_is_created() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_call("c1", "echo hi"), responses_text("All done.")]);
     let (_work, mut chat) = new_chat(&fake);
     assert!(chat.dir.is_none(), "no session before the first message");
@@ -109,6 +105,7 @@ fn a_message_runs_a_turn_and_the_session_is_created() {
 
 #[test]
 fn a_message_sent_while_the_model_works_is_delivered_to_it() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_call("c1", "sleep 1"), responses_text("Saw both.")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("start", nothing()).unwrap();
@@ -128,6 +125,7 @@ fn a_message_sent_while_the_model_works_is_delivered_to_it() {
 
 #[test]
 fn stop_ends_the_turn_and_the_conversation_goes_on() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_call("c1", "sleep 30"), responses_text("Fine.")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("wait long", nothing()).unwrap();
@@ -154,6 +152,7 @@ fn stop_ends_the_turn_and_the_conversation_goes_on() {
 
 #[test]
 fn model_and_effort_chosen_before_the_first_message_are_used() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("ok")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.set_model("gpt-6.1-terra").unwrap();
@@ -171,8 +170,8 @@ fn model_and_effort_chosen_before_the_first_message_are_used() {
 
 #[test]
 fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("Done.")]);
-    isolated_home();
     let mut chat = Chat::new_loose(overrides(&fake));
     chat.send("hello", nothing()).unwrap();
     wait(&mut chat);
@@ -187,6 +186,7 @@ fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
 
 #[test]
 fn messages_after_the_last_model_call_start_the_next_turn_in_order() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("one", nothing()).unwrap();
@@ -208,6 +208,7 @@ fn messages_after_the_last_model_call_start_the_next_turn_in_order() {
 
 #[test]
 fn fork_keeps_regular_command_output_and_skips_symbolic_links() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_call("c1", "echo result"), responses_text("done")]);
     let (work, mut chat) = new_chat(&fake);
     chat.send("one", nothing()).unwrap();
@@ -225,6 +226,7 @@ fn fork_keeps_regular_command_output_and_skips_symbolic_links() {
 
 #[test]
 fn a_fork_at_a_past_message_uses_the_same_cut_in_the_journal_and_the_transcript() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("one"), responses_text("two")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("first", nothing()).unwrap();
@@ -245,6 +247,7 @@ fn a_fork_at_a_past_message_uses_the_same_cut_in_the_journal_and_the_transcript(
 
 #[test]
 fn the_desktop_sends_an_image_and_replays_it_in_a_resumed_chat() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft};
     let fake = serve(vec![responses_text("![Plot](plot.png)")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -271,6 +274,7 @@ fn the_desktop_sends_an_image_and_replays_it_in_a_resumed_chat() {
 
 #[test]
 fn images_sent_during_a_turn_are_only_saved_on_delivery_and_stay_with_their_entry() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft};
     let fake = serve(vec![responses_call("test", "sleep 1"), responses_text("Got it.")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -293,6 +297,7 @@ fn images_sent_during_a_turn_are_only_saved_on_delivery_and_stay_with_their_entr
 
 #[test]
 fn a_stopped_turn_returns_an_entire_queued_draft_without_leaving_a_picture_on_disk() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft};
     let fake = serve(vec![responses_call("test", "sleep 30")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -313,6 +318,7 @@ fn a_stopped_turn_returns_an_entire_queued_draft_without_leaving_a_picture_on_di
 
 #[test]
 fn attachments_waiting_after_the_last_model_call_start_a_new_turn_once() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft};
     let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -336,6 +342,7 @@ fn attachments_waiting_after_the_last_model_call_start_a_new_turn_once() {
 
 #[test]
 fn a_busy_session_returns_the_whole_draft_without_showing_it_as_accepted() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft};
     let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -366,6 +373,7 @@ fn a_busy_session_returns_the_whole_draft_without_showing_it_as_accepted() {
 
 #[test]
 fn continuing_after_another_window_adds_a_turn_refreshes_the_display_and_the_model_input() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("one"), responses_text("two"), responses_text("three")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("first", nothing()).unwrap();
@@ -384,6 +392,7 @@ fn continuing_after_another_window_adds_a_turn_refreshes_the_display_and_the_mod
 
 #[test]
 fn desktop_turns_leave_browser_activity_and_checkpoint_metadata_and_rejection_keeps_it() {
+    chat_home(test_home!());
     use freehand::util;
     let fake = serve(vec![responses_call("cmd", "echo one > note.md"), responses_text("done")]);
     let (_work, mut chat) = new_chat(&fake);
@@ -409,6 +418,7 @@ fn desktop_turns_leave_browser_activity_and_checkpoint_metadata_and_rejection_ke
 
 #[test]
 fn desktop_restores_only_a_confirmed_preview_and_notifies_the_next_turn() {
+    chat_home(test_home!());
     use freehand::chat::UndoReview;
     use freehand::snapshots::Snapshots;
     use freehand::util;
@@ -476,6 +486,7 @@ fn desktop_restores_only_a_confirmed_preview_and_notifies_the_next_turn() {
 
 #[test]
 fn desktop_branches_after_the_selected_reply_including_repeated_questions() {
+    chat_home(test_home!());
     let fake = serve(vec![responses_text("One."), responses_text("Two."), responses_text("Three.")]);
     let (_work, mut chat) = new_chat(&fake);
     for _ in 0..2 {
@@ -504,6 +515,7 @@ fn desktop_branches_after_the_selected_reply_including_repeated_questions() {
 
 #[test]
 fn a_desktop_rewind_restores_the_original_draft_and_all_selected_turns() {
+    chat_home(test_home!());
     use freehand::chat::{Attachment, Draft, Rewind};
     use freehand::util;
     let fake = serve(vec![
@@ -548,6 +560,7 @@ fn a_desktop_rewind_restores_the_original_draft_and_all_selected_turns() {
 
 #[test]
 fn a_desktop_rewind_honors_the_scope_and_rechecks_edits_and_other_windows() {
+    chat_home(test_home!());
     use freehand::chat::{Draft, Rewind};
     use std::fs;
     let fake = serve(vec![
@@ -614,6 +627,7 @@ fn start_question(chat: &mut Chat, draft: &freehand::chat::Draft) {
 
 #[test]
 fn desktop_next_question_is_opt_in_once_per_reply_and_never_sends_a_draft() {
+    chat_home(test_home!());
     use freehand::chat::Draft;
     let fake = serve(vec![
         responses_text("default"),
@@ -670,6 +684,7 @@ fn desktop_next_question_is_opt_in_once_per_reply_and_never_sends_a_draft() {
 
 #[test]
 fn desktop_draft_or_pending_attachment_stops_a_question_before_it_starts() {
+    chat_home(test_home!());
     use freehand::chat::Draft;
     let fake = serve(vec![responses_text("one"), responses_text("two")]);
     let (_work, mut chat) = question_chat(&fake);

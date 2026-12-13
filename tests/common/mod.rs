@@ -6,21 +6,32 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub const KEY_ENV: &str = "FH_TEST_KEY";
 pub const KEY: &str = "test-key-not-a-secret";
 
-/// One FREEHAND_HOME for the whole test binary (the variable is process-wide), and the fake key.
-pub fn setup() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap().keep();
-        std::env::set_var("FREEHAND_HOME", &dir);
-        std::env::set_var(KEY_ENV, KEY);
-        dir
+mod home;
+
+pub fn isolated(configure: impl FnOnce(&mut std::process::Command)) -> Option<PathBuf> {
+    home::isolated(|cmd| {
+        cmd.env(KEY_ENV, KEY);
+        configure(cmd);
     })
 }
+
+/// Only the child continues into the body of the test.
+#[allow(unused_macros)]
+macro_rules! test_home {
+    () => {
+        match $crate::common::isolated(|_| {}) {
+            Some(home) => home,
+            None => return,
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use test_home;
 
 #[derive(Debug, Clone)]
 pub struct Req {

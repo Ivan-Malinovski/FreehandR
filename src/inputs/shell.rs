@@ -2,8 +2,7 @@
 //! foreground reader also handles screen keys, including Esc, even if a descendant kept the pipe open.
 use std::collections::VecDeque;
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -19,16 +18,10 @@ pub struct Shell {
 impl Shell {
     pub fn start(command: &str, dir: &Path, limit: usize) -> io::Result<Self> {
         let (pipe, writer) = io::pipe()?;
-        // SAFETY: this is our read descriptor. The write end is a separate open file description.
-        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::platform::nonblocking(&pipe)?;
         let mut cmd = Command::new("bash");
         cmd.args(["-lc", command]).current_dir(dir).stdin(Stdio::null()).stderr(writer.try_clone()?).stdout(writer);
-        // SAFETY: setsid is async-signal-safe. A command cannot take the UI's terminal or signal its process group.
-        unsafe {
-            cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
-        }
+        crate::platform::new_session(&mut cmd);
         let child = cmd.spawn()?;
         Ok(Self { child, pipe, output: Output::new(limit), eof: false, done: false })
     }
@@ -73,16 +66,11 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         if !self.done {
-            // SAFETY: a new session was created in pre_exec. Keep the leader unreaped until both signals are
+            // A new session was created in pre_exec. Keep the leader unreaped until both signals are
             // sent so its process group ID cannot be reused between them.
-            let group = self.child.id() as libc::pid_t;
-            unsafe {
-                libc::killpg(group, libc::SIGTERM);
-            }
+            crate::platform::signal_group(&self.child, rustix::process::Signal::TERM);
             std::thread::sleep(Duration::from_millis(80));
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
-            }
+            crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
             let _ = self.child.wait();
         }
     }

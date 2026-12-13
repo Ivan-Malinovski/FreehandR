@@ -1,13 +1,15 @@
 //! The interactive session on its full screen as a person runs it: the program in a pseudo-terminal of its own,
 //! against the fake model server, with a home of its own (tests/test_fullscreen.py, tests/test_tui_details.py).
 mod common;
+#[path = "../src/platform/session.rs"]
+#[allow(dead_code)]
+mod session;
 
 use common::*;
 use regex::Regex;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -73,13 +75,9 @@ impl Pty {
             "projects": {freehand::session::project_key(&work): "trusted"}});
         settings.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         std::fs::write(freehand_home.join("config.json"), settings.to_string()).unwrap();
-        let mut size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
-        let (mut master, mut slave) = (0, 0);
-        // SAFETY: openpty fills in two new descriptors, owned from here on.
-        let rc =
-            unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
-        assert_eq!(rc, 0, "openpty");
-        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        let pair = nix::pty::openpty(&size, None).unwrap();
+        let (master, slave) = (std::fs::File::from(pair.master), pair.slave);
         let initial = termios(&slave);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
         cmd.args(args);
@@ -96,14 +94,7 @@ impl Pty {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(if piped { Stdio::piped() } else { Stdio::from(slave.try_clone().unwrap()) })
             .stderr(Stdio::from(slave));
-        // SAFETY: only async-signal-safe calls between fork and exec; the terminal becomes the program's own.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-                Ok(())
-            });
-        }
+        session::terminal_session(&mut cmd);
         let child = cmd.spawn().unwrap();
         drop(cmd); // the copies of the terminal's end here close: reading ends when the program does
         let out = Arc::new(Mutex::new(vec![]));
@@ -197,11 +188,8 @@ fn wait_until(check: impl Fn() -> bool, what: &str, pty: &Pty) {
     }
 }
 
-fn termios(fd: &impl AsRawFd) -> libc::termios {
-    // SAFETY: tcgetattr fills in the struct, which is plain data
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0, "tcgetattr");
-    t
+fn termios(fd: &impl AsFd) -> libc::termios {
+    nix::sys::termios::tcgetattr(fd).unwrap().into()
 }
 
 /// What a terminal program changes in the settings: the input, output and local modes and the control keys.

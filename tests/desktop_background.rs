@@ -22,6 +22,11 @@ fn until(mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn close_does_not_cancel_or_resend_a_background_turn() {
+    let Some(home) = isolated(|cmd| {
+        cmd.env("FREEHAND_WEB_BUILD", "test-native");
+    }) else {
+        return;
+    };
     if let Ok(work) = std::env::var("FH_TEST_DESKTOP_SENDER") {
         let mut chat = Chat::new_in(Path::new(&work), true);
         chat.send_desktop(&Draft::plain("start"), Arc::new(|| {}), true).unwrap();
@@ -32,7 +37,6 @@ fn close_does_not_cancel_or_resend_a_background_turn() {
         assert!(chat.busy());
         return;
     }
-    let home = setup();
     let work = tempfile::tempdir().unwrap();
     let fake = serve(vec![
         responses_call("c1", "touch working; for i in {1..200}; do test -e resume && break; sleep .05; done"),
@@ -43,7 +47,6 @@ fn close_does_not_cancel_or_resend_a_background_turn() {
     let cfg = json!({"session_titles":"off", "model":"gpt-6.1-sol", "api_base":format!("{}/v1",fake.base),
         "api_key_env":KEY_ENV});
     util::write_json(&home.join("config.json"), &cfg).unwrap();
-    std::env::set_var("FREEHAND_WEB_BUILD", "test-native");
     let server = Command::new(env!("CARGO_BIN_EXE_freehand"))
         .args(["web", "--background"])
         .env("FREEHAND_WEB_IDLE_S", "3")

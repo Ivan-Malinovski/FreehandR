@@ -304,8 +304,7 @@ fn a_long_home_finds_the_same_socket_as_python_when_only_temp_is_set() {
     util::write_json(&home.join("config.json"), &json!({"mcp_servers":{"files":spec}})).unwrap();
     let body = json!({"args":[],"command":command,"cwd":null,"env":{}});
     let hash = util::sha_hex(freehand::pyjson::dumps(&body).as_bytes());
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     let path = tmp.path().join(format!("fh-mcp-{uid}-{}.sock", &hash[..12]));
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
