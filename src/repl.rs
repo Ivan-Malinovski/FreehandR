@@ -57,7 +57,7 @@ pub const HELP: &[(&str, &str)] = &[
 fn ask_trust(cwd: &Path) -> Option<bool> {
     eprintln!("Do you trust the files in this folder?\n  {}", session::project_key(cwd));
     eprintln!(
-        "Either way, commands run with your permissions: Freehand has no sandbox. Use a container for code you do \
+        "Either way, commands run with your permissions: FreehandR has no sandbox. Use a container for code you do \
 not trust."
     );
     eprintln!("  y  Yes, I trust this folder (its AGENTS.md and project skills are loaded)");
@@ -439,7 +439,7 @@ fn notify(elapsed: f64, status: &str) {
         }
         Some(Alert::System(message)) => {
             // Pass the status as data, and give the helper no access to the interactive terminal.
-            let script = "on run argv\ndisplay notification (item 1 of argv) with title \"Freehand\"\nend run";
+            let script = "on run argv\ndisplay notification (item 1 of argv) with title \"FreehandR\"\nend run";
             let mut cmd = Command::new("osascript");
             cmd.args(["-e", script, &message]);
             let _ = crate::process::capture(&mut cmd, &[], Duration::from_secs(5), 0);

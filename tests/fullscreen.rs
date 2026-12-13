@@ -832,7 +832,7 @@ fn ctrl_r_recalls_a_filtered_message_without_losing_the_draft_and_ctrl_c_clears_
 #[test]
 fn setup_masks_the_key_and_keeps_it_out_of_the_message_history_and_scrollback() {
     let mut pty = Pty::start_args("", false, &["--provider", "anthropic"]);
-    pty.wait_for("Set up Freehand", 1);
+    pty.wait_for("Set up FreehandR", 1);
     pty.send("\x1b[B\x1b[B\r");
     pty.wait_for("enter save", 1);
     let value = format!("{}{}", "temporary", std::process::id());

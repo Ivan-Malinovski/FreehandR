@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy"
       content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src file: data:">
-<title>Freehand notice</title>
+<title>FreehandR notice</title>
 <style>
   /* The app's own palette (src/freehand/web/app.css), so the notice reads as part of Freehand. */
   :root {
@@ -153,7 +153,7 @@ function show(note) {
   mark.innerHTML = note.ok ? CHECK : BANG;
   art.append(icon, mark);
   const text = el("div", "text"), head = el("div", "head"), status = el("div", "status");
-  head.append(el("span", "title", note.title || "Freehand"), el("span", "when", words.now));
+  head.append(el("span", "title", note.title || "FreehandR"), el("span", "when", words.now));
   status.append(el("span", "body", note.ok ? words.done : (note.body || words.stopped)));
   text.append(head, status);
   const close = el("button", "close");

@@ -1375,9 +1375,11 @@ pub fn banner_rows(version: &str, lines: &[String], width: usize) -> Vec<String>
 
 pub(crate) fn banner_at(version: &str, lines: &[String], width: usize, drawn: bool) -> Vec<String> {
     let room = width.saturating_sub(if drawn { MARK_WIDTH + 5 } else { 2 });
-    let version = if width_of(version) + 11 > room { version.trim_end_matches(" (Rust)") } else { version };
-    let mut head = paint("1", &fit("Freehand", room));
-    head += &paint("2", &fit(&format!("  v{version}"), room.saturating_sub(8)));
+    let name = "FreehandR";
+    let left = room.saturating_sub(width_of(name));
+    let version = if width_of(version) + 3 > left { version.trim_end_matches(" (Rust)") } else { version };
+    let mut head = paint("1", &fit(name, room));
+    head += &paint("2", &fit(&format!("  v{version}"), left));
     let mut beside = vec![String::new(), head, paint("3;2", &fit(SLOGAN, room)), String::new()];
     beside.extend(lines.iter().map(|l| paint("2", &fit(l, room))));
     if !drawn {
@@ -2054,14 +2056,14 @@ mod tests {
         let rows: Vec<String> = banner_rows("0.1.3-r1", &lines, 100).iter().map(|r| plain(r)).collect();
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[0], "     ⢰⠋⢳");
-        assert_eq!(rows[1], "     ⢸ ⡼      Freehand  v0.1.3-r1");
+        assert_eq!(rows[1], "     ⢸ ⡼      FreehandR  v0.1.3-r1");
         assert_eq!(rows[2], "     ⣼⠞⠁      Give the model a freehand!");
         assert_eq!(rows[3], "  ⣠⠴⠚⣇⣠⠤⠖⠒⠂");
         assert_eq!(rows[4], "   ⡴⢋⡇        claude-opus-5-5 · high · anthropic");
         assert_eq!(rows[5], "   ⢧⡼         ~/Projects");
         assert!(banner_rows("1", &lines, 100)[0].contains("\x1b[38;2;"), "the stroke is in colour");
         let narrow: Vec<String> = banner_rows("1", &lines, 30).iter().map(|r| plain(r)).collect();
-        let expected = ["  Freehand  v1", "  Give the model a freehand!", "  ", "  claude-opus-5-5 · high · an…"];
+        let expected = ["  FreehandR  v1", "  Give the model a freehand!", "  ", "  claude-opus-5-5 · high · an…"];
         assert_eq!(narrow[..4], expected.map(String::from));
         assert_eq!(narrow[4], "  ~/Projects");
     }
@@ -2074,7 +2076,7 @@ mod tests {
             assert!(rows.iter().all(|r| width_of(&plain(r)) <= width), "columns = {width}");
         }
         let rows = banner_rows("0.1.5-r1 (Rust)", &lines, 34);
-        assert!(plain(&rows[1]).ends_with("Freehand  v0.1.5-r1"));
+        assert!(plain(&rows[1]).ends_with("FreehandR  v0.1.5-r1"));
         assert!(plain(&rows[2]).ends_with("Give the model a fr…"));
     }
 

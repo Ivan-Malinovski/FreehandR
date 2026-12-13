@@ -74,7 +74,7 @@ impl Repl {
             ("Use CLIProxy for new sessions", "check the local model pool using its client key"),
         ]);
         let why = if missing { "Nothing to sign requests with yet. " } else { "" };
-        let pick = Choices::new(if missing { "Set up Freehand" } else { "Sign in" }, rows)
+        let pick = Choices::new(if missing { "Set up FreehandR" } else { "Sign in" }, rows)
             .fixed()
             .subtitle(&format!("{why}Pick how the model is reached; /login brings this list back."))
             .pick(&log);

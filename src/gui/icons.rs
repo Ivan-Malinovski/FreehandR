@@ -91,14 +91,14 @@ pub fn paint(ui: &Ui, rect: egui::Rect, name: &str, size: f32, color: Color32) {
     image(name, size, color).paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(size)));
 }
 
-/// The Freehand logo of the theme (assets/logo-on-*.svg, the Python page's), *height* points tall.
+/// The FreehandR wordmark for the current theme, *height* points tall.
 pub fn logo(dark: bool, height: f32) -> Image<'static> {
     let (uri, bytes): (&str, &'static [u8]) = if dark {
         ("bytes://logo-on-dark.svg", include_bytes!("../../assets/logo-on-dark.svg"))
     } else {
         ("bytes://logo-on-light.svg", include_bytes!("../../assets/logo-on-light.svg"))
     };
-    let ratio = 904.75 / 259.78;
+    let ratio = 1040.0 / 260.0;
     Image::new(ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() })
         .fit_to_exact_size(egui::vec2(height * ratio, height))
 }
@@ -130,6 +130,21 @@ pub fn model(name: &str, size: f32, color: Color32) -> Option<Image<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_freehandr_wordmarks_fit_the_sidebar_without_stretching() {
+        for dark in [true, false] {
+            let logo = logo(dark, 27.0);
+            let ImageSource::Bytes { bytes, .. } = logo.source(&Default::default()) else { unreachable!() };
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains("<title>FreehandR</title>"));
+            let image = egui_extras::image::load_svg_bytes(&bytes, &Default::default()).unwrap();
+            let size = logo.calc_size(egui::vec2(200.0, 27.0), Some(image.source_size()));
+            assert_eq!(size.y, 27.0);
+            assert!(size.x < 200.0);
+            assert!((size.x / size.y - image.width() as f32 / image.height() as f32).abs() < 0.01);
+        }
+    }
 
     #[test]
     fn every_icon_the_window_names_has_a_path() {

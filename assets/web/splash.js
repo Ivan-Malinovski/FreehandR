@@ -43,12 +43,12 @@
     const markPaths = [...mark.querySelectorAll("path")], wordPath = word.querySelector("path");
     const MARK_D = markPaths[0].getAttribute("d");
     // the name is uncovered from the left by a soft edge, as in the film
-    const defs = svg.querySelector("defs");
+    const defs = svg.querySelector("defs"), vb = svg.viewBox.baseVal;
     defs.insertAdjacentHTML("beforeend",
       '<linearGradient id="fh-splash-wipe" gradientUnits="userSpaceOnUse" y1="0" y2="0">' +
       '<stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>' +
-      '<mask id="fh-splash-mask" maskUnits="userSpaceOnUse" x="150" y="-60" width="820" height="380">' +
-      '<rect x="150" y="-60" width="820" height="380" fill="url(#fh-splash-wipe)"/></mask>');
+      `<mask id="fh-splash-mask" maskUnits="userSpaceOnUse" x="150" y="-60" width="${vb.width}" height="380">` +
+      `<rect x="150" y="-60" width="${vb.width}" height="380" fill="url(#fh-splash-wipe)"/></mask>`);
     const wipe = defs.querySelector("#fh-splash-wipe");
     word.setAttribute("mask", "url(#fh-splash-mask)");
 
@@ -63,7 +63,7 @@
 
     // While it is written the mark stands alone in the middle, larger; it then steps aside for the name.
     const box = mark.getBBox(), cx = box.x + box.width / 2, cy = box.y + box.height / 2;
-    const vb = svg.viewBox.baseVal, DX = vb.x + vb.width / 2 - cx, DY = 23.8, GROW = 1.34;
+    const DX = vb.x + vb.width / 2 - cx, DY = 23.8, GROW = 1.34;
     /* The name in the ink of the logo for the theme the page is in, the one the sidebar's logo has too, looked at every
        frame: the theme can be put on the page after the animation has begun (a page that came without it), and the
        background, a variable of the theme, changes with it at once. */
@@ -101,7 +101,7 @@
       const kw = out3(seg(t, ...T.word));
       word.style.opacity = seg(t, T.word[0], T.word[0] + 400).toFixed(3);
       word.setAttribute("transform", `translate(${((1 - kw) * -23).toFixed(2)} 0)`);
-      const edge = lerp(205, 935, kw);  // from just before the name to past its end, the soft edge 32 units wide
+      const edge = lerp(205, vb.x + vb.width + 32, kw);  // clear the full name, including the soft edge
       wipe.setAttribute("x1", (edge - 32).toFixed(1));
       wipe.setAttribute("x2", edge.toFixed(1));
 

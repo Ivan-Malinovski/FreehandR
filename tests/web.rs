@@ -159,7 +159,7 @@ fn loopback_only_with_exact_host_origin_and_scoped_session_tickets() {
     let a = App::start(None);
     let root = answer(a.client.get(&a.base).call());
     assert!(root.header("Content-Security-Policy").unwrap().contains("frame-ancestors 'none'"));
-    assert!(root.into_string().unwrap().contains("<title>Freehand</title>"));
+    assert!(root.into_string().unwrap().contains("<title>FreehandR</title>"));
     for path in ["/app.css", "/app.js", "/api/model-icons/anthropic.svg"] {
         assert_eq!(answer(a.req(path).call()).status(), 200);
         assert_eq!(answer(a.req(path).set("Host", "different.local:80").call()).status(), 403);

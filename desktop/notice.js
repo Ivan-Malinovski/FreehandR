@@ -28,7 +28,7 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
       width: WIDTH, height: HEIGHT, show: false, frame: false, transparent: true, backgroundColor: "#00000000",
       hasShadow: false, resizable: false, movable: false, minimizable: false, maximizable: false,
       fullscreenable: false, skipTaskbar: true, focusable: false, alwaysOnTop: true, acceptFirstMouse: true,
-      title: "Freehand notice", ...(platform === "darwin" ? { type: "panel" } : {}),
+      title: "FreehandR notice", ...(platform === "darwin" ? { type: "panel" } : {}),
       webPreferences: { preload: path.join(__dirname, "notice-preload.js"), contextIsolation: true,
                         nodeIntegration: false, sandbox: true,
                         autoplayPolicy: "no-user-gesture-required",     // its chime plays with no click first

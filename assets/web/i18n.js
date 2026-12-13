@@ -34,7 +34,7 @@
     "Search": "搜索", "Filter sessions": "筛选会话", "Navigation": "导航",
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
-    "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
+    "Welcome to FreehandR": "欢迎使用 FreehandR", "Give the model a freehand.": "让模型放手去做。",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
     "Local file": "本地文件", "Attached files": "附件",
     "Add images or files (or paste, or drop them here)": "添加图片或文件（也可以粘贴或拖入）",
@@ -343,21 +343,21 @@
     "Billed to your API account": "按你的 API 账户计费", "Paste an Anthropic API key": "粘贴 Anthropic API 密钥",
     "Claude models": "Claude 系列模型", "Other providers": "其他服务商", "More services": "更多服务", "API key": "API 密钥",
     "Pick the service you have an account with to start.": "选择一个你有账户的服务开始。",
-    "Freehand talks to the service directly, with your own account or key.":
-      "Freehand 直接连接服务，使用你自己的账户或密钥。",
+    "FreehandR talks to the service directly, with your own account or key.":
+      "FreehandR 直接连接服务，使用你自己的账户或密钥。",
     "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…": "DeepSeek、OpenRouter、Gemini、Kimi、通义千问…",
     "Do you trust the files in this folder?": "你信任这个文件夹里的文件吗？",
     "Yes, I trust this folder": "是，我信任这个文件夹", "No": "否",
     "Its AGENTS.md and project skills are loaded": "会加载其中的 AGENTS.md 和项目技能",
     "Its AGENTS.md and project skills are left out": "不会加载其中的 AGENTS.md 和项目技能",
-    ["Either way, commands run with your permissions: Freehand has no sandbox. Use a container for code you do not "
-      + "trust."]: "无论如何选择，命令都以你的权限运行：Freehand 没有沙箱。不信任的代码请放在容器中运行。",
+    ["Either way, commands run with your permissions: FreehandR has no sandbox. Use a container for code you do not "
+      + "trust."]: "无论如何选择，命令都以你的权限运行：FreehandR 没有沙箱。不信任的代码请放在容器中运行。",
     "Delete this session?": "删除这个会话？", "A title for this session.": "为这个会话起个标题。",
   });
   patterns.push(
-    [new RegExp("^(.+)\\nEither way, commands run with your permissions: Freehand has no sandbox\\. "
+    [new RegExp("^(.+)\\nEither way, commands run with your permissions: FreehandR has no sandbox\\. "
       + "Use a container for code you do not trust\\.$"),
-     "$1\n无论如何选择，命令都以你的权限运行：Freehand 没有沙箱。不信任的代码请放在容器中运行。"],
+     "$1\n无论如何选择，命令都以你的权限运行：FreehandR 没有沙箱。不信任的代码请放在容器中运行。"],
     [new RegExp("^“(.+)”\\nIt is moved to the trash folder in Freehand's home, not erased\\. "
       + "The files it changed stay as they are\\.$"),
      "“$1”\n它会被移到 Freehand 主目录的废纸篓，而不是被抹除。它改动过的文件保持原样。"],
@@ -439,7 +439,7 @@
     "Sign in with ChatGPT under Models to use your plan. Until then, chats use the first line.":
       "请在「模型」中登录 ChatGPT 以使用订阅。登录前，会话将使用首行作为标题。",
     "This conversation and new ones": "当前会话及新会话",
-    "How conversations behave, and when Freehand asks for your attention.": "会话如何运作，以及 Freehand 何时提醒你。",
+    "How conversations behave, and when FreehandR asks for your attention.": "会话如何运作，以及 FreehandR 何时提醒你。",
     "Theme, type and spacing. The theme follows you to every window.": "主题、文字与间距。主题会同步到每个窗口。",
     "Keys for what you do most. Choose one and press the new keys.": "常用操作的快捷键。点击后按下新的组合键。",
     "The services that run your models. Keys stay on this computer.": "运行模型的服务。密钥只保存在这台电脑上。",
@@ -454,8 +454,8 @@
       "Freehand 为会话单独创建的工作目录，与你的检出互不干扰。",
     "Deleted conversations, with their history, until you delete them for good.": "已删除的会话及其记录，直到你永久删除。",
     "Defaults for new conversations: protocol, endpoint and limits.": "新会话的默认设置：协议、地址与限制。",
-    "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs.":
-      "新会话使用的模型，以及 Freehand 如何连接它。已打开的会话保持不变。",
+    "The model new conversations use, and how FreehandR reaches it. Open conversations keep theirs.":
+      "新会话使用的模型，以及 FreehandR 如何连接它。已打开的会话保持不变。",
     "Sign in or save a key once; every connection to that service uses it. Keys stay on this computer.":
       "登录或保存一次密钥，连接该服务的所有连接都会使用它。密钥保存在本机。",
     "Accounts and keys": "账户与密钥", "More providers": "更多服务商", "Fewer providers": "收起服务商",

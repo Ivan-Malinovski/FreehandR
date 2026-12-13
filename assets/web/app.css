@@ -1745,7 +1745,7 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
   black); }
 
 /* The README lettering is outlined, so it stays identical offline on every platform. */
-.welcome-brand { width: min(300px, 70%); margin: 0 auto 22px; }
+.welcome-brand { width: min(344px, 80%); margin: 0 auto 22px; }
 .welcome-brand img { width: 100%; height: auto; }
 .welcome-tagline { width: min(390px, 90%); margin: 0 auto 12px; }
 .welcome-tagline img { display: block; width: 100%; height: auto; }
@@ -1971,7 +1971,7 @@ dialog.picture { padding-top: max(0px, calc(env(safe-area-inset-top) - 16px));  
   #hint { min-height: 0; padding-top: 3px; }
   main:has(#log > .welcome) #log { padding-block: 8px; }
   .welcome { padding-top: 0; }
-  .welcome-brand { width: min(180px, 55%); margin-bottom: 4px; }
+  .welcome-brand { width: min(208px, 63%); margin-bottom: 4px; }
   .welcome-tagline { display: none; }
   .welcome .where { margin-top: 4px; }
   .welcome:has(.setup) .welcome-brand { display: none; }

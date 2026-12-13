@@ -75,9 +75,10 @@
     still.setAttribute("class", "mark-still");
     still.style.opacity = "0";
     mark.after(still);
-    const name = wiper(svg, tag, word, 150, 820, 205, 935);  // the opening animation's own numbers
+    const vb = svg.viewBox.baseVal;
+    const name = wiper(svg, tag, word, 150, vb.width, 205, vb.x + vb.width + 32);
     const b = mark.getBBox(), cx = b.x + b.width / 2, cy = b.y + b.height / 2;
-    const vb = svg.viewBox.baseVal, DX = vb.x + vb.width / 2 - cx, DY = 23.8, GROW = 1.34;
+    const DX = vb.x + vb.width / 2 - cx, DY = 23.8, GROW = 1.34;
     const dark = matchMedia("(prefers-color-scheme: dark)");
     let penK = -1;
     return (t) => {
@@ -102,8 +103,8 @@
   }
 
   // The lettering comes in as the name does, its soft edge and its slide in proportion to its size.
-  function lettering(svg, tag) {
-    const shape = svg.querySelector("path"), vb = svg.viewBox.baseVal, scale = vb.width / 904.75;
+  function lettering(svg, tag, logoWidth) {
+    const shape = svg.querySelector("path"), vb = svg.viewBox.baseVal, scale = vb.width / logoWidth;
     const soft = 32 * scale * 1.6, line = wiper(svg, tag, shape, vb.x - 20, vb.width + soft + 40, vb.x,
       vb.x + vb.width + soft);
     return (t) => line(out3(seg(t, ...T.line)), seg(t, T.line[0], T.line[0] + 350), soft, 23 * scale);
@@ -136,7 +137,7 @@
         const a = overlay(logoSrc, brand), steps = [logo(a.svg, a.tag, logoMark)];
         if (lineSrc) {
           const b = overlay(lineSrc, tagline);
-          steps.push(lettering(b.svg, b.tag));
+          steps.push(lettering(b.svg, b.tag, a.svg.viewBox.baseVal.width));
         }
         const now = performance.now();
         const start = playing !== null && now - playing < end ? playing : now;

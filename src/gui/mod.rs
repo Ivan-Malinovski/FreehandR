@@ -980,7 +980,7 @@ impl App {
                     ui.add_space(8.0);
                     body(
                         ui,
-                        "Either way, commands run with your permissions: Freehand has no sandbox. \
+                        "Either way, commands run with your permissions: FreehandR has no sandbox. \
                          Use a container for code you do not trust.",
                         p,
                     );
@@ -1196,7 +1196,7 @@ impl App {
         });
         ui.add_space(14.0);
         let about = format!(
-            "Freehand {} (Rust) · sessions and settings in {}",
+            "FreehandR {} · sessions and settings in {}",
             crate::runtime::agent::RUST_VERSION,
             auth::home().display()
         );
