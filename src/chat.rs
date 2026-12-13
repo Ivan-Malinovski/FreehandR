@@ -49,15 +49,7 @@ pub fn save_config(agent: &Agent, dir: &Path, keys: &[&str]) {
 pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
-    let target = match agent.cfg.get("gateway").and_then(Value::as_object) {
-        Some(gw) => session::gateway_route(model, gw),
-        None => Map::new(),
-    };
-    let provider = target.get("provider").and_then(Value::as_str).unwrap_or(agent.provider.name()).to_string();
-    let mut probe = agent.cfg.clone();
-    probe.extend(target.clone());
-    let mut settings = session::model_changes(&probe, model);
-    settings.extend(target.into_iter().filter(|(k, _)| k != "provider"));
+    let (provider, settings) = model_settings(agent, model);
     if provider != agent.provider.name() {
         agent.switch_api(model, &provider, settings)?;
     } else {
@@ -81,6 +73,20 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
         ],
     );
     session::save_session_setting(&agent.cfg, "model", json!(model))
+}
+
+/// ACP uses the same protocol and model limits but never writes the connection's default model.
+pub(crate) fn model_settings(agent: &Agent, model: &str) -> (String, Map<String, Value>) {
+    let target = match agent.cfg.get("gateway").and_then(Value::as_object) {
+        Some(gw) => session::gateway_route(model, gw),
+        None => Map::new(),
+    };
+    let provider = target.get("provider").and_then(Value::as_str).unwrap_or(agent.provider.name()).to_string();
+    let mut probe = agent.cfg.clone();
+    probe.extend(target.clone());
+    let mut settings = session::model_changes(&probe, model);
+    settings.extend(target.into_iter().filter(|(k, _)| k != "provider"));
+    (provider, settings)
 }
 
 fn validate_effort(cfg: &Map<String, Value>, level: &str) -> Result<(), String> {

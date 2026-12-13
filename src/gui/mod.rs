@@ -279,12 +279,22 @@ impl App {
         self.refresh();
     }
 
+    fn model_source(&self) -> String {
+        if crate::runtime::cliproxy::active(&self.chat().cfg) {
+            "cliproxy".into()
+        } else {
+            self.chat().provider()
+        }
+    }
+
     fn models_for(&mut self, provider: &str, force: bool) {
         if !force && (self.models.contains_key(provider) || self.model_jobs.contains_key(provider)) {
             return;
         }
         let ctx = self.notify.clone();
-        let job = Job::run(&["models", "--provider", provider], None, move || ctx());
+        let args: &[&str] =
+            if provider == "cliproxy" { &["models", "--cliproxy"] } else { &["models", "--provider", provider] };
+        let job = Job::run(args, None, move || ctx());
         self.model_jobs.insert(provider.to_string(), job);
         let list = self.models.entry(provider.to_string()).or_default();
         list.loading = true;
@@ -349,6 +359,15 @@ impl App {
         }
         if let Some((out, what)) = self.login.as_ref().and_then(|(j, w)| j.finished().map(|o| (o, *w))) {
             self.login = None;
+            if out.ok && what == "CLIProxy" && self.chat().dir.is_none() {
+                let chat = self.chat();
+                let next = if chat.is_loose() {
+                    Chat::new_loose(Default::default())
+                } else {
+                    Chat::new_in(&chat.cwd, chat.project)
+                };
+                self.open[self.current].chat = next;
+            }
             self.say(if out.text().is_empty() { format!("{what}: done") } else { out.text() }, !out.ok);
             self.models.clear();
             self.check_status();
@@ -379,7 +398,7 @@ impl App {
                     }
                 }
                 Action::RefreshModels => {
-                    let p = self.open[i].chat.provider();
+                    let p = self.model_source();
                     self.models_for(&p, true);
                 }
                 Action::OpenSettings => self.open_settings(),
@@ -1101,6 +1120,18 @@ impl App {
             });
         }
         self.copilot_row(ui, p);
+        group_label(ui, "Local model pool", p);
+        group(ui, p, |ui| {
+            detail_row(ui, "CLIProxy", &crate::runtime::cliproxy::base(), p, |ui| {
+                ui.add_enabled_ui(!working, |ui| {
+                    if button(ui, "Use for new chats", false, p) {
+                        let ctx = self.notify.clone();
+                        let job = Job::run(&["login", "cliproxy", "--default"], None, move || ctx());
+                        self.login = Some((job, "CLIProxy"));
+                    }
+                });
+            });
+        });
         group_label(ui, "API keys", p);
         group(ui, p, |ui| {
             let env_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
@@ -1721,7 +1752,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.sidebar(ui, &p));
         }
         let mut actions = vec![];
-        let provider = self.chat().provider();
+        let provider = self.model_source();
         self.models_for(&provider, false);
         let models = self.models.remove(&provider).unwrap_or_default();
         let fresh = self.chat().dir.is_none() && self.chat().conv.entries.is_empty() && !self.chat().busy();

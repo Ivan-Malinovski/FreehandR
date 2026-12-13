@@ -12,7 +12,7 @@ use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::calltrace;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
-use crate::runtime::{agent::Shared, auth, copilot};
+use crate::runtime::{agent::Shared, auth, cliproxy, copilot};
 use crate::session;
 use crate::util;
 use clap::{Parser, Subcommand};
@@ -86,6 +86,9 @@ pub struct Cli {
     /// environment variable that holds the API key
     #[arg(long)]
     pub api_key_env: Option<String>,
+    /// use the local CLIProxy pool for a new session, models or acp (does not change the default)
+    #[arg(long, global = true)]
+    pub cliproxy: bool,
     #[command(subcommand)]
     pub command: Option<Cmd>,
     /// the session's first message, when the first word is not a command
@@ -97,7 +100,7 @@ pub struct Cli {
 pub enum Cmd {
     /// Sign in with ChatGPT or GitHub Copilot, or save a key with `login openai` or `login anthropic`
     Login {
-        /// chatgpt (the default) signs in through the browser; the others ask for an API key
+        /// chatgpt signs in through the browser; cliproxy checks the local client key and lists the pool
         #[arg(default_value = "chatgpt")]
         service: String,
         /// save a key under this variable's name instead, for a gateway or another service that config.json names
@@ -365,6 +368,38 @@ pub fn main(argv: Vec<String>) -> i32 {
     ] {
         if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
             overrides.insert(k.into(), json!(v));
+        }
+    }
+    if args.cliproxy {
+        let supported = matches!(
+            args.command,
+            None | Some(Cmd::Acp) | Some(Cmd::Models { provider: None, sync: false, catalog_url: None })
+        );
+        if !supported
+            || args.cont
+            || args.resume.is_some()
+            || args.provider.is_some()
+            || args.api_base.is_some()
+            || args.api_key_env.is_some()
+        {
+            eprintln!("Use --cliproxy for new sessions, models or acp, without other connection flags.");
+            return 2;
+        }
+        if matches!(args.command, Some(Cmd::Models { .. })) {
+            return list_proxy();
+        }
+        overrides.insert("gateway".into(), cliproxy::gateway());
+        let names = match crate::models::list(&overrides) {
+            Ok(names) => names,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let model = overrides.entry("model").or_insert_with(|| json!(names[0]));
+        if !names.iter().any(|id| model == id) {
+            eprintln!("Model not listed by CLIProxy. See `freehand --cliproxy models`.");
+            return 2;
         }
     }
     if let Some(cmd) = args.command.take() {
@@ -850,6 +885,18 @@ fn cmd_login(
     no_browser: bool,
     allow_plaintext: bool,
 ) -> i32 {
+    if key_env.is_none() && service == "cliproxy" {
+        return match login_proxy(default) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     if key_env.is_none() && matches!(service, "vertex" | "vertex-claude") {
         let svc = session::service(service).unwrap();
         let offered = session::service_places(service).into_iter().next().unwrap().1;
@@ -876,7 +923,7 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Services: chatgpt, copilot, vertex, vertex-claude, {}.",
+            "Unknown service '{service}'. Services: chatgpt, cliproxy, copilot, vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
         return 2;
@@ -1130,21 +1177,31 @@ fn cmd_status() -> i32 {
     for (name, wher) in &found {
         println!("API key {name}: {wher}");
     }
-    if found.is_empty() {
+    let settings = session::load_settings();
+    let mut proxy_ready = false;
+    if cliproxy::active(&settings) {
+        match cliproxy::credential() {
+            Ok((_, source)) => {
+                proxy_ready = true;
+                println!("CLIProxy: {} ({source})", cliproxy::base());
+            }
+            Err(e) => println!("{e}"),
+        }
+    }
+    if found.is_empty() && !proxy_ready {
         println!("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).");
     }
     let copilot_ready = copilot::ready();
     if copilot_ready {
         println!("GitHub Copilot: configured (official runtime verifies credentials when used).");
     }
-    let settings = session::load_settings();
     println!(
         "Provider of new sessions: {}{}",
         settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES),
         if session::gateway().is_some() { " (through the gateway in config.json)" } else { "" }
     );
     println!("Credentials: {}", store.path.display());
-    if signed_in || !found.is_empty() || copilot_ready {
+    if signed_in || !found.is_empty() || copilot_ready || proxy_ready {
         0
     } else {
         1
@@ -1172,8 +1229,38 @@ fn cmd_sync(url: Option<&str>) -> i32 {
     0
 }
 
+pub(crate) fn login_proxy(default: bool) -> Result<String, String> {
+    let mut preset = crate::models::proxy_preset();
+    let names = crate::models::discover(&preset).map_err(|e| e.message)?;
+    let summary = format!("CLIProxy at {}: {} chat models.", cliproxy::base(), names.len());
+    if !default {
+        return Ok(format!("{summary} Use --cliproxy or run `freehand login cliproxy --default`."));
+    }
+    preset.insert("model".into(), json!(names[0]));
+    session::set_default_provider(RESPONSES, &preset)?;
+    Ok(format!("{summary} New sessions use CLIProxy."))
+}
+
+fn list_proxy() -> i32 {
+    match crate::models::list(&crate::models::proxy_preset()) {
+        Ok(names) => {
+            for name in names {
+                println!("{name}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn cmd_models(provider: Option<String>) -> i32 {
     let settings = session::load_settings();
+    if provider.is_none() && cliproxy::active(&settings) {
+        return list_proxy();
+    }
     let gw = if provider.is_some() { None } else { session::gateway() };
     // A gateway lists all model families through its OpenAI-compatible route, even for an Anthropic session.
     let name = gw

@@ -86,6 +86,35 @@ An API key in the environment also works, for example `OPENAI_API_KEY` or `ANTHR
 These two are sent only to OpenAI's and Anthropic's own addresses. With an `--api-base` of your own (a gateway, a
 proxy, a local server) no key is sent unless `--api-key-env` (or `api_key_env` in `config.json`) names one.
 
+### Local CLIProxy pool
+
+With CLIProxyAPI running on this computer, use its client key and live model list without pasting a key:
+
+```sh
+freehand login cliproxy                # check the key and list size; no completion or settings change
+freehand --cliproxy models             # list model IDs, including account prefixes
+freehand --cliproxy --model MODEL      # one new terminal session; also works with -p
+freehand acp --cliproxy                # live editor picker, no T3 Code catalog required
+freehand login cliproxy --default      # optional: use the pool for new conversations
+```
+
+In the terminal, choose **Use CLIProxy for new sessions** under `/login`. In the native app, go to
+**Settings → Local model pool**. In the browser or workbench, use **Settings → Models → Add connection → CLIProxy**.
+Previous connections remain available. Resume an existing chat without `--cliproxy`; it keeps its original connection.
+
+The local preset uses `http://127.0.0.1:8317/v1`. For another local port, set `FREEHAND_CLIPROXY_PORT`
+when starting Freehand, including when resuming. It checks `CLIPROXY_API_KEY`, a key previously saved under
+that name, then `~/.config/cliproxyapi/client-key`. The file is read for each request, not imported
+into Freehand. Freehand does not need the management key. Use a custom gateway for a remote proxy.
+
+The pool routes Claude through Messages, Gemini through Chat Completions and other models through Responses.
+Use the full ID to select a specific account. For example, `team/claude-opus-5-5` keeps the `team/` prefix.
+
+For T3 Code, add a local ACP provider with the absolute path to FreehandR as its command and two
+arguments: `acp` and `--cliproxy`. Refresh the provider to pick up a new catalog. Each session remembers
+its own model and reasoning level. When switching API families, Freehand converts the conversation but
+cannot transfer prior reasoning.
+
 ## Use
 
 ```sh

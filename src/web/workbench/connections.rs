@@ -8,6 +8,7 @@ use crate::{
     models, pyjson,
     runtime::{
         agent::plan_signs,
+        cliproxy,
         providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES},
     },
 };
@@ -30,6 +31,10 @@ pub(in crate::web) fn credential(cfg: &Obj) -> Value {
     let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
     let env = key_env(cfg);
     let saved = store.api_keys().contains_key(&env);
+    if cliproxy::active(cfg) {
+        let source = cliproxy::credential().map(|(_, source)| source).unwrap_or_default();
+        return json!({"source":source,"variable":env,"ready":!source.is_empty(),"saved":saved,"cliproxy":true});
+    }
     if mode == "google" {
         let ready = auth::google_problem().is_none();
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
@@ -100,6 +105,7 @@ pub(super) fn overview() -> Result<Value> {
         json!({"id":"custom","name":"Custom compatible service","config":{"provider":CHAT,"auth":"api_key"}}),
         json!({"id":"copilot","name":"GitHub Copilot","config":{"provider":COPILOT,"auth":"auto"}}),
         json!({"id":"chatgpt","name":"ChatGPT sign-in","config":{"provider":RESPONSES,"auth":"chatgpt"}}),
+        json!({"id":"cliproxy","name":"CLIProxy","config":models::proxy_preset()}),
         json!({"id":"ollama","name":"Ollama (local)","config":{"provider":CHAT,
             "api_base":"http://localhost:11434/v1","auth":"none"}}),
         json!({"id":"lmstudio","name":"LM Studio (local)","config":{"provider":CHAT,
@@ -271,6 +277,19 @@ pub(super) fn mutate(d: &Value) -> Result<Value> {
             }),
         "Invalid connection ID.",
     )?;
+    // Check a new local pool before taking the settings lock or replacing a working default.
+    let mut checked;
+    let d = if op == "save" && cid.is_none() && d["config"].as_object().is_some_and(cliproxy::active) {
+        let cfg = validate(&d["config"])?;
+        let names = models::discover(&cfg).map_err(|e| Error::new(502, &e.message))?;
+        checked = d.clone();
+        if !util::truthy(cfg.get("model")) {
+            checked["config"]["model"] = json!(names[0]);
+        }
+        &checked
+    } else {
+        d
+    };
     let _lock = session::settings_lock()?;
     let mut data = read()?;
     if cid.is_some_and(|id| data["connections"].get(id).is_none()) {

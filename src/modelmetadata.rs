@@ -222,9 +222,20 @@ pub(crate) fn persistent_provider(cfg: &Object) -> bool {
 }
 
 /// Codex 0.177.3 advertises Persistent for GPT-6.3 Astra. A service's own effort list takes precedence.
-pub(crate) fn offered(cache: &Object, cfg: &Object, model: &str) -> Vec<&'static str> {
+pub(crate) fn offered(cache: &Object, cfg: &Object, model: &str, proxy: bool) -> Vec<&'static str> {
     let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or_default();
-    let listed = efforts(cache.get("efforts"), base, model);
+    let listed = efforts(cache.get("efforts"), base, model).or_else(|| {
+        // CLIProxy lists IDs only. Prefer local overrides, then the routed API's offline metadata.
+        if !proxy {
+            return None;
+        }
+        let upstream = match cfg["provider"].as_str() {
+            Some(providers::ANTHROPIC) => providers::defaults(providers::ANTHROPIC).0,
+            Some(providers::CHAT) => "https://generativelanguage.googleapis.com",
+            _ => providers::defaults(providers::RESPONSES).0,
+        };
+        efforts(cache.get("efforts"), upstream, model)
+    });
     let mut levels = listed.unwrap_or_else(|| {
         let mut levels = DEFAULT_EFFORTS.to_vec();
         if base_model(&providers::deployment(model, cfg.get("accounts"))) == "gpt-6.3-astra" {
@@ -332,8 +343,9 @@ mod tests {
     #[test]
     fn persistent_follows_the_responses_deployment_and_connection() {
         let mut cfg = json!({"provider":"openai-responses", "accounts":{"team-":"work"}});
-        let available =
-            |cfg: &Value| offered(&Object::new(), cfg.as_object().unwrap(), "team-gpt-6.3-astra").contains(&PERSISTENT);
+        let available = |cfg: &Value| {
+            offered(&Object::new(), cfg.as_object().unwrap(), "team-gpt-6.3-astra", false).contains(&PERSISTENT)
+        };
         assert!(available(&cfg));
         for host in [
             "bedrock-runtime.eu-west-1.amazonaws.com",

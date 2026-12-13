@@ -1,6 +1,7 @@
 //! ACP v1, newline-delimited JSON-RPC. Sessions can work concurrently. An editor never receives an
 //! underlying provider or MCP error, which could contain a private URL or an authorization header.
 mod broker;
+mod catalog;
 mod content;
 mod wire;
 pub(crate) use broker::worker;
@@ -146,13 +147,14 @@ struct Server {
     replies: Replies,
     sessions: HashMap<String, Conversation>,
     overrides: Obj,
+    catalog: Option<catalog::Catalog>,
     initialized: bool,
 }
 
 impl Server {
-    fn new(wire: wire::Output, overrides: Obj) -> Self {
+    fn new(wire: wire::Output, overrides: Obj, catalog: Option<catalog::Catalog>) -> Self {
         let replies = Replies { wire, pending: Arc::default() };
-        Self { replies, sessions: HashMap::new(), overrides, initialized: false }
+        Self { replies, sessions: HashMap::new(), overrides, catalog, initialized: false }
     }
 
     fn error(&self, code: i32, message: &str) {
@@ -209,6 +211,16 @@ impl Server {
         }
         match method {
             "session/new" | "session/load" => self.open(p, method == "session/load").map(Some),
+            "session/set_config_option" | "session/set_model" if self.catalog.is_some() => {
+                let catalog = self.catalog.as_ref().unwrap();
+                let conversation = self
+                    .sessions
+                    .get(string(p, "sessionId")?)
+                    .ok_or_else(|| Error::invalid("Unknown sessionId; create or load the session first."))?;
+                let mut guard = conversation.session.lock().unwrap();
+                let session = guard.as_mut().ok_or_else(|| Error::busy("A prompt is running in this session."))?;
+                catalog.select(&mut session.agent, method, p).map(Some)
+            }
             "session/cancel" | "session/prompt" => {
                 let conv = self
                     .sessions
@@ -270,6 +282,10 @@ impl Server {
             .ok_or_else(|| Error::busy("Session is running in another Freehand process."))?;
         let broker = broker::Broker::bind(&dir, specs).map_err(|_| invalid())?;
         let mut session = Session::new(&dir, &cwd).map_err(|_| Error::failed())?;
+        let mut reply = if load { json!({}) } else { json!({"sessionId":sid}) };
+        if let Some(pool) = &self.catalog {
+            pool.setup(&session.agent, &self.overrides, &mut reply)?;
+        }
         let mut known = mcp::servers(&session::load_settings());
         mcp::bound_servers(&mut known, &dir).map_err(|_| invalid())?;
         session.names = Some(known.into_iter().filter(|(_, v)| v["_acp_removed"] != true).map(|(n, _)| n).collect());
@@ -289,7 +305,7 @@ impl Server {
                 task: None,
             },
         );
-        Ok(if load { json!({}) } else { json!({"sessionId":sid}) })
+        Ok(reply)
     }
 
     fn close(&mut self) {

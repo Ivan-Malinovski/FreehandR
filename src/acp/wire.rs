@@ -107,6 +107,17 @@ fn read(server: &mut Server, gone: &AtomicBool) {
 }
 
 pub(crate) fn run(overrides: Obj) -> i32 {
+    let catalog = if crate::runtime::cliproxy::active(&overrides) {
+        match super::catalog::Catalog::proxy(&overrides) {
+            Ok(pool) => Some(pool),
+            Err(message) => {
+                eprintln!("freehand acp: {message}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     // SAFETY: the signal handler only sets a static atomic flag. This subcommand owns the process.
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
@@ -120,7 +131,7 @@ pub(crate) fn run(overrides: Obj) -> i32 {
         ended.store(true, Ordering::Release);
     });
     {
-        let mut server = Server::new(Output { messages, gone: gone.clone() }, overrides);
+        let mut server = Server::new(Output { messages, gone: gone.clone() }, overrides, catalog);
         read(&mut server, &gone);
         server.close();
     }

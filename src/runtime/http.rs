@@ -140,6 +140,9 @@ pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
         .user_agent(&format!("freehand/{}", super::agent::VERSION));
     if !is_loopback(url) {
         b = b.try_proxy_from_env(true);
+    } else if url.starts_with(&format!("{}/", super::cliproxy::base())) {
+        // A local pool must not redirect client headers (in particular x-api-key) to another listener.
+        b = b.redirects(0);
     }
     b.build()
 }

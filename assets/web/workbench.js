@@ -1418,6 +1418,14 @@
           c.classList.add("conn-sub"); return c; };
         // the key first when it is missing: nothing else works without it
         const keyRow = () => {
+          if (p.credential?.cliproxy) {
+            const source = p.credential.source;
+            const detail = source === "client-key" ? "~/.config/cliproxyapi/client-key"
+              : source === "environment" ? "CLIPROXY_API_KEY" : source === "saved" ? tr("Saved key", "已保存密钥")
+                : tr("Check ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY.",
+                  "请检查 ~/.config/cliproxyapi/client-key 或 CLIPROXY_API_KEY。");
+            return sub(tr("CLIProxy client key", "CLIProxy 客户端密钥"), detail);
+          }
           if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
           if (p.config.provider === "copilot") {
             return sub("GitHub Copilot", p.credential?.ready
@@ -1708,6 +1716,7 @@
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+              : preset.id === "cliproxy" ? tr("Local model pool", "本机模型池")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
                   : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
@@ -1778,7 +1787,12 @@
         const key = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
         key.autocomplete = "new-password";
         key.setAttribute("aria-label", "API key");
-        if (config.auth === "api_key") {
+        if (preset.id === "cliproxy") {
+          rows.push(card(tr("Local model pool", "本机模型池"), config.gateway.api_base),
+            card(tr("CLIProxy client key", "CLIProxy 客户端密钥"), tr(
+              "Uses ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY. Checks the model list before saving.",
+              "使用 ~/.config/cliproxyapi/client-key 或 CLIPROXY_API_KEY，保存前会检查模型列表。")));
+        } else if (config.auth === "api_key") {
           const known = data.items.find((p) => p.config.api_key_env && p.config.api_key_env === config.api_key_env
             && p.credential?.ready);
           rows.push(card(tr("API key", "API 密钥"), known ? tr("Already on this computer; leave empty to use it.",
@@ -1955,6 +1969,7 @@
       const status = (p) => {
         const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
+          "client-key": tr("Local client key", "本机客户端密钥"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
           said || (signs ? tr("Sign in below", "请在下方登录") : tr("Needs a key", "需要密钥")), !said];
@@ -2168,6 +2183,7 @@
         "CUSTOM_API_KEY"),
       ];
       const keyState = { environment: tr("From the environment variable", "来自环境变量"),
+        "client-key": "~/.config/cliproxyapi/client-key",
         saved: tr("Saved on this computer. Paste a new one to replace it.", "已保存在本机。粘贴新密钥即可替换。") };
       const keyCard = profile
         ? card(tr("API key", "API 密钥"), keyState[profile.credential?.source]

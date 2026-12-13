@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) fn service(cfg: &Obj, kind: &str) -> String {
+    if crate::runtime::cliproxy::active(cfg) {
+        return "CLIProxy".into();
+    }
     let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES);
     let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
     let own = providers::defaults(provider).0.trim_end_matches('/');
@@ -167,7 +170,7 @@ impl Hub {
             }
         };
         let fresh = session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new());
-        let ready = truthy(settings.get("gateway"))
+        let ready = (truthy(settings.get("gateway")) && !crate::runtime::cliproxy::active(&settings))
             || if truthy(settings.get("active_connection")) {
                 super::workbench::connections::credential(&settings)["ready"] == true
             } else {

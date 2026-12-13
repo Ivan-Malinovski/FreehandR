@@ -1164,6 +1164,10 @@ each got an error result. Re-run them if still needed."
             return auth::Store::default().access_token(force_refresh).map(|t| (Some(t), "chatgpt"));
         }
         if mode == "auto" || mode == "api_key" {
+            if super::cliproxy::active(cfg) {
+                let key = super::cliproxy::request_key(cfg).map_err(AuthError::NeedLogin)?;
+                return Ok((Some(key), "api_key"));
+            }
             let env = providers::key_env(cfg, self.provider.name());
             if let Some(key) = env.and_then(|e| providers::api_key(&e)) {
                 return Ok((Some(key), "api_key"));
@@ -1963,6 +1967,9 @@ because waiting does not start a server"),
         let outfile = self.out_path(k);
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let mut env = shellenv::filter_env(&env, self.cfg.get("shell_environment_policy"));
+        if super::cliproxy::active(&self.cfg) {
+            env.remove(super::cliproxy::ENV);
+        }
         env.insert("FREEHAND_SESSION".into(), self.h.to_string_lossy().into_owned());
         if let Some(why) = self.pre_bash_hook.as_ref().and_then(|hook| hook(&cmd)).filter(|s| !s.is_empty()) {
             return Ok(format!("bash: blocked by hook: {why}"));

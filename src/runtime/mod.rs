@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod auth;
 pub mod calltrace;
+pub(crate) mod cliproxy;
 pub mod compaction;
 pub mod copilot;
 pub mod http;

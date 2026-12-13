@@ -7,9 +7,9 @@
 use crate::pyjson;
 use crate::render::{edit_note, viewed_note};
 use crate::runtime::agent::{default_config, plan_signs, Agent};
-use crate::runtime::auth;
 use crate::runtime::pricing::base_model;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
+use crate::runtime::{auth, cliproxy};
 use crate::util::{self, truthy, FileLock};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -602,7 +602,7 @@ fn connection_label(config: &Map<String, Value>) -> String {
         return "GitHub Copilot".into();
     }
     if truthy(config.get("gateway")) {
-        return "Gateway".into();
+        return if cliproxy::active(config) { "CLIProxy" } else { "Gateway" }.into();
     }
     let (name, base, env, _, _) = identity(config);
     if let Some(s) = service_of(&name, &base) {
@@ -722,6 +722,9 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     let env = providers::key_env(cfg, name).unwrap_or_default();
     if mode == "google" {
         return auth::google_problem();
+    }
+    if cliproxy::active(cfg) {
+        return cliproxy::request_key(cfg).err();
     }
     if mode == "none" || name == CHAT {
         return None;
@@ -851,7 +854,7 @@ pub(crate) fn efforts_with_cache(
     cache: &Map<String, Value>,
 ) -> Vec<&'static str> {
     let route = config.get("gateway").and_then(Value::as_object).map(|gw| gateway_route(model, gw));
-    crate::modelmetadata::offered(cache, route.as_ref().unwrap_or(config), model)
+    crate::modelmetadata::offered(cache, route.as_ref().unwrap_or(config), model, cliproxy::active(config))
 }
 
 pub fn context_window(model: &str) -> Option<i64> {
@@ -933,7 +936,12 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
 pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
     let settings = load_settings();
-    let mut gw = settings.get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned();
+    let explicit = overrides.get("gateway");
+    let mut gw = explicit
+        .or_else(|| settings.get("gateway"))
+        .and_then(Value::as_object)
+        .filter(|g| truthy(g.get("api_base")))
+        .cloned();
     if truthy(overrides.get("provider")) {
         gw = None;
     }
@@ -969,8 +977,13 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
     if !default_base.is_empty() {
         config.insert("api_base".into(), json!(default_base));
     }
-    let same = route.is_some() || pick(Some(&settings), "provider").unwrap_or_else(|| RESPONSES.into()) == name;
+    // A one-off gateway must not inherit another connection's request payload, limits or deployment options.
+    let same = explicit.is_none()
+        && (route.is_some() || pick(Some(&settings), "provider").unwrap_or_else(|| RESPONSES.into()) == name);
     for (k, v) in &settings {
+        if explicit.is_some() && k == "reasoning_effort" {
+            continue;
+        }
         if USER_SETTINGS.contains(&k.as_str()) && (same || !PROVIDER_SETTINGS.contains(&k.as_str())) {
             config.insert(k.clone(), v.clone());
         }

@@ -31,6 +31,11 @@ fn credentials(cfg: &Object, meta: &Object) -> Vec<String> {
     if crate::runtime::copilot::ready() {
         found.push("GitHub Copilot (official runtime)".into());
     }
+    if crate::runtime::cliproxy::active(cfg) {
+        if let Ok((_, source)) = crate::runtime::cliproxy::credential() {
+            found.push(format!("CLIProxy {source} (in use)"));
+        }
+    }
     let saved = store.api_keys();
     let names: BTreeSet<_> =
         KEY_SERVICES.iter().map(|service| service.3).chain(saved.keys().map(String::as_str)).collect();

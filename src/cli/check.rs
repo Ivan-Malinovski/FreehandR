@@ -199,7 +199,12 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
         println!("Freehand {RUST_VERSION} check: {name} at {}", util::clean(&base));
         let token = if name == COPILOT || get("auth") == "none" { None } else { providers::api_key(&env) };
         let mut model = get("model");
-        match fetch_models(&name, token.as_deref().unwrap_or_default(), &base) {
+        let list = if cliproxy::active(&cfg) {
+            crate::models::list(&cfg).map(|names| names.into_iter().map(|m| (m, String::new(), None)).collect())
+        } else {
+            fetch_models(&name, token.as_deref().unwrap_or_default(), &base)
+        };
+        match list {
             Ok(models) => {
                 if model.is_empty() {
                     model = models.first().map(|(m, _, _)| m.clone()).unwrap_or_default();

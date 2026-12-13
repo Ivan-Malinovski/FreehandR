@@ -30,6 +30,7 @@ impl Repl {
             ("Paste an Anthropic API key", "for Claude models; kept the same way"),
             ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
             ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+            ("Use CLIProxy for new sessions", "check the local model pool using its client key"),
         ]);
         let why = if missing { "Nothing to sign requests with yet. " } else { "" };
         let pick = Choices::new(if missing { "Set up Freehand" } else { "Sign in" }, rows)
@@ -41,6 +42,7 @@ impl Repl {
             Some(i @ (1 | 2)) => self.login_service(&log, KEY_SERVICES[i - 1].0, false),
             Some(3) => self.other_service(&log),
             Some(4) => self.login_copilot(&log),
+            Some(5) => cli::login_proxy(true).map(|msg| self.report(&msg, "ok")),
             _ => Ok(()),
         };
         if let Err(e) = result {

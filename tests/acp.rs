@@ -17,8 +17,16 @@ struct Peer {
 
 impl Peer {
     fn new(home: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_freehand"))
-            .arg("acp")
+        Self::start(home, &["acp"])
+    }
+
+    fn start(home: &Path, args: &[&str]) -> Self {
+        Self::launch(home, args, None)
+    }
+
+    fn launch(home: &Path, args: &[&str], proxy: Option<&Fake>) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
+        cmd.args(args)
             .env_clear()
             .env("HOME", home)
             .env("FREEHAND_HOME", home)
@@ -26,9 +34,11 @@ impl Peer {
             .env("TEST_MODEL", "local")
             .current_dir(home)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        if let Some(fake) = proxy {
+            local_proxy(&mut cmd, home, fake);
+        }
+        let mut child = cmd.spawn().unwrap();
         let (tx, inbox) = mpsc::channel();
         let reader = BufReader::new(child.stdout.take().unwrap());
         std::thread::spawn(move || {
@@ -266,4 +276,58 @@ fn stdio_fixture() {
         };
         println!("{}", json!({"jsonrpc":"2.0","id":request["id"],"result":response}));
     }
+}
+
+#[test]
+fn cliproxy_live_acp_switches_protocols_and_reloads_without_a_t3_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let reply = json!({"type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"second"}],"usage":{"input_tokens":25,"output_tokens":2}});
+    let fake =
+        serve(vec![proxy_catalog(), responses_text("first"), Reply::Status(200, reply.to_string()), proxy_catalog()]);
+    let before = json!({"model":"other","auth":"chatgpt","session_titles":"off","request_extra":{"foreign":true}});
+    util::write_json(&cwd.join("config.json"), &before).unwrap();
+    let start = || {
+        let mut peer = Peer::launch(&cwd, &["acp", "--cliproxy"], Some(&fake));
+        peer.init();
+        peer
+    };
+    let mut peer = start();
+    let opened = peer.rpc(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}))["result"].clone();
+    let sid = &opened["sessionId"];
+    let models = &opened["models"];
+    assert_eq!(models["currentModelId"], "gpt-6.2-sol");
+    assert_eq!(models["availableModels"].as_array().unwrap().len(), 3);
+    let prompt = json!({"sessionId":sid,"prompt":[{"type":"text","text":"test"}]});
+    assert_eq!(peer.rpc(3, "session/prompt", prompt.clone())["result"]["stopReason"], "end_turn");
+    let set = |value: &str| json!({"sessionId":sid,"configId":"model","value":value});
+    let change = "session/set_config_option";
+    assert_eq!(peer.rpc(4, change, set("not-listed"))["error"]["code"], -32602);
+    let model = "team/claude-opus-5-5";
+    let selected = peer.rpc(5, change, set(model));
+    assert_eq!(selected["result"]["configOptions"][0]["currentValue"], model);
+    let key = cwd.join(".config/cliproxyapi/client-key");
+    std::fs::write(key, "rotated").unwrap();
+    assert_eq!(peer.rpc(6, "session/prompt", prompt)["result"]["stopReason"], "end_turn");
+    peer.stop();
+    let mut peer = start();
+    let loaded = peer.rpc(7, "session/load", json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]}));
+    assert_eq!(loaded["result"]["configOptions"], selected["result"]["configOptions"]);
+    let cfg = cwd.join("sessions").join(sid.as_str().unwrap()).join("config.json");
+    assert_eq!(util::read_json(&cfg).unwrap()["provider"], "anthropic");
+    let legacy = json!({"sessionId":sid,"modelId":"gemini-4-neon"});
+    assert_eq!(peer.rpc(8, "session/set_model", legacy)["result"], json!({}));
+    peer.stop();
+    assert_eq!(util::read_json(&cfg).unwrap()["provider"], "openai-chat");
+    assert_eq!(util::read_json(&cwd.join("config.json")).unwrap(), before);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].path, "/v1/responses");
+    assert!(requests[1].header("authorization") == Some(format!("Bearer {KEY}").as_str()));
+    assert!(requests[1].body.get("foreign").is_none());
+    assert_eq!(requests[2].path, "/v1/messages");
+    assert_eq!(requests[2].body["model"], model);
+    assert!(requests[2].body["messages"].to_string().contains("first"));
+    assert!(requests[2].header("x-api-key") == Some("rotated"));
 }

@@ -1,5 +1,5 @@
 //! Model lists follow the session's connection even if another one is now active.
-use crate::runtime::{agent, auth, http, providers};
+use crate::runtime::{agent, auth, cliproxy, http, providers};
 use crate::{pyjson, session, util};
 use serde_json::{json, Map, Value};
 use std::{
@@ -166,7 +166,54 @@ pub(crate) fn plan_catalog(cfg: &Config) -> bool {
         && agent::plan_signs(cfg)
 }
 
+pub(crate) fn proxy_preset() -> Config {
+    let mut preset = Config::new();
+    preset.insert("gateway".into(), cliproxy::gateway());
+    preset.insert("auth".into(), json!("api_key"));
+    preset
+}
+
+/// The proxy may return models in a different order on every request. Prefer a known, pooled model
+/// over an account-specific alias. Discovery never sends a completion or populates global metadata.
+fn proxy_models() -> Result<Vec<String>, DiscoveryError> {
+    let base = cliproxy::base();
+    let (token, _) = cliproxy::credential().map_err(DiscoveryError::credentials)?;
+    let rows = query(providers::RESPONSES, &token, &base, false).map_err(|mut e| {
+        e.message = format!("CLIProxy at {base}: {}", e.message);
+        e
+    })?;
+    let mut names: Vec<_> = rows
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .filter(|id| {
+            let bare = id.rsplit('/').next().unwrap_or("");
+            id.len() <= 200
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !bare.is_empty()
+                && !["gpt-image-", "dall-e-", "text-embedding-", "whisper-", "tts-"].iter().any(|p| bare.starts_with(p))
+        })
+        .collect();
+    let rank = |id: &str| match id {
+        "gpt-6.2-sol" => 0,
+        session::DEFAULT_MODEL => 1,
+        _ if id.contains('/') => 3,
+        _ => 2,
+    };
+    names.sort_unstable_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    names.dedup();
+    if names.is_empty() {
+        return Err(DiscoveryError {
+            code: "empty",
+            message: "CLIProxy returned no chat models. Check the pool.".into(),
+        });
+    }
+    Ok(names)
+}
+
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+    if cliproxy::active(cfg) {
+        return proxy_models();
+    }
     let name = setting(cfg, "provider", providers::RESPONSES);
     if name == providers::COPILOT {
         return crate::runtime::copilot::models()

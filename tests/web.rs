@@ -1287,3 +1287,30 @@ fn a_cli_turn_cannot_reopen_a_previous_workbench_suggestion() {
     assert_eq!(result["status"], "stale");
     assert_eq!(model.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn cliproxy_preset_checks_the_local_pool_without_pasting_or_saving_a_key() {
+    let (tmp, cwd, home, mut cmd) = sandbox();
+    let fake = serve(vec![proxy_catalog(), proxy_catalog()]);
+    let key = local_proxy(&mut cmd, home.parent().unwrap(), &fake);
+    let a = App::launch(tmp, cwd, home, cmd);
+    let overview = "/api/workbench/connections";
+    let v = a.get(overview);
+    let preset = v["presets"].as_array().unwrap().iter().find(|v| v["id"] == "cliproxy").unwrap();
+    let profile = json!({"name":"CLIProxy","default":true,"config":preset["config"]});
+    let id = a.ok("/api/workbench/connection", profile)["id"].clone();
+    let settings = a.get("/api/settings");
+    assert_eq!(settings["connection_credential"]["source"], "client-key");
+    let state = a.get("/api/state");
+    assert_eq!(state["service"], "CLIProxy");
+    assert_eq!(state["ready"], true);
+    assert_eq!(settings["model"], "gpt-6.2-sol");
+    let list = a.ok("/api/workbench/connection-models", json!({"id":id}));
+    assert_eq!(list["models"].as_array().unwrap().len(), 3);
+    std::fs::remove_file(key).unwrap();
+    assert_eq!(a.get("/api/state")["ready"], false);
+    for v in [settings, a.get(overview), list] {
+        assert!(!v.to_string().contains(KEY));
+    }
+    assert!(!a.home.join("auth.json").exists());
+}

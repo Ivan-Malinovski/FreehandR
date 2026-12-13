@@ -136,3 +136,18 @@ pub fn responses_text(text: &str) -> Reply {
             "usage": usage()}}),
     ]))
 }
+
+pub fn proxy_catalog() -> Reply {
+    let rows = json!({"data":[{"id":"team/claude-opus-5-5"},{"id":"gpt-image-2"},{"id":"gpt-6.2-sol"},
+        {"id":"gemini-4-neon"},{"id":"gpt-6.2-sol"},{"id":"bad\nid"},{"id":""},{}]});
+    Reply::Status(200, rows.to_string())
+}
+
+pub fn local_proxy(cmd: &mut std::process::Command, home: &Path, fake: &Fake) -> PathBuf {
+    cmd.env("FREEHAND_CLIPROXY_PORT", fake.base.rsplit_once(':').unwrap().1);
+    let dir = home.join(".config/cliproxyapi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("client-key");
+    std::fs::write(&path, format!("{KEY}\n")).unwrap();
+    path
+}
