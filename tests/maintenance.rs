@@ -153,10 +153,21 @@ fn stats_count_cumulative_rollouts_once_and_deduplicate_partial_claude_messages(
 }
 
 #[test]
+fn installed_update_points_to_the_builds_release_host() {
+    let h = Home::new();
+    let exe = h.root.join("freehandr");
+    fs::copy(env!("CARGO_BIN_EXE_freehand"), &exe).unwrap();
+    let out = Command::new(exe).env_clear().env("HOME", &h.root).args(["update", "--check"]).output().unwrap();
+    let repo = option_env!("FH_RELEASE_REPO").unwrap_or("Xanawer/FreehandR");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains(&format!("https://github.com/{repo}/releases/latest")));
+}
+
+#[test]
 fn a_source_update_describes_the_checkout_and_never_runs_an_installer() {
     let h = Home::new();
     let out = h.run(&["update"]);
-    assert!(out.contains("git pull") || out.contains("FreeHand-Rust/releases"));
+    assert!(out.contains("git pull") || out.contains("/releases/latest"));
     assert!(!out.contains("pip install"));
     assert!(!h.command().args(["gc", "--days", "NaN"]).output().unwrap().status.success());
 }

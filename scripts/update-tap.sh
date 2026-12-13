@@ -21,13 +21,18 @@ done
 
 version="$(fh_version "$ROOT/Cargo.toml")"
 name="freehand-rust-$version.dmg"
-url="https://github.com/$FH_GH_REPO/releases/download/v$version/$name"
+repo="${FH_DOWNLOADS_REPO:-$FH_GH_REPO}"
+[[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || fh_die "expected owner/repo"
+url="https://github.com/$repo/releases/download/v$version"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 fh_say "Hashing $url"
-curl -sfL -o "$work/$name" "$url" || fh_die "cannot download $url: publish the release first"
+curl -sfL -o "$work/$name" "$url/$name" || fh_die "cannot download $name: publish a public release first"
+curl -sfL -o "$work/SHA256SUMS" "$url/SHA256SUMS" || fh_die "cannot download release checksums"
 sha="$(shasum -a 256 "$work/$name" | awk '{ print $1 }')"
+
+grep -Fxq "$sha  $name" "$work/SHA256SUMS" || fh_die "image does not match the release checksum"
 
 tap="${FH_TAP_DIR:-$ROOT/../homebrew-apps}"
 if [[ -d "$tap/.git" ]]; then
@@ -43,9 +48,9 @@ fi
 
 cask="$tap/Casks/freehand-rust.rb"
 mkdir -p "$tap/Casks"
-sed -e "s|^  version \".*\"|  version \"$version\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" \
+sed -e "s|@REPO@|$repo|g" -e "s|@VERSION@|$version|" -e "s|@SHA256@|$sha|" \
     "$ROOT/packaging/homebrew/freehand-rust.rb" > "$cask"
-grep -q "^  version \"$version\"" "$cask" && grep -q "^  sha256 \"$sha\"" "$cask" || fh_die "cannot set the version in $cask"
+grep -Fq "$sha" "$cask" || fh_die "cannot set the checksum in $cask"
 ruby -c "$cask" >/dev/null || fh_die "$cask is not valid Ruby"
 
 if [[ -z "$(git -C "$tap" status --porcelain)" ]]; then

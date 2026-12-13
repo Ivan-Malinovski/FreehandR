@@ -25,7 +25,7 @@ next_version() {
     printf '%s-r%d\n' "$upstream" $((10#$rev + 1))
 }
 
-mode=write
+mode="write"
 case "${1:-}" in
     --next) [[ $# == 3 ]] || fh_die "usage: --next <current> <upstream>"; next_version "$2" "$3"; exit 0 ;;
     --print) mode=print ;;
@@ -33,8 +33,13 @@ case "${1:-}" in
     *) fh_die "unknown option $1" ;;
 esac
 
-upstream="$(git -C "$ROOT" show refs/heads/Upstream:src/freehand/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p')"
-[[ -n "$upstream" ]] || fh_die "cannot read __version__ on the Upstream branch"
+if git -C "$ROOT" show-ref --verify --quiet refs/heads/Upstream; then
+    upstream="$(git -C "$ROOT" show refs/heads/Upstream:src/freehand/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p')"
+else
+    # A single-branch clone can release a new revision without changing the Python version it tracks.
+    upstream="$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' "$ROOT/src/runtime/agent.rs")"
+fi
+[[ "$upstream" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fh_die "cannot read the upstream version"
 current="$(fh_version "$ROOT/Cargo.toml")"
 next="$(next_version "$current" "$upstream")"
 if [[ $mode == print ]]; then
@@ -42,15 +47,18 @@ if [[ $mode == print ]]; then
     exit 0
 fi
 
-sed -i '' -e "/^\[package\]/,/^\[/ s|^version = \".*\"|version = \"$next\"|" "$ROOT/Cargo.toml"
-sed -i '' -e "s|^pub const VERSION: &str = \".*\";|pub const VERSION: \&str = \"$upstream\";|" \
+# BSD sed requires a separate empty backup suffix; GNU sed does not accept one.
+inplace=(-i)
+if [[ "$(uname -s)" == Darwin ]]; then inplace+=(""); fi
+sed "${inplace[@]}" -e "/^\[package\]/,/^\[/ s|^version = \".*\"|version = \"$next\"|" "$ROOT/Cargo.toml"
+sed "${inplace[@]}" -e "s|^pub const VERSION: &str = \".*\";|pub const VERSION: \&str = \"$upstream\";|" \
     "$ROOT/src/runtime/agent.rs"
 [[ "$(fh_version "$ROOT/Cargo.toml")" == "$next" ]] || fh_die "cannot write $next into Cargo.toml"
 grep -q "^pub const VERSION: &str = \"$upstream\";" "$ROOT/src/runtime/agent.rs" || fh_die "cannot write agent.rs"
 (cd "$ROOT" && cargo metadata --format-version 1 >/dev/null) || fh_die "cannot update Cargo.lock"
 # The two root entries in the npm lockfile precede the first dependency. Leave dependency versions alone.
 for manifest in "$ROOT"/desktop/package{,-lock}.json; do
-    sed -i '' -e "1,/\"devDependencies\"/ s|\"version\": \"[^\"]*\"|\"version\": \"$next\"|" "$manifest"
+    sed "${inplace[@]}" -e "1,/\"devDependencies\"/ s|\"version\": \"[^\"]*\"|\"version\": \"$next\"|" "$manifest"
     grep -Fq "\"version\": \"$next\"" "$manifest" || fh_die "cannot write $next into $manifest"
 done
 fh_say "Version $current -> $next (upstream $upstream)"

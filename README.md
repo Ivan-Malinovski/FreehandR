@@ -9,6 +9,21 @@ commit and the remaining differences.
 > **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
 > Use a container or a VM for projects you do not trust. Only enable hooks, skills and MCP servers you trust.
 
+## Install a release
+
+Choose a version from [GitHub Releases](https://github.com/Xanawer/FreehandR/releases). While the repository
+is private, sign in with an account that has access. If no build is available for your platform, build from
+source below. Download the installer **and `SHA256SUMS` from the same release** to a fresh folder, then follow
+the verification and installation commands in that release's notes.
+
+- **Linux x86-64** (glibc 2.35+): the `.tar.gz` contains `freehandr` for the terminal, ACP and local browser.
+  Install it in `~/.local/bin` and ensure that directory is on your `PATH`.
+- **macOS 13+ on Apple Silicon**: for versions with a signed `.dmg`, drag `FreehandR.app` to Applications.
+  The CLI is `/Applications/FreehandR.app/Contents/MacOS/freehand`. The workbench is separate.
+
+For an older build, select its version rather than **Latest**. Quit the app and back up `~/.freehand` before
+replacing an installation. Release builds use `update` to show the download page, not to rebuild `main`.
+
 ## Run this checkout
 
 Use Rust 1.96 or newer for the default build with the native window. The smaller build without the window
@@ -237,18 +252,11 @@ reference, comparison scripts and compatibility details.
 To package the native app and the [workbench](docs/desktop.md) together for local use, build both apps and
 run `scripts/local-dmg.sh`. It verifies both bundles and writes a disk image and SHA-256 checksum in `dist/`.
 
-A release to GitHub (Apple Silicon only, macOS 13 or newer):
+## Publishing
 
-1. Commit and push every change: the release tag names the commit the app was built from.
-2. Give the notary credentials: copy `scripts/notarize.env.example` to `.env.notarize` (ignored by git) and fill it
-   in, or set `FH_NOTARIZE_ENV` to such a file. A "Developer ID Application" identity must be in the keychain.
-3. Run `scripts/publish.sh`. It builds the app signed with Developer ID and the hardened runtime, puts it in
-   `dist/freehand-rust-<version>.dmg`, has Apple notarize it, staples the ticket, creates the release `v<version>`
-   with `gh`, uploads the image and checks its size.
-   Homebrew publishing is disabled by default. Only enable it for a public release with a configured tap.
-
-`scripts/release.sh [--notarize]` makes the disk image without publishing it. The version is not bumped by these
-scripts: it follows the upstream version (see AGENTS.md).
+Use the [release workflow](.github/workflows/release.yml) for a test build, a repository release or distribution
+through a separate public downloads repository. See [Publishing FreehandR](docs/publishing.md) for versioning,
+signing, the local Mac-only publisher, GitHub Pages and Homebrew setup.
 
 ## License
 

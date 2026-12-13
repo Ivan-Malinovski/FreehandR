@@ -25,5 +25,6 @@ fh_say "Submitting to Apple (this takes a few minutes)"
 xcrun notarytool submit "$image" "${credentials[@]}" --wait
 fh_say "Stapling"
 xcrun stapler staple "$image"
+xcrun stapler validate "$image"
 spctl --assess --type open --context context:primary-signature -v "$image"
 fh_say "Notarized $image"

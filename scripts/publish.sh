@@ -13,36 +13,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 gh auth status >/dev/null 2>&1 || [[ -n "${GH_TOKEN:-}" ]] || fh_die "gh is not logged in: run gh auth login"
 gh repo view "$FH_GH_REPO" >/dev/null 2>&1 || fh_die "cannot see $FH_GH_REPO"
 fh_check_pushed "$ROOT"
-target="$(git -C "$ROOT" rev-parse HEAD)"
 
-"$ROOT/scripts/release.sh" --notarize
+FH_RELEASE_REPO="$FH_GH_REPO" "$ROOT/scripts/release.sh" --notarize
 
-version="$(fh_version "$ROOT/Cargo.toml")"
-image="$ROOT/dist/freehand-rust-$version.dmg"
-name="$(basename "$image")"
-tag="v$version"
-[[ -f "$image" ]] || fh_die "$image was not built"
-xcrun stapler validate "$image" >/dev/null 2>&1 || fh_die "$image is not notarized"
-
-notes="${FH_RELEASE_NOTES:-Download $name below, open it, and drag $FH_APP_NAME to Applications. \
-The app opens the Freehand window; the same program is the freehand command: \
-$FH_APP_NAME.app/Contents/MacOS/freehand.}"
-fh_say "Creating release $tag on $FH_GH_REPO"
-if gh release view "$tag" -R "$FH_GH_REPO" >/dev/null 2>&1; then
-    fh_say "Release $tag exists; replacing its image"
-else
-    gh release create "$tag" -R "$FH_GH_REPO" --target "$target" --latest --title "$FH_APP_NAME $version" \
-        --notes "$notes"
-fi
-gh release upload "$tag" "$image" -R "$FH_GH_REPO" --clobber
-
-url="https://github.com/$FH_GH_REPO/releases/download/$tag/$name"
-remote_size="$(gh release view "$tag" -R "$FH_GH_REPO" --json assets \
-    --jq ".assets[] | select(.name == \"$name\") | .size")"
-local_size="$(stat -f %z "$image")"
-[[ "$remote_size" == "$local_size" ]] || fh_die "uploaded size $remote_size differs from $local_size"
-fh_say "Published $url"
+"$ROOT/scripts/github-release.sh" repository macos
 
 if [[ "${FH_SKIP_TAP:-1}" != "1" ]]; then
-    "$ROOT/scripts/update-tap.sh"
+    FH_DOWNLOADS_REPO="$FH_GH_REPO" "$ROOT/scripts/update-tap.sh"
 fi

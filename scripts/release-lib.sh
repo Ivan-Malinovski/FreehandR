@@ -1,10 +1,9 @@
-# Shared by the release scripts (after ../localcron/scripts/release-lib.sh).
-FH_APP_NAME="FreehandR"
-# not the Python desktop app's id (com.microsoft.freehand): this is another program
-FH_BUNDLE_ID="io.github.xanawer.freehandr"
+# shellcheck shell=bash
+# Constants shared by the release scripts.
+# shellcheck disable=SC2034
+readonly FH_APP_NAME="FreehandR" FH_BUNDLE_ID="io.github.xanawer.freehandr" FH_MIN_MACOS="13.0"
 FH_GH_REPO="${FH_GH_REPO:-Xanawer/FreehandR}"
 FH_TAP_REPO="${FH_TAP_REPO:-Xanawer/homebrew-apps}"
-FH_MIN_MACOS="13.0"
 
 # The version of [package] in Cargo.toml.
 fh_version() {
@@ -35,8 +34,7 @@ fh_developer_id() {
     if [[ -n "$team" ]]; then
         found="$(security find-identity -v -p codesigning 2>/dev/null | awk -v want="($team)" '
             /Developer ID Application/ && index($0, want) { print $2; exit }')"
-    fi
-    if [[ -z "$found" ]]; then
+    else
         found="$(security find-identity -v -p codesigning 2>/dev/null | awk '
             /Developer ID Application/ { print $2; exit }')"
     fi
@@ -60,7 +58,7 @@ fh_notary_credentials() {
 fh_check_pushed() {
     local root="$1" dirty ahead behind
     git -C "$root" fetch -q origin main || fh_die "cannot fetch origin main"
-    dirty="$(git -C "$root" status --porcelain --untracked-files=no)"
+    dirty="$(git -C "$root" status --porcelain)"
     [[ -z "$dirty" ]] || fh_die "uncommitted changes would be in the image but not in the tag; commit and push them:"$'\n'"$dirty"
     ahead="$(git -C "$root" rev-list --count origin/main..HEAD)"
     [[ "$ahead" == 0 ]] || fh_die "$ahead commit(s) are not on GitHub, so the tag would not have them: git push origin main"

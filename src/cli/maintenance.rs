@@ -299,9 +299,9 @@ pub(super) fn update(check: bool, all: bool) -> i32 {
             }
         }
     }
+    let repo = option_env!("FH_RELEASE_REPO").unwrap_or("Xanawer/FreehandR");
     println!(
-        "Freehand {RUST_VERSION} (Rust). Download the latest build from \
-        https://github.com/Xanawer/FreehandR/releases"
+        "Freehand {RUST_VERSION} (Rust). Download the latest build from https://github.com/{repo}/releases/latest"
     );
     0
 }

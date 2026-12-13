@@ -17,6 +17,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ "$(uname -m)" == arm64 ]] || fh_die "the release DMG requires an Apple Silicon Mac"
 version="$(fh_version "$ROOT/Cargo.toml")"
 "$ROOT/scripts/build-app.sh" --developer-id
 
@@ -24,11 +25,12 @@ mkdir -p "$ROOT/dist"
 DMG="$ROOT/dist/freehand-rust-$version.dmg"
 fh_say "Making $DMG"
 staging="$(mktemp -d)"
+trap 'rm -rf "$staging"' EXIT
 ditto "$ROOT/build/$FH_APP_NAME.app" "$staging/$FH_APP_NAME.app"
 ln -s /Applications "$staging/Applications"
 rm -f "$DMG"
 hdiutil create -quiet -volname "$FH_APP_NAME $version" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$DMG"
-rm -rf "$staging"
+hdiutil verify -quiet "$DMG"
 
 if [[ $notarize == 1 ]]; then
     "$ROOT/scripts/notarize.sh" "$DMG"
