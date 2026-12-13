@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build "Freehand Rust.app": the freehand program, opened by Finder as the window (`freehand app`).
+# Build "FreehandR.app": the freehand program, opened by Finder as the window (`freehand app`).
 #
 #   scripts/build-app.sh [--developer-id] [--out <dir>]
 #

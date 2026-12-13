@@ -90,12 +90,12 @@ mod tests {
 
     #[test]
     fn locate_beside_the_app_or_in_the_build_and_never_search_the_project() {
-        let app = Path::new("/Apps/Freehand Rust.app/Contents/MacOS/freehand");
+        let app = Path::new("/Apps/FreehandR.app/Contents/MacOS/freehand");
         let workbench = Path::new("/Apps").join(MAC_APP);
         assert_eq!(candidates(app), std::slice::from_ref(&workbench));
         let bundled = Path::new("/Apps/Freehand Workbench.app/Contents/Resources/freehand/freehand");
         assert_eq!(candidates(bundled), [workbench]);
-        let built_app = Path::new("/repo/build/Freehand Rust.app/Contents/MacOS/freehand");
+        let built_app = Path::new("/repo/build/FreehandR.app/Contents/MacOS/freehand");
         assert!(candidates(built_app).iter().any(|p| p.starts_with("/repo/build/workbench")));
         let linux = Path::new("/opt/Freehand/resources/freehand/freehand");
         assert_eq!(candidates(linux), [Path::new("/opt/Freehand").join(LINUX_APP)]);

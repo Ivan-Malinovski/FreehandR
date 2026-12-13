@@ -25,7 +25,7 @@
     "tar@<=8.0.1": "^8.0.5"
   },
   "build": {
-    "appId": "org.freehand.rust.workbench",
+    "appId": "io.github.xanawer.freehandr.workbench",
     "files": [
       "main.js",
       "preload.js",

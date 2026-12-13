@@ -46,14 +46,14 @@ const MAC: bool = cfg!(target_os = "macos");
 /// Open the window in *start*, or on *session* when one is given.
 pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Freehand")
+        .with_title("FreehandR")
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([760.0, 480.0]);
     if MAC {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    match eframe::run_native("Freehand", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start, session))))) {
+    match eframe::run_native("FreehandR", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start, session))))) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("The window could not open: {e}");

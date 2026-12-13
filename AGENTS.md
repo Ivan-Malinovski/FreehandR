@@ -61,8 +61,8 @@ Both values must be `True`.
 ## Release
 
 1. `scripts/bump-version.sh`, commit, `git push origin main`.
-2. `scripts/publish.sh`: builds, signs and notarizes the disk image, creates the GitHub release `v<version>` and
-   updates the Homebrew cask in `shchahrykovich/homebrew-apps` (`scripts/update-tap.sh`).
+2. `scripts/publish.sh`: builds, signs and notarizes the disk image, creates the GitHub release `v<version>` in
+   `Xanawer/FreehandR`. Homebrew publishing is opt-in for public releases.
    `FH_RELEASE_NOTES` sets the release text.
 - Lines are at most 120 characters (`tests/repo_rules.rs` checks the Rust files). Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.freehand/auth.json` to a log, transcript or test fixture.

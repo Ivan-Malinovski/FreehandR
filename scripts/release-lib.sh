@@ -1,9 +1,9 @@
 # Shared by the release scripts (after ../localcron/scripts/release-lib.sh).
-FH_APP_NAME="Freehand Rust"
+FH_APP_NAME="FreehandR"
 # not the Python desktop app's id (com.microsoft.freehand): this is another program
-FH_BUNDLE_ID="io.github.shchahrykovich.freehand-rust"
-FH_GH_REPO="${FH_GH_REPO:-shchahrykovich/FreeHand-Rust}"
-FH_TAP_REPO="${FH_TAP_REPO:-shchahrykovich/homebrew-apps}"
+FH_BUNDLE_ID="io.github.xanawer.freehandr"
+FH_GH_REPO="${FH_GH_REPO:-Xanawer/FreehandR}"
+FH_TAP_REPO="${FH_TAP_REPO:-Xanawer/homebrew-apps}"
 FH_MIN_MACOS="13.0"
 
 # The version of [package] in Cargo.toml.

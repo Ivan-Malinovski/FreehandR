@@ -25,7 +25,7 @@ On macOS, verify the bundle signature, packaged licenses and CLI version with
 
 The first build downloads Electron and packages a locked Cargo release. It writes a local app under
 `build/workbench/`. It never publishes a release. On macOS the app is ad hoc signed for local use.
-You can keep **Freehand Workbench.app** beside **Freehand Rust.app**. On Linux keep the unpacked directory
+You can keep **Freehand Workbench.app** beside **FreehandR.app**. On Linux keep the unpacked directory
 together. For another location, set `FREEHAND_WORKBENCH` to the absolute path of the workbench executable.
 There is no automatic updater. Rebuild the app when updating the checkout.
 

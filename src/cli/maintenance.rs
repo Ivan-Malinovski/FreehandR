@@ -274,7 +274,7 @@ pub(super) fn update() -> i32 {
         );
         return 0;
     }
-    if exe.ancestors().any(|p| p.ends_with("Freehand Rust.app")) {
+    if exe.ancestors().any(|p| p.ends_with("FreehandR.app")) {
         if let Some(brew) = util::which("brew") {
             let args = ["list", "--cask", "--versions", "freehand-rust"];
             let owned = process::capture(Command::new(&brew).args(args), &[], Duration::from_secs(30), 4096)
@@ -292,7 +292,7 @@ pub(super) fn update() -> i32 {
     }
     println!(
         "Freehand {RUST_VERSION} (Rust). Download the latest build from \
-        https://github.com/shchahrykovich/FreeHand-Rust/releases"
+        https://github.com/Xanawer/FreehandR/releases"
     );
     0
 }

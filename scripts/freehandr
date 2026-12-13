@@ -1,0 +1,6 @@
+#!/bin/sh
+# Finder opens the GUI with no arguments. An explicit end of options selects the terminal UI.
+if [ "$#" -eq 0 ]; then
+    set -- --
+fi
+exec "$HOME/Applications/FreehandR.app/Contents/MacOS/freehand" "$@"

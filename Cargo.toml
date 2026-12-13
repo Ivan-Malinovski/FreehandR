@@ -6,6 +6,7 @@ rust-version = "1.95"
 description = "An agent harness that leaves the decisions to the model, including what stays in its context (Rust port)."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/Xanawer/FreehandR"
 # The Python original lives on the Upstream branch of this repository; PORTING.md names the upstream commit.
 
 [[bin]]

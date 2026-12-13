@@ -40,11 +40,11 @@ if [ "$1" = verify ]; then
 fi
 while [ "$1" != -srcfolder ]; do shift; done
 test "$(readlink "$2/Applications")" = /Applications
-test -d "$2/Freehand Rust.app" && test -d "$2/Freehand Workbench.app"
+test -d "$2/FreehandR.app" && test -d "$2/Freehand Workbench.app"
 for output in "$@"; do :; done
 echo image > "$output"
 """)
-        native = self.root / "build/Freehand Rust.app/Contents/MacOS/freehand"
+        native = self.root / "build/FreehandR.app/Contents/MacOS/freehand"
         shell = self.root / "build/workbench/mac-arm64/Freehand Workbench.app"
         self.bundled = shell / "Contents/Resources/freehand/freehand"
         for exe in native, self.bundled:

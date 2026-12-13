@@ -3,8 +3,8 @@
 #
 #   scripts/publish.sh
 #
-# Every change must be committed and pushed first: the tag names the commit the image was built from. At the end
-# the Homebrew tap gets the new version (scripts/update-tap.sh); FH_SKIP_TAP=1 leaves it.
+# Every change must be committed and pushed first: the tag names the commit the image was built from. Set
+# FH_SKIP_TAP=0 to also update a configured Homebrew tap after a public release.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=release-lib.sh
@@ -37,11 +37,12 @@ fi
 gh release upload "$tag" "$image" -R "$FH_GH_REPO" --clobber
 
 url="https://github.com/$FH_GH_REPO/releases/download/$tag/$name"
-remote_size="$(curl -sfIL "$url" | awk 'tolower($1) == "content-length:" { n = $2 } END { gsub(/\r/, "", n); print n }')"
+remote_size="$(gh release view "$tag" -R "$FH_GH_REPO" --json assets \
+    --jq ".assets[] | select(.name == \"$name\") | .size")"
 local_size="$(stat -f %z "$image")"
 [[ "$remote_size" == "$local_size" ]] || fh_die "uploaded size $remote_size differs from $local_size"
 fh_say "Published $url"
 
-if [[ "${FH_SKIP_TAP:-}" != "1" ]]; then
+if [[ "${FH_SKIP_TAP:-1}" != "1" ]]; then
     "$ROOT/scripts/update-tap.sh"
 fi

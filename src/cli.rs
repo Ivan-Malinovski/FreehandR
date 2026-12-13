@@ -1483,7 +1483,7 @@ mod tests {
 
     #[test]
     fn the_program_in_an_app_bundle_opens_the_window_when_given_nothing() {
-        let bundled = Path::new("/Applications/Freehand Rust.app/Contents/MacOS/freehand");
+        let bundled = Path::new("/Applications/FreehandR.app/Contents/MacOS/freehand");
         assert!(opened_as_app(Some(bundled), &[]));
         // older macOS adds a process serial number when Finder opens an app
         assert!(opened_as_app(Some(bundled), &["-psn_0_12345".to_string()]));

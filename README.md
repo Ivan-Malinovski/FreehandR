@@ -1,7 +1,8 @@
-# Freehand (Rust)
+# FreehandR
 
-[Freehand](https://github.com/microsoft/FreeHand) gives the model a short prompt, a single `bash` tool and
-the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
+FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-Rust) of
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
+`bash` tool and the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
 share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.md) track the exact upstream
 commit and the remaining differences.
 
@@ -36,25 +37,27 @@ tested on ARM64 Linux with musl. [GitHub Copilot](docs/copilot.md) uses the offi
 adapter. [Harbor](docs/harbor.md) uses Python on the benchmark host. The optional
 [desktop workbench](docs/desktop.md) uses Node.js and Electron.
 
-## Install a published macOS release
+## Install FreehandR on macOS
 
-On Apple Silicon with macOS 13 or newer, review the [Homebrew tap](https://github.com/shchahrykovich/homebrew-apps)
-before trusting it. Homebrew installs the published `Freehand Rust.app` and `freehand` command. Changes in this
-checkout are available when you build from source.
+On an Apple Silicon Mac, build the native window and copy it into your Applications folder.
+The optional [desktop workbench](docs/desktop.md) can sit alongside it.
 
 ```sh
-brew tap shchahrykovich/apps
-brew trust shchahrykovich/apps
-brew install --cask freehand-rust
+scripts/build-app.sh
+mkdir -p "$HOME/Applications" "$HOME/.local/bin"
+ditto build/FreehandR.app "$HOME/Applications/FreehandR.app"
+install -m 755 scripts/freehandr "$HOME/.local/bin/freehandr"
+open "$HOME/Applications/FreehandR.app"
 ```
 
-Use `brew upgrade --cask freehand-rust` to upgrade, or get a disk image from the
-[releases](https://github.com/shchahrykovich/FreeHand-Rust/releases).
+With `~/.local/bin` on your PATH, use `freehandr` in place of `freehand` in the examples below.
+The launcher preserves an existing `freehand` installation. Both use the same sign-in, provider defaults
+and sessions in `~/.freehand` unless you set `FREEHAND_HOME`.
 
 ## Sign in
 
 ```bash
-freehand login                   # ChatGPT plan, through the browser
+freehand login --default         # sign in through the browser and use ChatGPT for new sessions
 freehand login openai            # or save an API key: openai, anthropic, openrouter, deepseek, gemini, ...
 freehand status                  # what is signed in
 ```
@@ -147,9 +150,8 @@ reference, comparison scripts and compatibility details.
 
 ## The macOS app
 
-`scripts/build-app.sh` builds `build/Freehand Rust.app` (ad-hoc signed: it runs on this Mac). Opened from Finder,
-the program in it opens the window; in a terminal, `Freehand Rust.app/Contents/MacOS/freehand` is the usual command.
-Its bundle id is `io.github.shchahrykovich.freehand-rust`.
+`scripts/build-app.sh` builds and signs `build/FreehandR.app` for local use. Its bundle ID is
+`io.github.xanawer.freehandr`. Finder opens the native window. The `freehandr` command opens the terminal UI.
 
 To package the native app and the [workbench](docs/desktop.md) together for local use, build both apps and
 run `scripts/local-dmg.sh`. It verifies both bundles and writes a disk image and SHA-256 checksum in `dist/`.
@@ -161,9 +163,8 @@ A release to GitHub (Apple Silicon only, macOS 13 or newer):
    in, or set `FH_NOTARIZE_ENV` to such a file. A "Developer ID Application" identity must be in the keychain.
 3. Run `scripts/publish.sh`. It builds the app signed with Developer ID and the hardened runtime, puts it in
    `dist/freehand-rust-<version>.dmg`, has Apple notarize it, staples the ticket, creates the release `v<version>`
-   with `gh`, uploads the image and checks its size. Last, `scripts/update-tap.sh` writes the new version and sha256
-   into `Casks/freehand-rust.rb` of [shchahrykovich/homebrew-apps](https://github.com/shchahrykovich/homebrew-apps)
-   (from `packaging/homebrew/freehand-rust.rb`) and pushes it.
+   with `gh`, uploads the image and checks its size.
+   Homebrew publishing is disabled by default. Only enable it for a public release with a configured tap.
 
 `scripts/release.sh [--notarize]` makes the disk image without publishing it. The version is not bumped by these
 scripts: it follows the upstream version (see AGENTS.md).
