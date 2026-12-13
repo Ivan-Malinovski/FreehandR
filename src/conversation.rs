@@ -134,6 +134,10 @@ pub struct Conversation {
 impl Conversation {
     /// The session's history from log/journal.jsonl (and task.md for a session started with a task).
     pub fn load(dir: &Path) -> Conversation {
+        Self::history(dir, false)
+    }
+
+    pub(crate) fn history(dir: &Path, running: bool) -> Conversation {
         let mut c = Conversation::default();
         let journal = crate::export::active_events(dir);
         let mut pictures = crate::export::pictures(dir);
@@ -218,6 +222,9 @@ impl Conversation {
                 }
                 _ => {}
             }
+        }
+        if running {
+            return c;
         }
         // a session that stopped mid-turn: the work has no end
         if let Some(Entry::Work(w)) = c.entries.last_mut() {

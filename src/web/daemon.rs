@@ -20,12 +20,17 @@ pub(super) fn build() -> io::Result<String> {
         }
     }
     use sha2::{Digest, Sha256};
+    // The native window can ask for the same daemon on every turn. Hash its executable only once.
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(build) = BUILD.get() {
+        return Ok(build.clone());
+    }
     let mut hash = Sha256::new();
     io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize())[..16].to_string())
+    Ok(BUILD.get_or_init(|| format!("{:x}", hash.finalize())[..16].to_string()).clone())
 }
 
-fn state() -> Option<Value> {
+pub(super) fn state() -> Option<Value> {
     let path = auth::home().join("web.json");
     if !path.symlink_metadata().ok()?.is_file() {
         return None;

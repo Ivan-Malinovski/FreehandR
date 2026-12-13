@@ -5,6 +5,7 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
+mod desktop;
 mod draft;
 mod recovery;
 mod suggestion;
@@ -47,6 +48,10 @@ pub fn save_config(agent: &Agent, dir: &Path, keys: &[&str]) {
 /// Switch a session to another model. With a gateway the model's name picks the API; otherwise the session stays on
 /// its own API. The default model of new sessions changes too when they use the same API.
 pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), String> {
+    change_model(agent, dir, model, true)
+}
+
+fn change_model(agent: &mut Agent, dir: &Path, model: &str, save_default: bool) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
     let (provider, settings) = model_settings(agent, model);
@@ -72,7 +77,10 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
             "service_tier",
         ],
     );
-    session::save_session_setting(&agent.cfg, "model", json!(model))
+    if save_default {
+        session::save_session_setting(&agent.cfg, "model", json!(model))?;
+    }
+    Ok(())
 }
 
 /// ACP uses the same protocol and model limits but never writes the connection's default model.
@@ -156,6 +164,7 @@ pub struct Chat {
     agent: Option<Agent>,
     shared: Option<Arc<Shared>>,
     rx: Option<Receiver<Msg>>,
+    background: Option<desktop::Background>,
     /// Model and effort chosen before the session exists.
     overrides: Map<String, Value>,
     /// The next message is the session's first: it carries the context block.
@@ -192,6 +201,7 @@ impl Chat {
             agent: None,
             shared: None,
             rx: None,
+            background: None,
             overrides,
             fresh: true,
             loose: false,
@@ -218,7 +228,8 @@ impl Chat {
         agent.log_to_stderr = false;
         agent.steerable = true;
         agent.login_hint = "Settings › Sign in".into();
-        agent.start()?;
+        let working = util::FileLock::held(&dir.join(".state/session.lock"));
+        agent.start_with_repair(!working)?;
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
         crate::hooks::attach(&mut agent, &cwd);
@@ -230,7 +241,7 @@ impl Chat {
             dir: Some(dir.to_path_buf()),
             cwd,
             project,
-            conv: Conversation::load(dir),
+            conv: Conversation::history(dir, working),
             cfg: agent.cfg.clone(),
             status,
             title,
@@ -246,6 +257,7 @@ impl Chat {
             shared: Some(agent.shared.clone()),
             agent: Some(agent),
             rx: None,
+            background: None,
             overrides: Map::new(),
             fresh,
             loose: false,
@@ -253,7 +265,7 @@ impl Chat {
     }
 
     pub fn busy(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.background.is_some()
     }
 
     pub fn model(&self) -> String {
@@ -322,7 +334,23 @@ impl Chat {
         }
     }
 
+    fn ensure_session(&mut self) -> Result<(), String> {
+        if self.dir.is_none() {
+            let cwd = (!self.loose).then_some(self.cwd.as_path());
+            let d =
+                session::create_for(cwd, true, &self.overrides, self.project, true, None).map_err(|e| e.to_string())?;
+            let opened = Chat::open(&d)?;
+            let conv = std::mem::take(&mut self.conv);
+            *self = opened;
+            self.conv = conv;
+        }
+        Ok(())
+    }
+
     pub fn send_draft(&mut self, draft: &Draft, notify: Notify) -> Result<(), String> {
+        if self.background.is_some() {
+            return self.send_desktop(draft, notify, true);
+        }
         if draft.is_empty() {
             return Ok(());
         }
@@ -334,15 +362,7 @@ impl Chat {
             self.pending.push_back(draft.clone());
             return Ok(());
         }
-        if self.dir.is_none() {
-            let cwd = (!self.loose).then_some(self.cwd.as_path());
-            let d =
-                session::create_for(cwd, true, &self.overrides, self.project, true, None).map_err(|e| e.to_string())?;
-            let opened = Chat::open(&d)?;
-            let conv = std::mem::take(&mut self.conv);
-            *self = opened;
-            self.conv = conv;
-        }
+        self.ensure_session()?;
         let dir = self.dir.clone().unwrap();
         self.refresh();
         self.question = None;
@@ -427,13 +447,23 @@ impl Chat {
 
     /// Stop the running turn; the command it runs is killed.
     pub fn stop(&self) {
-        if let (true, Some(shared)) = (self.busy(), &self.shared) {
+        let _ = self.try_stop();
+    }
+
+    pub(crate) fn try_stop(&self) -> Result<(), String> {
+        if let Some(bg) = &self.background {
+            bg.client.post("interrupt", json!({}))?;
+        } else if let (true, Some(shared)) = (self.busy(), &self.shared) {
             shared.cancel();
         }
+        Ok(())
     }
 
     /// Take what the worker reported. True when something changed.
     pub fn poll(&mut self) -> bool {
+        if self.background.is_some() {
+            return self.poll_background();
+        }
         let mut changed = false;
         if let Some(names) = &self.named {
             match names.try_recv() {
@@ -553,6 +583,9 @@ impl Chat {
             }
             return Ok(());
         }
+        if let Some(bg) = &self.background {
+            bg.client.post("config", json!({"key":key,"value":on}))?;
+        }
         let Some(agent) = self.agent.as_mut() else {
             self.options.insert(key.into(), json!(on));
             return Ok(());
@@ -572,7 +605,7 @@ impl Chat {
         match (self.agent.as_mut(), &self.dir) {
             (Some(agent), Some(dir)) => {
                 self.question = None;
-                switch_model(agent, dir, model)?;
+                change_model(agent, dir, model, false)?;
                 self.cfg = agent.cfg.clone();
             }
             (None, Some(_)) => return Err("Wait until the model has finished, or stop it.".into()),

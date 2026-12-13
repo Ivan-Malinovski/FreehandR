@@ -5,6 +5,8 @@ use super::models;
 use eframe::egui;
 use egui::{Color32, Image, ImageSource, Response, Sense, Ui, Vec2};
 
+const STAR: &str = "M12 2.8l2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9z";
+
 /// The paths of web/app.js `ICONS`, for the icons this window uses.
 const PATHS: &[(&str, &str)] = &[
     ("more", "M5 12h.01M12 12h.01M19 12h.01"),
@@ -12,6 +14,8 @@ const PATHS: &[(&str, &str)] = &[
     ("moreVertical", "M12 5h.01M12 12h.01M12 19h.01"),
     ("stop", "M8.5 8.5h7v7h-7z"),
     ("close", "M6 6l12 12M18 6L6 18"),
+    ("star", STAR),
+    ("starFilled", STAR),
     ("check", "M5 12.5l4.5 4.5L19 7.5"),
     ("plus", "M12 5v14M5 12h14"),
     ("search", "M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0zM20 20l-4.4-4.4"),
@@ -63,8 +67,9 @@ const PATHS: &[(&str, &str)] = &[
 fn svg(name: &str) -> String {
     let d = PATHS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d).unwrap_or("");
     let width = if name.starts_with("more") { "2.6" } else { "1.7" };
+    let fill = if name == "starFilled" { "#ffffff" } else { "none" };
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"24\" height=\"24\" fill=\"none\" \
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"24\" height=\"24\" fill=\"{fill}\" \
          stroke=\"#ffffff\" stroke-width=\"{width}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\
          <path d=\"{d}\"/></svg>"
     )

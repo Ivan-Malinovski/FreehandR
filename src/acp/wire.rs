@@ -1,6 +1,6 @@
 //! Only protocol frames go to stdout. A slow reader applies backpressure to replay, and when it disappears
 //! even a sender waiting on a full channel is released when the writer drops its receiver.
-use super::{Server, MAX_BYTES};
+use super::{codex::Catalog, Server, MAX_BYTES};
 use crate::{pyjson, util::Obj};
 use serde_json::Value;
 use std::sync::{
@@ -106,17 +106,18 @@ fn read(server: &mut Server, gone: &AtomicBool) {
     }
 }
 
-pub(crate) fn run(overrides: Obj) -> i32 {
+pub(crate) fn run(mut overrides: Obj, catalog: Option<&std::path::Path>) -> i32 {
     let catalog = if crate::runtime::cliproxy::active(&overrides) {
-        match super::catalog::Catalog::proxy(&overrides) {
-            Ok(pool) => Some(pool),
-            Err(message) => {
-                eprintln!("freehand acp: {message}");
-                return 2;
-            }
-        }
+        Catalog::proxy(&overrides).map(Some)
     } else {
-        None
+        catalog.map(|path| Catalog::load(path, &mut overrides)).transpose().map_err(str::to_owned)
+    };
+    let catalog = match catalog {
+        Ok(catalog) => catalog,
+        Err(message) => {
+            eprintln!("freehand acp: {message}");
+            return 2;
+        }
     };
     // SAFETY: the signal handler only sets a static atomic flag. This subcommand owns the process.
     unsafe {

@@ -70,7 +70,7 @@ impl Conversation {
             .filter(|e| e["kind"] == "user" && e["queued"] != true && e["context_only"] != true)
             .count()
     }
-    pub fn send(self: &Arc<Self>, text: &str, images: Images, mode: &str) -> Result<&'static str> {
+    pub fn send(self: &Arc<Self>, text: &str, images: Images, mode: &str, native: bool) -> Result<(&'static str, u64)> {
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
             return Err(Error::refused("The message is empty."));
@@ -83,7 +83,8 @@ impl Conversation {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::missing());
         }
-        let Some(session) = v.session.as_ref() else {
+        let before = v.seq;
+        let Some(session) = v.session.as_mut() else {
             let mut stored = vec![];
             for (name, raw) in &images {
                 let path = inputs::store_image(&self.dir.join(".state/queue"), raw)?;
@@ -96,13 +97,20 @@ impl Conversation {
             v.queue.push(FollowUp { entry, text, images });
             let state = self.state_of(&v);
             self.emit(&mut v, json!({"type":"queue_changed","state":state}));
-            return Ok("queued");
+            return Ok(("queued", before));
         };
         if locked(&self.dir) {
             return Err(Error::refused(
                 "The model is working on this session in another \
             Freehand window or terminal. Your message stays in the input: send it once that turn is done.",
             ));
+        }
+        if native {
+            // A native picker changes the session files between turns, not this cached controller.
+            session.agent.load_config();
+            let provider = session.agent.cfg.get("provider").and_then(Value::as_str);
+            session.agent.provider = crate::runtime::providers::get(provider).map_err(Error::refused)?;
+            session.agent.load_prompt();
         }
         if let Some(e) = session::credentials_problem(&session.agent.cfg) {
             return Err(Error::refused(e));
@@ -119,7 +127,7 @@ impl Conversation {
         self.emit(&mut v, json!({"type":"user","text":text,"images":images.len(),"n":n}));
         let c = self.clone();
         *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, text, images)));
-        Ok("started")
+        Ok(("started", before))
     }
 
     pub fn unqueue(&self, text: &str, id: &str) -> Result<Value> {

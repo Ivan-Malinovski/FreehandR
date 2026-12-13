@@ -1980,10 +1980,11 @@ because waiting does not start a server"),
         let mut f = std::fs::File::create(&outfile)?;
         f.write_all(format!("$ {cmd}\n").as_bytes())?;
         f.flush()?;
+        let filtered = super::cliproxy::rtk_command(&self.cfg, &cmd);
         let mut command = Command::new(&shell);
         command
             .arg("-lc")
-            .arg(&cmd)
+            .arg(filtered.as_ref().unwrap_or(&cmd))
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(f.try_clone()?)
@@ -2132,6 +2133,11 @@ because waiting does not start a server"),
 
     /// Load state, config and prompt. Returns whether an earlier run of this session was resumed.
     pub fn start(&mut self) -> Result<bool, String> {
+        self.start_with_repair(true)
+    }
+
+    /// A reader joining a running turn must not repair a tool call whose result is still pending.
+    pub(crate) fn start_with_repair(&mut self, repair: bool) -> Result<bool, String> {
         let resumed = self.load_state()?;
         self.state_loaded = true;
         self.load_config();
@@ -2139,7 +2145,7 @@ because waiting does not start a server"),
         self.provider = providers::get(name.as_deref())?;
         self.load_prompt();
         self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
-        if resumed {
+        if resumed && repair {
             self.repair_tool_pairs();
         }
         Ok(resumed)

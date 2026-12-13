@@ -1,7 +1,7 @@
 //! ACP v1, newline-delimited JSON-RPC. Sessions can work concurrently. An editor never receives an
 //! underlying provider or MCP error, which could contain a private URL or an authorization header.
 mod broker;
-mod catalog;
+mod codex;
 mod content;
 mod wire;
 pub(crate) use broker::worker;
@@ -147,12 +147,12 @@ struct Server {
     replies: Replies,
     sessions: HashMap<String, Conversation>,
     overrides: Obj,
-    catalog: Option<catalog::Catalog>,
+    catalog: Option<codex::Catalog>,
     initialized: bool,
 }
 
 impl Server {
-    fn new(wire: wire::Output, overrides: Obj, catalog: Option<catalog::Catalog>) -> Self {
+    fn new(wire: wire::Output, overrides: Obj, catalog: Option<codex::Catalog>) -> Self {
         let replies = Replies { wire, pending: Arc::default() };
         Self { replies, sessions: HashMap::new(), overrides, catalog, initialized: false }
     }
@@ -211,17 +211,7 @@ impl Server {
         }
         match method {
             "session/new" | "session/load" => self.open(p, method == "session/load").map(Some),
-            "session/set_config_option" | "session/set_model" if self.catalog.is_some() => {
-                let catalog = self.catalog.as_ref().unwrap();
-                let conversation = self
-                    .sessions
-                    .get(string(p, "sessionId")?)
-                    .ok_or_else(|| Error::invalid("Unknown sessionId; create or load the session first."))?;
-                let mut guard = conversation.session.lock().unwrap();
-                let session = guard.as_mut().ok_or_else(|| Error::busy("A prompt is running in this session."))?;
-                catalog.select(&mut session.agent, method, p).map(Some)
-            }
-            "session/cancel" | "session/prompt" => {
+            "session/cancel" | "session/prompt" | "session/set_config_option" | "session/set_model" => {
                 let conv = self
                     .sessions
                     .get_mut(string(p, "sessionId")?)
@@ -229,6 +219,12 @@ impl Server {
                 if method == "session/cancel" {
                     conv.cancel();
                     return Ok(Some(json!({})));
+                }
+                if method != "session/prompt" {
+                    let catalog = self.catalog.as_ref().ok_or_else(|| Error::new(-32601, "Method not found"))?;
+                    let mut guard = conv.session.lock().unwrap();
+                    let session = guard.as_mut().ok_or_else(|| Error::busy("A prompt is running in this session."))?;
+                    return catalog.select(&mut session.agent, method, p).map(Some);
                 }
                 conv.prompt(id.clone(), &p["prompt"], self.replies.clone())?;
                 Ok(None)
@@ -283,8 +279,8 @@ impl Server {
         let broker = broker::Broker::bind(&dir, specs).map_err(|_| invalid())?;
         let mut session = Session::new(&dir, &cwd).map_err(|_| Error::failed())?;
         let mut reply = if load { json!({}) } else { json!({"sessionId":sid}) };
-        if let Some(pool) = &self.catalog {
-            pool.setup(&session.agent, &self.overrides, &mut reply)?;
+        if let Some(catalog) = &self.catalog {
+            catalog.setup(&mut session.agent, &self.overrides, load, &mut reply)?;
         }
         let mut known = mcp::servers(&session::load_settings());
         mcp::bound_servers(&mut known, &dir).map_err(|_| invalid())?;

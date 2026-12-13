@@ -210,7 +210,11 @@ pub enum Cmd {
         json: bool,
     },
     /// Connect an editor over ACP v1 on standard input and output.
-    Acp,
+    Acp {
+        /// Use a T3 Code Codex provider's cached model catalog with --api-base and --api-key-env
+        #[arg(long, value_name = "FILE")]
+        t3_codex: Option<PathBuf>,
+    },
     /// Configure MCP servers, inspect tools or call one.
     Mcp {
         #[command(subcommand)]
@@ -373,7 +377,8 @@ pub fn main(argv: Vec<String>) -> i32 {
     if args.cliproxy {
         let supported = matches!(
             args.command,
-            None | Some(Cmd::Acp) | Some(Cmd::Models { provider: None, sync: false, catalog_url: None })
+            None | Some(Cmd::Acp { t3_codex: None })
+                | Some(Cmd::Models { provider: None, sync: false, catalog_url: None })
         );
         if !supported
             || args.cont
@@ -442,7 +447,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 cmd_sessions(&action, id, all, limit, output, html, yes)
             }
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
-            Cmd::Acp => crate::acp::run(overrides),
+            Cmd::Acp { t3_codex } => crate::acp::run(overrides, t3_codex.as_deref()),
             Cmd::Web { port, no_open, background, daemon, json } => {
                 crate::web::run(port, no_open, background, daemon, json)
             }

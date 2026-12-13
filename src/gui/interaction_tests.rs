@@ -41,7 +41,7 @@ fn conversation_menu_stays_open_until_the_action_is_selected() {
     let mut action = None;
     let mut draw = |ui: &mut Ui| {
         ui.set_width(240.);
-        action = session_row(ui, &row, state, 0., &theme::palette(true));
+        action = session_row(ui, &row, state, 0., &theme::palette(true), None);
     };
     let more = pos2(225., 14.);
     let item = open_menu(&ctx, &mut draw, more, "Rename…");
@@ -233,4 +233,260 @@ fn settings_details_align_with_controls_even_for_long_accounts() {
         assert!((label.center().y - control.center().y).abs() < 3., "{label:?}, {control:?}");
         assert!(label.right() < control.left() && control.right() < 558., "{label:?}, {control:?}");
     }
+}
+
+#[test]
+fn projects_plus_offers_single_folder_and_repo_scan() {
+    for (label, scan) in [("Add a project folder…", false), ("Scan for Git repositories…", true)] {
+        let ctx = context();
+        let mut action = None;
+        let mut draw = |ui: &mut Ui| {
+            ui.set_width(240.);
+            action = projects_heading(ui, &theme::palette(true));
+        };
+        let item = open_menu(&ctx, &mut draw, pos2(228., 15.), label);
+        for pressed in [true, false] {
+            frame(&ctx, 600., pointer(item, pressed), &mut draw);
+        }
+        assert!(matches!((action, scan), (Some(Click::ScanRepos), true) | (Some(Click::AddFolder), false)));
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+}
+
+#[test]
+fn repo_picker_adds_only_checked_projects_and_leaves_the_draft_alone() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let root = auth::home().join("code");
+    for name in ["api", "org/api", "tools"] {
+        std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
+    }
+    app.open[0].draft.text = "in progress".into();
+    let start = || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let picker = repo_scan::Picker::start(
+            root.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            Arc::new(move || {
+                tx.send(()).unwrap();
+            }),
+        );
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Dialog::Repos(picker)
+    };
+    let click = |app: &mut App, label| {
+        let mut draw = |ui: &mut Ui| app.dialogs(ui, &theme::palette(true));
+        frame(&ctx, 480., vec![], &mut draw);
+        let out = frame(&ctx, 480., vec![], &mut draw);
+        let pos = text(&out, label).center();
+        for pressed in [true, false] {
+            frame(&ctx, 480., pointer(pos, pressed), &mut draw);
+        }
+    };
+    app.dialog = Some(start());
+    click(&mut app, "Cancel");
+    assert!(app.dialog.is_none());
+    assert!(store::Settings::load().projects.added.is_empty());
+    app.dialog = Some(start());
+    click(&mut app, "Clear all");
+    click(&mut app, "Add 0 projects");
+    click(&mut app, "Select all");
+    click(&mut app, "org/api");
+    click(&mut app, "Add 2 projects");
+    assert!(app.dialog.is_none());
+    let saved = store::Settings::load().projects;
+    assert_eq!(saved, app.settings.projects);
+    assert_eq!(saved.added, [root.join("tools").to_str().unwrap(), root.join("api").to_str().unwrap()]);
+    assert_eq!(app.open[app.current].draft.text, "in progress");
+}
+
+#[test]
+fn project_search_filters_in_place_and_escape_restores_the_list() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    for name in ["TextKit", "Backend"] {
+        let path = auth::home().join(name);
+        std::fs::create_dir(&path).unwrap();
+        app.settings.projects.added.push(path.display().to_string());
+    }
+    app.open[0].draft.text = "keep my draft".into();
+    app.models.insert(app.chat().provider(), ModelList::default());
+    let mut draw =
+        |events| frame(&ctx, 700., events, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()));
+    let out = draw(vec![]);
+    let search = pos2(SIDEBAR - 56., text(&out, "Projects").center().y);
+    draw(vec![Event::PointerMoved(search)]);
+    for pressed in [true, false] {
+        draw(pointer(search, pressed));
+    }
+    draw(vec![]);
+    let out = draw(vec![Event::Text("KIT".into())]);
+    text(&out, "TextKit");
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Backend")));
+    draw(vec![escape()]);
+    text(&draw(vec![]), "Backend");
+    assert_eq!(app.search, None);
+    assert_eq!(app.open[0].draft.text, "keep my draft");
+}
+
+#[test]
+fn desktop_options_persist_independently() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    assert!(app.settings.working_first && app.settings.keep_running);
+    let mut draw = |events| {
+        frame(&ctx, 900., events, |ui| {
+            ui.set_width(558.);
+            app.settings_body(ui, &theme::palette(true));
+        })
+    };
+    for heading in ["Working threads on top", "Keep running after quit"] {
+        let out = draw(vec![]);
+        let row = text(&out, heading);
+        let off = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Off" => {
+                    let pos = t.visual_bounding_rect().center();
+                    ((pos.y - row.center().y).abs() < 15.).then_some(pos)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for down in [true, false] {
+            draw(pointer(off, down));
+        }
+        let settings = store::Settings::load();
+        assert!(!settings.working_first);
+        assert_eq!(settings.keep_running, heading == "Working threads on top");
+    }
+}
+
+#[test]
+fn a_background_thread_appears_once_above_pins_until_its_lock_is_released() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let mut lock = None;
+    for (name, pinned) in [("Pinned task", true), ("Live task", false)] {
+        let dir = session::sessions_dir().join(name);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let meta = json!({"title":name, "cwd":"/work/Project", "interactive":true, "pinned":pinned});
+        util::write_json(&dir.join("session.json"), &meta).unwrap();
+        util::write_json(&dir.join("messages.json"), &json!([{"time":1.}])).unwrap();
+        if !pinned {
+            lock = Some(util::FileLock::exclusive(&dir.join(".state/session.lock")).unwrap());
+        }
+    }
+    let redraw = |app: &mut App, active, first| {
+        app.refresh();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while app.inbox.running().len() != active {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll();
+        }
+        app.settings.working_first = first;
+        let out = frame(&ctx, 700., vec![], |ui| {
+            ui.set_width(240.);
+            app.sidebar(ui, &theme::palette(true));
+        });
+        let live = |s: &&egui::epaint::ClippedShape| {
+            matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == "Live task")
+        };
+        assert_eq!(out.shapes.iter().filter(live).count(), 1);
+        text(&out, "Live task").top() < text(&out, "Pinned task").top()
+    };
+    assert!(redraw(&mut app, 1, true));
+    assert!(!redraw(&mut app, 1, false));
+    drop(lock);
+    assert!(!redraw(&mut app, 0, true));
+}
+
+#[test]
+fn desktop_model_picker_stars_and_sets_defaults_without_switching_the_chat() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let original = "gpt-6.2-sol";
+    let preferred = "gpt-6.3-astra";
+    session::save_setting("model", json!(original)).unwrap();
+    app.model_preferences = model_preferences::ModelPreferences::load();
+    let dir = session::create(None, true, &Default::default(), false).unwrap();
+    app.show_session(&dir);
+    assert_eq!(app.chat().model(), original);
+    app.models.insert(
+        app.model_source(),
+        ModelList { models: vec![original.into(), preferred.into()], ..Default::default() },
+    );
+    let original_label = models::label(original);
+    let preferred_label = models::label(preferred);
+    {
+        let mut draw = |events| {
+            frame(&ctx, 760., events, |ui| {
+                ui.add_space(350.);
+                ui.set_width(700.);
+                let source = app.model_source();
+                let o = &mut app.open[app.current];
+                let prefs = app.model_preferences.picker(&source, &o.chat.cfg);
+                let mut actions = vec![];
+                view::composer(ui, &o.chat, &mut o.draft, false, &app.models[&source], prefs, &mut actions);
+                app.act(actions, &ctx);
+            })
+        };
+        let chip = text(&draw(vec![]), &original_label).center();
+        draw(vec![Event::PointerMoved(chip)]);
+        for pressed in [true, false] {
+            draw(pointer(chip, pressed));
+        }
+        let out = draw(vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "chip at {chip:?}");
+        let set_default = text(&out, "Set default").center();
+        // The star sits to the right of the default button on the same row.
+        let star = set_default + vec2(55., 0.);
+        for pressed in [true, false] {
+            draw(pointer(star, pressed));
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+        let out = draw(vec![]);
+        let preferred_y = text(&out, &preferred_label).center().y;
+        assert!(preferred_y < text(&out, "Default").center().y, "Favorites belong at the top");
+        assert_eq!(session::load_settings()["model"], original);
+        let set_default = text(&out, "Set default").center();
+        for pressed in [true, false] {
+            draw(pointer(set_default, pressed));
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+        let out = draw(vec![]);
+        assert!((text(&out, "Default").center().y - preferred_y).abs() < 2., "The badge follows the saved default");
+    }
+    assert_eq!(app.chat().model(), original);
+    let restarted = App::new(&eframe::CreationContext::_new_kittest(context()), None, None);
+    assert_eq!(restarted.chat().model(), preferred);
+    assert_eq!(
+        restarted.model_preferences.picker(&app.model_source(), &app.chat().cfg).favorites,
+        &[preferred.to_owned()]
+    );
+    app.open[app.current].chat.set_model(preferred).unwrap();
+    app.open[app.current].chat.set_model(original).unwrap();
+    assert_eq!(session::load_settings()["model"], preferred, "Choosing a chat model must not override the default");
+    app.act(vec![Action::FavoriteModel(preferred.into(), false)], &ctx);
+    assert!(model_preferences::ModelPreferences::load()
+        .picker(&app.model_source(), &app.chat().cfg)
+        .favorites
+        .is_empty());
+    assert_eq!(session::load_settings()["model"], preferred, "Unstarring must not clear the default");
+    let project = tempfile::tempdir().unwrap();
+    app.new_conversation(Some(project.path()), &ctx);
+    assert_eq!(app.chat().model(), preferred);
+}
+
+#[test]
+fn a_desktop_chat_cannot_set_a_default_for_a_different_connection() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let old = app.chat().cfg.clone();
+    session::set_default_provider(crate::runtime::providers::CHAT, &Default::default()).unwrap();
+    let current = session::load_settings();
+    let mut prefs = model_preferences::ModelPreferences::load();
+    assert!(!prefs.picker(&app.model_source(), &old).can_set_default);
+    assert!(prefs.set_default(&old, "not-for-this-connection").is_err());
+    assert_eq!(session::load_settings(), current);
+    app.new_conversation(None, &ctx);
+    assert!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).can_set_default);
 }

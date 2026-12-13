@@ -108,6 +108,168 @@ fn config(dir: &Path, server: &Fake) {
 }
 
 #[test]
+fn t3_codex_requires_an_explicit_pool_and_a_valid_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("FREEHAND_HOME", home.path())
+            .current_dir(home.path())
+            .args(args)
+            .args(["acp", "--t3-codex", "pool.json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run(&[]).contains("--api-key-env"));
+    let args = ["--api-base", "http://127.0.0.1:1", "--api-key-env", "TEST_MODEL"];
+    for data in [json!({"driver":"codex","models":[]}), json!({"driver":"other","models":[{"slug":"private"}]})] {
+        util::write_json(&home.path().join("pool.json"), &data).unwrap();
+        let error = run(&args);
+        assert!(error.contains("catalog") && !error.contains("private"));
+    }
+    assert!(!home.path().join("sessions").exists());
+}
+
+#[test]
+fn t3_codex_pool_selects_models_and_efforts_per_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let fake = serve(vec![responses_text("first"), responses_text("second")]);
+    let settings = json!({"model":"other","auth":"chatgpt","session_titles":"off"});
+    util::write_json(&cwd.join("config.json"), &settings).unwrap();
+    let model = |id: &str, default: bool, levels: &[&str]| {
+        let choices: Vec<_> = levels.iter().map(|v| json!({"id":v,"label":v})).collect();
+        json!({"slug":id,"name":id.to_uppercase(),"isDefault":default,
+               "capabilities":{"optionDescriptors":[{"id":"reasoningEffort","type":"select",
+               "currentValue":"low","options":choices}]}})
+    };
+    let catalog = json!({"driver":"codex","models":[model("small",false,&["low","high"]),
+        model("large",true,&["low","high","ultra","persistent"])]});
+    util::write_json(&cwd.join("pool.json"), &catalog).unwrap();
+    let start = || {
+        let mut peer = Peer::start(
+            &cwd,
+            &["--api-base", &fake.base, "--api-key-env", "TEST_MODEL", "acp", "--t3-codex", "pool.json"],
+        );
+        peer.init();
+        peer
+    };
+    let mut peer = start();
+    let params = json!({"cwd":cwd,"mcpServers":[]});
+    let opened = peer.rpc(2, "session/new", params.clone())["result"].clone();
+    let sid = &opened["sessionId"];
+    let options = &opened["configOptions"];
+    assert_eq!(options[0]["currentValue"], "large");
+    assert_eq!(options[0]["options"][0], json!({"value":"small","name":"SMALL"}));
+    assert_eq!(options[1]["category"], "thought_level");
+    assert_eq!(options[1]["currentValue"], "low");
+    let models = &opened["models"]["availableModels"];
+    assert_eq!(models[0]["_meta"]["reasoningEfforts"].as_array().unwrap().len(), 2);
+    assert_eq!(models[1]["_meta"]["reasoningEfforts"][3]["value"], "persistent");
+    let set = |key: &str, value: &str| json!({"sessionId":sid,"configId":key,"value":value});
+    let change = "session/set_config_option";
+    let persistent = peer.rpc(3, change, set("reasoning_effort", "persistent"));
+    assert_eq!(persistent["result"]["configOptions"][1]["currentValue"], "persistent");
+    let ultra = peer.rpc(3, change, set("reasoning_effort", "ultra"));
+    assert_eq!(ultra["result"]["configOptions"][1]["currentValue"], "ultra");
+    let prompt = json!({"sessionId":sid,"prompt":[{"type":"text","text":"test"}]});
+    assert_eq!(peer.rpc(4, "session/prompt", prompt.clone())["result"]["stopReason"], "end_turn");
+    let dir = cwd.join("sessions").join(sid.as_str().unwrap());
+    let lock = FileLock::try_exclusive(&dir.join(".state/session.lock")).unwrap().unwrap();
+    assert_eq!(peer.rpc(5, change, set("model", "small"))["error"]["code"], -32000);
+    drop(lock);
+    let small = peer.rpc(6, change, set("model", "small"));
+    assert_eq!(small["result"]["configOptions"][1]["currentValue"], "low");
+    for invalid in [set("model", "other"), set("reasoning_effort", "ultra"), set("api_base", "other")] {
+        assert_eq!(peer.rpc(7, change, invalid)["error"]["code"], -32602);
+    }
+    let high = peer.rpc(8, change, set("reasoning_effort", "high"));
+    assert_eq!(high["result"]["configOptions"][1]["currentValue"], "high");
+    let other = peer.rpc(9, "session/new", params);
+    assert_eq!(other["result"]["configOptions"], *options);
+    peer.stop();
+    let mut peer = start();
+    let load = json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]});
+    let loaded = peer.rpc(10, "session/load", load.clone());
+    assert_eq!(loaded["result"]["configOptions"], high["result"]["configOptions"]);
+    assert_eq!(peer.rpc(11, "session/prompt", prompt)["result"]["stopReason"], "end_turn");
+    let legacy = json!({"sessionId":sid,"modelId":"large"});
+    assert_eq!(peer.rpc(12, "session/set_model", legacy)["result"], json!({}));
+    peer.stop();
+    let updated = json!({"driver":"codex","models":[model("large",true,&["low"])]});
+    util::write_json(&cwd.join("pool.json"), &updated).unwrap();
+    let mut peer = start();
+    let loaded = peer.rpc(13, "session/load", load);
+    assert_eq!(loaded["result"]["configOptions"][1]["currentValue"], "low");
+    peer.stop();
+    assert_eq!(util::read_json(&cwd.join("config.json")).unwrap(), settings);
+    let cfg = util::read_json(&dir.join("config.json")).unwrap();
+    assert_eq!(cfg["reasoning_effort"], "low");
+    assert_eq!(cfg["auth"], "api_key");
+    assert_eq!(cfg["api_key_env"], "TEST_MODEL");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (req, model, effort) in [(&requests[0], "large", "ultra"), (&requests[1], "small", "high")] {
+        assert_eq!(req.path, "/responses");
+        assert!(req.header("authorization").is_some());
+        assert_eq!(req.body["model"], model);
+        assert_eq!(req.body["reasoning"]["effort"], effort);
+    }
+}
+
+#[test]
+fn persistent_uses_the_pool_catalog_for_custom_model_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let fake = serve(vec![responses_text("done"), responses_text("normal")]);
+    config(&cwd, &fake);
+    let catalog = json!({"driver":"codex","models":[{"slug":"pool-model","capabilities":{
+        "optionDescriptors":[{"id":"reasoningEffort","currentValue":"persistent",
+            "options":[{"id":"persistent"},{"id":"high"}]}]}}]});
+    util::write_json(&cwd.join("pool.json"), &catalog).unwrap();
+    // A pool can report its own current selection. Only an explicit opt-in should activate this mode here.
+    let mut ordinary =
+        Peer::start(&cwd, &["--api-base", &fake.base, "--api-key-env", "TEST_MODEL", "acp", "--t3-codex", "pool.json"]);
+    ordinary.init();
+    let opened = ordinary.rpc(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    assert_eq!(opened["result"]["configOptions"][1]["currentValue"], "high");
+    ordinary.stop();
+    let mut peer = Peer::start(
+        &cwd,
+        &[
+            "--api-base",
+            &fake.base,
+            "--api-key-env",
+            "TEST_MODEL",
+            "--effort",
+            "persistent",
+            "acp",
+            "--t3-codex",
+            "pool.json",
+        ],
+    );
+    peer.init();
+    let opened = peer.rpc(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    let sid = &opened["result"]["sessionId"];
+    assert_eq!(opened["result"]["configOptions"][1]["currentValue"], "persistent");
+    let prompt = json!({"sessionId":sid,"prompt":[{"type":"text","text":"test"}]});
+    assert_eq!(peer.rpc(3, "session/prompt", prompt.clone())["result"]["stopReason"], "end_turn");
+    let set = json!({"sessionId":sid,"configId":"reasoning_effort","value":"high"});
+    assert!(peer.rpc(4, "session/set_config_option", set)["result"].is_object());
+    assert_eq!(peer.rpc(5, "session/prompt", prompt)["result"]["stopReason"], "end_turn");
+    peer.stop();
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests[0].body["reasoning"]["effort"], "disabled");
+    assert!(requests[0].body["input"].to_string().contains("<persistent_mode>"));
+    assert_eq!(requests[1].body["reasoning"]["effort"], "high");
+    assert!(!requests[1].body["input"].to_string().contains("<persistent_mode>"));
+}
+
+#[test]
 fn session_and_prompt_validation_lease_and_late_lock_contention() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().canonicalize().unwrap();

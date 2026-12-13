@@ -173,7 +173,7 @@ pub(crate) fn send_ws(
     shared: &crate::runtime::agent::Shared,
 ) -> Result<Result<Value, CallError>, String> {
     let (mut body, url, headers) = prepare(req, token, kind);
-    let ticket = pxpipe::apply(&mut body, &url, kind);
+    let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg);
     let reply = crate::runtime::wsclient::exchange(&url, headers, body, hooks, shared);
     if let Ok(Ok(response)) = &reply {
         pxpipe::completed(ticket, response);
@@ -325,7 +325,7 @@ impl Provider for Responses {
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
         let (mut body, url, headers) = prepare(req, token, kind);
-        let ticket = pxpipe::apply(&mut body, &url, kind);
+        let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg);
         hooks.sending(&body, "input", &[]);
         let out = match post(hooks, &url, &headers, &body)? {
             Answer::Stream(mut s) => {

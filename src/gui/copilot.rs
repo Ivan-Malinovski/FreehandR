@@ -87,6 +87,7 @@ impl App {
                         if button(ui, "Use for new chats", false, p) {
                             match session::set_default_provider(COPILOT, &Default::default()) {
                                 Ok(_) => {
+                                    self.model_preferences = model_preferences::ModelPreferences::load();
                                     for open in &mut self.open {
                                         open.chat.refresh_default();
                                     }

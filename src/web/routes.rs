@@ -152,6 +152,11 @@ impl Hub {
             }
             ["api", "archived"] => self.archived(q),
             ["api", "search"] => self.search(q)?,
+            ["api", "sessions", id, "running"] => {
+                // Opening a session owned by a terminal must not create a second controller for it.
+                let running = self.sessions.lock().unwrap().get(*id).is_some_and(|c| c.starting().is_some());
+                json!({"running":running})
+            }
             ["api", "sessions", id] => {
                 let c = self.controller(id)?;
                 let ticket = self.issue(&format!("/api/sessions/{id}/"), "")?;
@@ -240,8 +245,14 @@ impl Hub {
                             Some(v) => v.as_str().unwrap_or(""),
                             None => "steer",
                         };
-                        let expanded = usercommands::expand_except(&c.cwd, text, c.trusted(), Some(RESERVED));
-                        Ok(json!({"result":c.send(expanded.as_deref().unwrap_or(text),images,mode)?}))
+                        let native = d["native"] == true;
+                        let expanded = if native {
+                            None
+                        } else {
+                            usercommands::expand_except(&c.cwd, text, c.trusted(), Some(RESERVED))
+                        };
+                        let (result, seq) = c.send(expanded.as_deref().unwrap_or(text), images, mode, native)?;
+                        Ok(if native { json!({"result":result,"after":seq}) } else { json!({"result":result}) })
                     }
                     "branch" => c.branch(message_number(d)),
                     "undo" | "put-back" => {

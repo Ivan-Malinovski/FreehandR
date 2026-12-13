@@ -1,6 +1,7 @@
 //! Optional pxpipe v5 side channel. Never proxy sign-in, prompts, text, headers or provider connections.
 //! The helper only sees pairs of numbers, a model alias and the usage counters of a completed response.
-use crate::runtime::auth;
+use crate::runtime::{auth, cliproxy};
+use crate::util::Obj;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -74,8 +75,13 @@ fn candidates(items: &[Value]) -> Vec<(usize, usize, i32, u32)> {
     found
 }
 
-pub(super) fn apply(body: &mut Map<String, Value>, url: &str, kind: &str) -> Option<Ticket> {
-    if kind != "chatgpt" || url != "https://api.openai.com/v1/responses" {
+fn eligible(url: &str, kind: &str, cfg: &Obj) -> bool {
+    (kind == "chatgpt" && url == "https://api.openai.com/v1/responses")
+        || (kind == "api_key" && cliproxy::active(cfg) && url == format!("{}/responses", cliproxy::base()))
+}
+
+pub(super) fn apply(body: &mut Obj, url: &str, kind: &str, cfg: &Obj) -> Option<Ticket> {
+    if !eligible(url, kind, cfg) {
         return None;
     }
     let socket = auth::home().parent()?.join(".pxpipe/freehandr/receipts-v5.sock");
@@ -158,6 +164,18 @@ mod tests {
     }
 
     #[test]
+    fn cliproxy_requires_the_configured_gateway_and_exact_endpoint() {
+        let mut cfg = Obj::new();
+        let url = format!("{}/responses", cliproxy::base());
+        assert!(!eligible(&url, "api_key", &cfg));
+        cfg.insert("gateway".into(), cliproxy::gateway());
+        assert!(eligible(&url, "api_key", &cfg));
+        assert!(!eligible(&url, "chatgpt", &cfg));
+        assert!(!eligible(&format!("{url}/other"), "api_key", &cfg));
+        assert!(eligible("https://api.openai.com/v1/responses", "chatgpt", &Obj::new()));
+    }
+
+    #[test]
     fn parses_only_terminal_receipts() {
         assert_eq!(footer("line\n[exit 2, 9.9s]"), Some((5, 2, 99)));
         for text in [
@@ -178,8 +196,8 @@ mod tests {
     #[test]
     fn skips_orphans_duplicates_non_bash_and_closed_gate() {
         let mut b = fixture();
-        assert!(apply(&mut b, "http://localhost:9000/v1/responses", "chatgpt").is_none());
-        assert!(apply(&mut b, "https://api.openai.com/v1/responses", "api_key").is_none());
+        assert!(apply(&mut b, "http://localhost:9000/v1/responses", "chatgpt", &Obj::new()).is_none());
+        assert!(apply(&mut b, "https://api.openai.com/v1/responses", "api_key", &Obj::new()).is_none());
         let items = b.get_mut("input").unwrap().as_array_mut().unwrap();
         items[1]["name"] = json!("other");
         assert_eq!(candidates(items).len(), 1);

@@ -15,6 +15,8 @@ mod jobs;
 mod math;
 mod md;
 mod media;
+mod model_preferences;
+mod repo_scan;
 mod rewind;
 use crate::modelicons as models;
 use crate::projects as store;
@@ -94,6 +96,7 @@ impl Open {
 enum Dialog {
     Activity,
     Search(find::Search),
+    Repos(repo_scan::Picker),
     Rewind(Box<rewind::Review>),
     Settings,
     Rename { dir: PathBuf, text: String },
@@ -118,6 +121,7 @@ struct App {
     search: Option<String>,
     md: MdCache,
     models: HashMap<String, ModelList>,
+    model_preferences: model_preferences::ModelPreferences,
     model_jobs: HashMap<String, Job>,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
@@ -167,6 +171,7 @@ impl App {
             search: None,
             md: MdCache::new(),
             models: HashMap::new(),
+            model_preferences: model_preferences::ModelPreferences::load(),
             model_jobs: HashMap::new(),
             dialog: None,
             toast: None,
@@ -199,6 +204,12 @@ impl App {
     fn refresh(&mut self) {
         self.open[self.current].chat.refresh();
         self.sessions = session::all_sessions();
+        // Background titles can arrive after the service has announced the end of the turn.
+        if let Some(dir) = &self.chat().dir {
+            if let Some(info) = self.sessions.iter().find(|i| i.path == *dir && !i.title.is_empty()) {
+                self.open[self.current].chat.title.clone_from(&info.title);
+            }
+        }
         self.refreshed = util::now();
         self.refresh_inbox();
     }
@@ -233,7 +244,7 @@ impl App {
             self.open[i].chat.refresh();
             return;
         }
-        match Chat::open(dir) {
+        match Chat::open_desktop(dir, self.notify.clone()) {
             Ok(chat) => self.show(Open::new(chat)),
             Err(e) => self.say(format!("Cannot open the session: {e}"), true),
         }
@@ -241,6 +252,7 @@ impl App {
 
     /// A new conversation in *cwd*; None: in no folder.
     fn new_conversation(&mut self, cwd: Option<&Path>, ctx: &egui::Context) {
+        self.model_preferences = model_preferences::ModelPreferences::load();
         let chat = match cwd {
             Some(c) => Chat::new_in(c, true),
             None => Chat::new_loose(Default::default()),
@@ -260,6 +272,7 @@ impl App {
             self.say(e, true);
         }
         self.settings = store::Settings::load();
+        self.search = None;
         self.new_conversation(Some(&dir), ctx);
     }
 
@@ -273,7 +286,7 @@ impl App {
             return;
         }
         let first = o.chat.dir.is_none();
-        if let Err(e) = o.chat.send_draft(&o.draft, self.notify.clone()) {
+        if let Err(e) = o.chat.send_desktop(&o.draft, self.notify.clone(), self.settings.keep_running) {
             self.say(e, true);
             return;
         }
@@ -310,6 +323,7 @@ impl App {
     }
 
     fn check_status(&mut self) {
+        self.model_preferences = model_preferences::ModelPreferences::load();
         let ctx = self.notify.clone();
         self.status = Some(Job::run(&["status"], None, move || ctx()));
     }
@@ -394,10 +408,32 @@ impl App {
                         ctx.memory_mut(|m| m.request_focus(view::composer_id()));
                     }
                 }
-                Action::Stop => self.open[i].chat.stop(),
+                Action::Stop => {
+                    if let Err(e) = self.open[i].chat.try_stop() {
+                        self.say(e, true);
+                    }
+                }
                 Action::Model(m) => {
                     if let Err(e) = self.open[i].chat.set_model(&m) {
                         self.say(e, true);
+                    }
+                }
+                Action::FavoriteModel(model, on) => {
+                    let source = self.model_source();
+                    if let Err(e) = self.model_preferences.set_favorite(&source, &model, on) {
+                        self.say(e, true);
+                    }
+                }
+                Action::DefaultModel(model) => {
+                    let cfg = &self.open[i].chat.cfg;
+                    match self.model_preferences.set_default(cfg, &model) {
+                        Ok(()) => {
+                            for open in &mut self.open {
+                                open.chat.refresh_default();
+                            }
+                            self.say(format!("{} is the default for new chats.", models::label(&model)), false);
+                        }
+                        Err(e) => self.say(e, true),
                     }
                 }
                 Action::Effort(e) => {
@@ -495,38 +531,8 @@ impl App {
             self.new_conversation(here.as_deref(), &ctx);
         }
         ui.add_space(3.0);
-        match self.search.as_mut() {
-            None => {
-                if nav_row(ui, "search", "Search", "⌘K", NavLook::Plain, p).clicked() {
-                    self.dialog = Some(Dialog::Search(Default::default()));
-                }
-            }
-            Some(q) => {
-                let r = Frame::new()
-                    .fill(p.raised)
-                    .stroke(Stroke::new(1.0, p.muted))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icons::icon(ui, "search", 16.0, p.muted);
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::singleline(q)
-                                    .id(Id::unique("search"))
-                                    .hint_text(RichText::new("Search conversations").color(p.faint))
-                                    .font(theme::font(13.0))
-                                    .frame(Frame::new())
-                                    .desired_width(f32::INFINITY),
-                            )
-                        })
-                        .inner
-                    })
-                    .inner;
-                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.search = None;
-                }
-            }
+        if nav_row(ui, "search", "Search", "⌘K", NavLook::Plain, p).clicked() {
+            self.dialog = Some(Dialog::Search(Default::default()));
         }
         ui.add_space(3.);
         let badge = self.inbox.badge();
@@ -535,18 +541,8 @@ impl App {
         }
         ui.add_space(16.0);
         // the projects
-        let query = self.search.clone().unwrap_or_default();
-        let shown_cwd = (!self.chat().is_loose()).then(|| self.chat().cwd.clone());
-        let mut groups =
-            store::filter(store::projects(&self.sessions, &self.settings.projects, shown_cwd.as_deref()), &query);
-        let loose = store::loose(&self.sessions);
-        let loose_group = store::Project { path: None, name: "No project".into(), sessions: loose, missing: false };
-        if let Some(g) = store::filter(vec![loose_group], &query).pop().filter(|g| !g.sessions.is_empty()) {
-            groups.push(g);
-        }
-        let mut clicked: Option<Click> = None;
         let mut resume = None;
-        if query.is_empty() {
+        if self.search.is_none() {
             for (i, o) in self.open.iter().enumerate() {
                 if i != self.current && o.chat.dir.is_none() && o.has_draft() {
                     let label = if o.imports.busy() { "Reading files…".into() } else { o.draft.label() };
@@ -561,12 +557,24 @@ impl App {
             self.current = i;
             ctx.memory_mut(|m| m.request_focus(view::composer_id()));
         }
-        if section_head(ui, "Projects", p) {
-            clicked = Some(Click::AddFolder);
+        let mut clicked = projects_heading(ui, p);
+        if let Some(q) = &mut self.search {
+            if project_filter(ui, q, p) {
+                self.search = None;
+            }
         }
+        let query = self.search.as_deref().unwrap_or_default().trim();
+        let shown_cwd = (!self.chat().is_loose()).then(|| self.chat().cwd.clone());
+        let mut groups = store::projects(&self.sessions, &self.settings.projects, shown_cwd.as_deref());
+        let loose = store::loose(&self.sessions);
+        if !loose.is_empty() {
+            groups.push(store::Project { path: None, name: "No project".into(), sessions: loose, missing: false });
+        }
+        let mut groups = store::filter(groups, query);
         let current = self.chat().dir.clone();
-        let busy: HashSet<PathBuf> =
-            self.open.iter().filter(|o| o.chat.busy()).filter_map(|o| o.chat.dir.clone()).collect();
+        let mut busy = self.inbox.running();
+        busy.extend(self.open.iter().filter(|o| o.chat.busy()).filter_map(|o| o.chat.dir.clone()));
+        let working = if self.settings.working_first { store::take_working(&mut groups, &busy) } else { vec![] };
         let drafts: HashSet<PathBuf> =
             self.open.iter().filter(|o| o.has_draft() && !o.chat.busy()).filter_map(|o| o.chat.dir.clone()).collect();
         let now = util::now();
@@ -581,6 +589,20 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
                     });
+                }
+                let state = |row: &store::Row| RowState {
+                    current: current.as_ref() == Some(&row.dir),
+                    busy: busy.contains(&row.dir),
+                    unread: self.inbox.unread(&row.dir),
+                    draft: drafts.contains(&row.dir),
+                };
+                if !working.is_empty() {
+                    for (name, row) in &working {
+                        if let Some(c) = session_row(ui, row, state(row), now, p, Some(name)) {
+                            clicked = Some(c);
+                        }
+                    }
+                    hairline(ui, p);
                 }
                 for g in &groups {
                     let key = g.path.as_ref().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
@@ -604,17 +626,11 @@ impl App {
                         let all = self.unfolded.contains(&key) || !query.is_empty();
                         let n = if all { g.sessions.len() } else { g.sessions.len().min(store::MAX_LISTED) };
                         for r in &g.sessions[..n] {
-                            let state = RowState {
-                                current: current.as_deref() == Some(r.dir.as_path()),
-                                busy: busy.contains(&r.dir),
-                                unread: self.inbox.unread(&r.dir),
-                                draft: drafts.contains(&r.dir),
-                            };
-                            if let Some(c) = session_row(ui, r, state, now, p) {
+                            if let Some(c) = session_row(ui, r, state(r), now, p, None) {
                                 clicked = Some(c);
                             }
                         }
-                        if g.sessions.is_empty() {
+                        if g.sessions.is_empty() && !working.iter().any(|(name, _)| name == &g.name) {
                             note_row(ui, "No sessions yet", p);
                         } else if n < g.sessions.len() {
                             let more = format!("Show all {}", g.sessions.len());
@@ -657,6 +673,7 @@ impl App {
             Some(Click::Open(d)) => self.show_session(&d),
             Some(Click::New(d)) => self.new_conversation(d.as_deref(), &ctx),
             Some(Click::AddFolder) => self.add_folder(&ctx),
+            Some(Click::ScanRepos) => self.scan_repos(),
             Some(Click::Remove(d)) => {
                 if let Err(e) = store::list_project(&d, false) {
                     self.say(e, true);
@@ -664,6 +681,11 @@ impl App {
                 self.settings = store::Settings::load();
             }
             Some(Click::Settings) => self.open_settings(),
+            Some(Click::SearchProjects) => {
+                if self.search.take().is_none() {
+                    self.pick(find::Target::Filter, &ctx);
+                }
+            }
             Some(Click::Menu(dir, title, what)) => self.session_action(&dir, &title, what),
             None => {}
         }
@@ -770,7 +792,7 @@ impl App {
     }
 
     /// A conversation not started yet (`.welcome`): the logo, the tagline, the folder, and the composer, centred.
-    fn welcome(&mut self, ui: &mut Ui, models: &ModelList, actions: &mut Vec<Action>, p: &Palette) {
+    fn welcome(&mut self, ui: &mut Ui, source: &str, models: &ModelList, actions: &mut Vec<Action>, p: &Palette) {
         // On short windows leave room for the draft, its attachments and the send controls.
         let compact = ui.available_height() < 600.0;
         let height = 86.0 + 22.0 + 52.0 + 40.0 + 30.0 + 26.0 + 130.0;
@@ -790,7 +812,8 @@ impl App {
         ui.add_space(if compact { 12.0 } else { 26.0 });
         view::column(ui, 32.0, |ui| {
             let o = &mut self.open[self.current];
-            view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, actions);
+            let prefs = self.model_preferences.picker(source, &o.chat.cfg);
+            view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, prefs, actions);
         });
     }
 
@@ -1013,6 +1036,25 @@ impl App {
                 }
                 Dialog::Trust { cwd }
             }
+            Dialog::Repos(mut picker) => {
+                let r = modal.show(&ctx, |ui| picker.show(ui, p));
+                keep = !r.should_close();
+                if keep && r.inner {
+                    let paths = picker.selected();
+                    match store::list_projects(&paths, true) {
+                        Ok(()) => {
+                            self.settings = store::Settings::load();
+                            self.search = None;
+                            self.sidebar = true;
+                            let noun = if paths.len() == 1 { "project" } else { "projects" };
+                            self.say(format!("Added {} {noun}", paths.len()), false);
+                            keep = false;
+                        }
+                        Err(error) => self.say(error, true),
+                    }
+                }
+                Dialog::Repos(picker)
+            }
             Dialog::Rewind(mut review) => {
                 let r = modal.show(&ctx, |ui| review.show(ui, p));
                 keep = !r.should_close() && !r.inner;
@@ -1075,6 +1117,19 @@ impl App {
         });
     }
 
+    fn desktop_toggle(&mut self, ui: &mut Ui, label: &str, detail: &str, key: &str, on: bool, p: &Palette) {
+        let mut value = if on { "on" } else { "off" }.to_string();
+        detail_row(ui, label, detail, p, |ui| {
+            segmented(ui, &mut value, &[("off", "Off"), ("on", "On")], p);
+        });
+        if (value == "on") != on {
+            match session::save_setting(key, json!(!on)) {
+                Ok(()) => self.settings = store::Settings::load(),
+                Err(e) => self.say(e, true),
+            }
+        }
+    }
+
     fn settings_body(&mut self, ui: &mut Ui, p: &Palette) {
         group_label(ui, "Appearance", p);
         group(ui, p, |ui| {
@@ -1102,6 +1157,26 @@ impl App {
                     Err(e) => self.say(e, true),
                 }
             }
+        });
+        group_label(ui, "Desktop", p);
+        group(ui, p, |ui| {
+            self.desktop_toggle(
+                ui,
+                "Working threads on top",
+                "Show active threads above every project",
+                "app_working_first",
+                self.settings.working_first,
+                p,
+            );
+            hairline(ui, p);
+            self.desktop_toggle(
+                ui,
+                "Keep running after quit",
+                "Let new turns finish in the background",
+                "app_keep_running",
+                self.settings.keep_running,
+                p,
+            );
         });
         self.communication(ui, p);
         group_label(ui, "ChatGPT", p);
@@ -1307,6 +1382,8 @@ enum Click {
     Open(PathBuf),
     New(Option<PathBuf>),
     AddFolder,
+    ScanRepos,
+    SearchProjects,
     Remove(PathBuf),
     Settings,
     Menu(PathBuf, String, MenuItem),
@@ -1393,18 +1470,55 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
     r
 }
 
-/// The heading of the projects (`.side-head`), with + to add a folder; true when + was clicked.
-fn section_head(ui: &mut Ui, text: &str, p: &Palette) -> bool {
-    let mut add = false;
+fn projects_heading(ui: &mut Ui, p: &Palette) -> Option<Click> {
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.set_height(30.0);
         ui.add_space(8.0);
-        ui.label(RichText::new(text).font(theme::font_medium(11.5)).color(p.faint));
+        ui.label(RichText::new("Projects").font(theme::font_medium(11.5)).color(p.faint));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            add = view::icon_button(ui, "plus", 15.0, 24.0, p.muted, "Add a project folder").clicked();
+            let add = view::icon_button(ui, "plus", 15.0, 24.0, p.muted, "Add projects");
+            view::menu(&add, p).width(224.).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                if view::menu_row(ui, "Add a project folder…", false, p.ink).clicked() {
+                    action = Some(Click::AddFolder);
+                    ui.close();
+                }
+                if view::menu_row(ui, "Scan for Git repositories…", false, p.ink).clicked() {
+                    action = Some(Click::ScanRepos);
+                    ui.close();
+                }
+            });
+            if view::icon_button(ui, "search", 15., 24., p.muted, "Search projects").clicked() {
+                action = Some(Click::SearchProjects);
+            }
         });
     });
-    add
+    action
+}
+
+fn project_filter(ui: &mut Ui, query: &mut String, p: &Palette) -> bool {
+    let field = Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1., p.muted))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(7, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.add(
+                    egui::TextEdit::singleline(query)
+                        .id(Id::unique("search"))
+                        .hint_text(RichText::new("Search projects and threads").color(p.faint))
+                        .font(theme::font(13.))
+                        .frame(Frame::new())
+                        .desired_width(ui.available_width() - 26.),
+                );
+                view::icon_button(ui, "close", 14., 22., p.muted, "Clear and close search").clicked()
+            })
+            .inner
+        });
+    ui.add_space(5.);
+    field.inner
 }
 
 /// A project's line (`.proj-head`): its folder and name; on hover, a new conversation and a menu.
@@ -1472,8 +1586,16 @@ fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, p: &P
 }
 
 /// A conversation's line (`#sessions .row`): title and age; a dot while it works or when it finished unseen.
-fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette) -> Option<Click> {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 29.0), Sense::click());
+fn session_row(
+    ui: &mut Ui,
+    row: &store::Row,
+    s: RowState,
+    now: f64,
+    p: &Palette,
+    project: Option<&str>,
+) -> Option<Click> {
+    let height = if project.is_some() { 44. } else { 29. };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
     // Keep drawing the anchor when the pointer moves onto the popup, even if the list reorders.
     let menu_id = Id::unique(("session-menu", &row.dir));
     let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
@@ -1482,7 +1604,12 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
     } else if hot {
         ui.painter().rect_filled(rect, 8.0, p.hover);
     }
-    let cy = rect.center().y;
+    let cy = rect.top() + 14.5;
+    if let Some(name) = project {
+        let label = view::line(name, theme::font(11.5), p.muted, rect.width() - 35.);
+        let galley = ui.fonts_mut(|f| f.layout_job(label));
+        ui.painter().galley(rect.min + egui::vec2(24., 23.), galley, p.muted);
+    }
     let dot = egui::pos2(rect.left() + 12.5, cy);
     if s.busy {
         // the logo's colours flowing through the dot
@@ -1740,9 +1867,15 @@ impl eframe::App for App {
             let o = &mut self.open[self.current];
             media::input(&ctx, &mut o.draft, &mut o.imports, self.notify.clone());
         }
+        // Escape belongs to the filter before it belongs to the conversation, even after the field lost focus.
+        if self.sidebar && self.search.is_some() && !modal && !popup && view::stop_shortcut(&ctx) {
+            self.search = None;
+        }
         self.questions(&ctx, modal || popup);
         if !modal && self.chat().busy() && view::stop_shortcut(&ctx) {
-            self.chat().stop();
+            if let Err(e) = self.chat().try_stop() {
+                self.say(e, true);
+            }
         }
         if !modal && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             let here = self.here();
@@ -1772,7 +1905,7 @@ impl eframe::App for App {
         self.drawer.show(ui, &mut self.open[self.current], self.notify.clone(), &p);
         if fresh {
             egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
-                self.welcome(ui, &models, &mut actions, &p);
+                self.welcome(ui, &provider, &models, &mut actions, &p);
             });
         } else {
             egui::Panel::bottom("composer")
@@ -1781,7 +1914,8 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     view::column(ui, 0.0, |ui| {
                         let o = &mut self.open[self.current];
-                        view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), &models, &mut actions);
+                        let prefs = self.model_preferences.picker(&provider, &o.chat.cfg);
+                        view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), &models, prefs, &mut actions);
                     });
                 });
             let thinking = self.settings.thinking.clone();

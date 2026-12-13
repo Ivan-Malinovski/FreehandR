@@ -7,6 +7,7 @@
 
 use crate::session::{self, Info};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The Python window's theme when none is set.
@@ -28,6 +29,8 @@ pub struct Settings {
     pub theme: String,
     /// "off", "titles" or "full".
     pub thinking: String,
+    pub working_first: bool,
+    pub keep_running: bool,
     pub projects: WebProjects,
 }
 
@@ -46,6 +49,8 @@ impl Settings {
         Settings {
             theme: pick("web_theme", &["system", "light", "dark"], DEFAULT_THEME),
             thinking: pick("show_thinking", &["off", "titles", "full"], DEFAULT_THINKING),
+            working_first: data.get("app_working_first").and_then(Value::as_bool).unwrap_or(true),
+            keep_running: data.get("app_keep_running").and_then(Value::as_bool).unwrap_or(true),
             projects: WebProjects {
                 added: strings(wp.and_then(|w| w.get("added"))),
                 hidden: strings(wp.and_then(|w| w.get("hidden"))),
@@ -61,19 +66,33 @@ impl Settings {
 /// The value of `web_projects` after putting a folder on the list (*listed*) or taking it off, as the Python
 /// server's `list_project`: an added folder goes last, a hidden one is remembered so its sessions stay out of sight.
 pub fn listed(p: &WebProjects, path: &str, listed: bool) -> Value {
-    let added: Vec<&String> = p.added.iter().filter(|x| *x != path).collect();
-    let hidden: Vec<&String> = p.hidden.iter().filter(|x| *x != path).collect();
-    if listed {
-        json!({"added": added.iter().map(|s| s.as_str()).chain([path]).collect::<Vec<_>>(), "hidden": hidden})
-    } else {
-        json!({"added": added, "hidden": hidden.iter().map(|s| s.as_str()).chain([path]).collect::<Vec<_>>()})
-    }
+    listed_many(p, &[path], listed)
+}
+
+fn listed_many(p: &WebProjects, paths: &[&str], on: bool) -> Value {
+    let mut seen = HashSet::new();
+    let paths: Vec<_> = paths.iter().copied().filter(|path| seen.insert(*path)).collect();
+    let unchanged = |v: &[String]| v.iter().filter(|s| !seen.contains(s.as_str())).cloned().collect::<Vec<_>>();
+    let mut added = unchanged(&p.added);
+    let mut hidden = unchanged(&p.hidden);
+    let target = if on { &mut added } else { &mut hidden };
+    target.extend(paths.into_iter().map(str::to_owned));
+    json!({"added": added, "hidden": hidden})
 }
 
 /// Put a folder on the sidebar or take it off; its sessions are not touched.
 pub fn list_project(path: &Path, on: bool) -> Result<(), String> {
-    let current = Settings::load().projects;
-    session::save_setting("web_projects", listed(&current, &path.to_string_lossy(), on))
+    list_projects(&[&path.to_string_lossy()], on)
+}
+
+/// Merge the whole selection under the settings lock, including changes made while the picker was open.
+pub(crate) fn list_projects(paths: &[&str], on: bool) -> Result<(), String> {
+    let _lock = session::settings_lock().map_err(|e| e.to_string())?;
+    let mut data = session::read_settings()?;
+    let projects = Settings::from_map(&data).projects;
+    data.insert("web_projects".into(), listed_many(&projects, paths, on));
+    session::sync_connection(&mut data);
+    session::write_settings(&data).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,7 +238,20 @@ fn line_match(dir: &Path, needle: &str) -> Option<String> {
         })
 }
 
-/// Filter the sidebar by session or project name.
+/// Lift running rows before applying the per-project limit or folds. Leave pins and idle rows in their usual order.
+#[cfg(feature = "gui")]
+pub(crate) fn take_working(groups: &mut [Project], busy: &HashSet<PathBuf>) -> Vec<(String, Row)> {
+    let mut working = Vec::new();
+    for g in groups {
+        for row in g.sessions.extract_if(.., |r| busy.contains(&r.dir)) {
+            working.push((g.name.clone(), row));
+        }
+    }
+    working.sort_by(|a, b| b.1.asked.total_cmp(&a.1.asked));
+    working
+}
+
+/// Filter the sidebar by session title, project name or folder path.
 pub fn filter(projects: Vec<Project>, query: &str) -> Vec<Project> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -228,7 +260,9 @@ pub fn filter(projects: Vec<Project>, query: &str) -> Vec<Project> {
     projects
         .into_iter()
         .filter_map(|mut p| {
-            if !p.name.to_lowercase().contains(&q) {
+            if !p.name.to_lowercase().contains(&q)
+                && !p.path.as_ref().is_some_and(|d| d.to_string_lossy().to_lowercase().contains(&q))
+            {
                 p.sessions.retain(|r| r.title.to_lowercase().contains(&q));
                 if p.sessions.is_empty() {
                     return None;
@@ -334,6 +368,13 @@ mod tests {
     }
 
     #[test]
+    fn batch_listing_deduplicates_and_only_restores_selected_hidden_projects() {
+        let p = WebProjects { added: vec!["/a".into(), "/b".into()], hidden: vec!["/c".into(), "/d".into()] };
+        let saved = listed_many(&p, &["/b", "/c", "/c", "/e"], true);
+        assert_eq!(saved, json!({"added": ["/a", "/b", "/c", "/e"], "hidden": ["/d"]}));
+    }
+
+    #[test]
     fn settings_fall_back_to_the_python_defaults() {
         let s = Settings::from_map(&Map::new());
         assert_eq!((s.theme.as_str(), s.thinking.as_str()), ("dark", "full"));
@@ -349,7 +390,37 @@ mod tests {
         let g = projects(&sessions, &WebProjects::default(), None);
         assert_eq!(filter(g.clone(), "WORD")[0].sessions.len(), 1);
         assert_eq!(filter(g.clone(), "textkit")[0].sessions.len(), 1, "the project name matches too");
+        assert_eq!(filter(g.clone(), " /CODE/tex ")[0].sessions.len(), 1);
         assert!(filter(g, "nothing").is_empty());
+    }
+
+    #[test]
+    fn native_window_preferences_default_on_and_respect_opt_out() {
+        let s = Settings::from_map(&Map::new());
+        assert!(s.working_first && s.keep_running);
+        let data = json!({"app_working_first": false, "app_keep_running": false});
+        let s = Settings::from_map(data.as_object().unwrap());
+        assert!(!s.working_first && !s.keep_running);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn working_rows_cross_projects_once_and_leave_pins_in_place() {
+        let sessions = [
+            info("/s/5", Some("/a"), "idle", 50., json!({})),
+            info("/s/4", Some("/b"), "running", 40., json!({})),
+            info("/s/3", None, "loose", 30., json!({})),
+            info("/s/2", Some("/a"), "pinned", 20., json!({"pinned": true})),
+            info("/s/1", Some("/a"), "older", 10., json!({})),
+        ];
+        let mut groups = projects(&sessions, &WebProjects::default(), None);
+        groups.push(Project { path: None, name: "No project".into(), sessions: loose(&sessions), missing: false });
+        let busy = ["/s/1".into(), "/s/3".into(), "/s/4".into()].into();
+        let rows = take_working(&mut groups, &busy);
+        let titles = rows.iter().map(|(p, r)| (p.as_str(), r.title.as_str())).collect::<Vec<_>>();
+        assert_eq!(titles, [("b", "running"), ("No project", "loose"), ("a", "older")]);
+        let rest: Vec<_> = groups.iter().flat_map(|g| g.sessions.iter().map(|r| r.title.as_str())).collect();
+        assert_eq!(rest, ["pinned", "idle"]);
     }
 
     #[test]

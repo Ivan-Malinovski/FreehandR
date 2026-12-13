@@ -69,6 +69,9 @@ With `~/.local/bin` on your PATH, use `freehandr` in place of `freehand` in the 
 The launcher preserves an existing `freehand` installation. Both use the same sign-in, provider defaults
 and sessions in `~/.freehand` unless you set `FREEHAND_HOME`.
 
+In the native model picker, click a star to keep a model at the top of the list. Click **Set default**
+to use that model for new chats on the active connection. Clicking the model name only changes the current chat.
+
 ### Get fixes from `main`
 
 After the one-time install above, run these commands from any directory. If your app predates the
@@ -124,11 +127,8 @@ into Freehand. Freehand does not need the management key. Use a custom gateway f
 
 The pool routes Claude through Messages, Gemini through Chat Completions and other models through Responses.
 Use the full ID to select a specific account. For example, `team/claude-opus-5-5` keeps the `team/` prefix.
-
-For T3 Code, add a local ACP provider with the absolute path to FreehandR as its command and two
-arguments: `acp` and `--cliproxy`. Refresh the provider to pick up a new catalog. Each session remembers
-its own model and reasoning level. When switching API families, Freehand converts the conversation but
-cannot transfer prior reasoning.
+Model availability depends on the pool. The separate [conversation title setting](#conversation-titles)
+still applies; choose `off` to skip that extra request.
 
 ## Use
 
@@ -166,7 +166,7 @@ freehand --model gpt-6.3-astra --effort persistent -p "Fix the failing tests and
 
 Persistent asks the model to follow work through to completion, check the results and stay with requested
 monitoring. Each user turn gets a 24-hour budget that renews on the first request after 12 hours. The model
-can finish earlier. FreehandR must stay open, and normal turn, cost and command limits still apply.
+can finish earlier. The process running the turn must stay alive. Normal turn, cost and command limits still apply.
 Longer runs can incur more charges.
 
 The choice stays with this session. Use `/effort high` or choose another effort to turn it off. Passing
@@ -184,8 +184,23 @@ freehand --resume ID app --workbench
 freehand acp                       # stdio server for an ACP-compatible editor
 ```
 
-In the native app use Cmd/Ctrl+K to search conversations and actions. Drop files or paste images into the
-composer. Review patches in Changes. **Open in workbench** takes the same session to the separately built
+To use the Rust agent in [T3 Code with CLIProxy or a Codex Pool](docs/t3-code.md), add it as a local ACP provider.
+The model picker follows the pool's catalog and saves model and reasoning choices per session.
+
+In the native app, click the magnifying glass beside **Projects** to filter folders by name or path and
+threads by title. Esc clears the filter. Cmd/Ctrl+K still searches conversations and actions.
+
+**Settings → Desktop** has two switches, both on by default:
+
+- **Working threads on top** lists running threads across projects first. When a turn finishes, its thread
+  returns to its usual place, including any pin.
+- **Keep running after quit** sends new turns to the local background service. Closing the window or quitting
+  the app leaves them running. Reopen a thread to follow it, send another message or press Stop. Changing
+  this setting does not move a turn already in progress. The service exits when idle. It cannot keep working
+  through a shutdown or restart of your computer. Model usage can continue while the app is closed.
+
+Drop files or paste images into the composer. Review patches in Changes.
+**Open in workbench** takes the same session to the separately built
 [workbench](docs/desktop.md) for Git, terminals and document previews. Those panels also work in the browser.
 Keep the loopback service link private. Anyone with access to it can run commands as you.
 

@@ -17,6 +17,7 @@ pub(super) enum Target {
     Changes,
     Context,
     Add,
+    ScanRepos,
     Archived,
 }
 
@@ -147,7 +148,7 @@ impl Search {
                 }
             }
             for (target, name, detail) in [
-                (Target::Filter, "Filter sessions", "Search in the sidebar"),
+                (Target::Filter, "Filter sessions", "Search projects in the sidebar"),
                 (Target::Archived, "Archived conversations", "View and restore"),
                 (Target::New, "New conversation", "Start without a project"),
                 (Target::Changes, "Changes", "View changes since the last message"),
@@ -155,6 +156,7 @@ impl Search {
                 (Target::Workbench, "Open in workbench", "Files, Git, terminal and previews"),
                 (Target::Activity, "Activity", "Running, failed and unread conversations"),
                 (Target::Add, "Add a project", "Choose a folder"),
+                (Target::ScanRepos, "Scan for Git repositories", "Add multiple projects"),
                 (Target::Settings, "Settings", "Appearance and sign-in"),
             ] {
                 if !data.started && matches!(target, Target::Changes | Target::Context) {
@@ -285,6 +287,7 @@ impl App {
             Target::Changes => self.drawer.select(details::Tab::Changes),
             Target::Context => self.drawer.select(details::Tab::Context),
             Target::Add => self.add_folder(ctx),
+            Target::ScanRepos => self.scan_repos(),
             Target::Archived => {}
         }
     }

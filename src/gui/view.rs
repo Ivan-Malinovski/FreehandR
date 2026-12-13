@@ -2,6 +2,7 @@
 //! `.step`, `.say`, `#composer`).
 
 use super::icons;
+use super::model_preferences::PickerPreferences;
 use super::models;
 use super::theme::{self, Palette};
 use super::{md, media};
@@ -28,6 +29,8 @@ pub enum Action {
     Attach,
     Stop,
     Model(String),
+    FavoriteModel(String, bool),
+    DefaultModel(String),
     Effort(String),
     RefreshModels,
     OpenSettings,
@@ -508,6 +511,7 @@ pub fn composer(
     draft: &mut crate::chat::Draft,
     loading: bool,
     models: &ModelList,
+    prefs: PickerPreferences<'_>,
     actions: &mut Vec<Action>,
 ) {
     let p = theme::pal(ui);
@@ -590,7 +594,7 @@ pub fn composer(
                             actions.push(Action::Send);
                         }
                     }
-                    model_chip(ui, chat, models, busy, actions, &p);
+                    model_chip(ui, chat, models, prefs, busy, actions, &p);
                     if icon_button(ui, "attach", 17., 30., p.muted, "Attach files or images").clicked() {
                         actions.push(Action::Attach);
                     }
@@ -664,7 +668,15 @@ pub fn menu(r: &egui::Response, p: &Palette) -> egui::Popup<'static> {
 }
 
 /// The model chip (`#model`): the model's icon and name, the effort after it; opens the models panel.
-fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions: &mut Vec<Action>, p: &Palette) {
+fn model_chip(
+    ui: &mut Ui,
+    chat: &Chat,
+    models: &ModelList,
+    prefs: PickerPreferences<'_>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+    p: &Palette,
+) {
     let model = chat.model();
     let effort = chat.effort();
     let name = models::label(&model);
@@ -700,7 +712,7 @@ fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions:
         .align(egui::RectAlign::TOP_END)
         .gap(6.0)
         .width(340.0)
-        .show(|ui| models_panel(ui, chat, models, actions, p));
+        .show(|ui| models_panel(ui, chat, models, prefs, actions, p));
 }
 
 pub fn popup_frame(p: &Palette) -> Frame {
@@ -720,8 +732,13 @@ pub fn popup_frame(p: &Palette) -> Frame {
 /// A row of a popup menu (`.pop button`): text and a tint when hovered; the one in use (*on*) in bold, tinted and
 /// checked in violet, as the models panel marks the current model.
 pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Response {
-    let p = theme::pal(ui);
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+    paint_menu_row(ui, rect, &r, text, on, color);
+    r
+}
+
+fn paint_menu_row(ui: &Ui, rect: Rect, r: &egui::Response, text: &str, on: bool, color: Color32) {
+    let p = theme::pal(ui);
     if r.hovered() || on {
         ui.painter().rect_filled(rect, 6.0, p.hover);
     }
@@ -736,7 +753,6 @@ pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Resp
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    r
 }
 
 /// Equal parts side by side on a tint, the chosen one raised (`.seg`); the value clicked, if any.
@@ -786,8 +802,98 @@ fn cell_widths(ui: &Ui, choices: &[(&str, String)], width: f32) -> Vec<f32> {
     }
 }
 
+fn listed_models<'a>(catalog: &'a [String], model: &'a str, prefs: PickerPreferences<'a>, query: &str) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    prefs
+        .favorites
+        .iter()
+        .map(String::as_str)
+        .chain([model])
+        .chain(prefs.default)
+        .chain(catalog.iter().map(String::as_str))
+        .filter(|m| !m.is_empty() && seen.insert(*m))
+        .filter(|m| {
+            query.is_empty() || m.to_lowercase().contains(query) || models::label(m).to_lowercase().contains(query)
+        })
+        .collect()
+}
+
+fn model_row(
+    ui: &mut Ui,
+    model: &str,
+    selected: bool,
+    prefs: PickerPreferences<'_>,
+    out: &mut Vec<Action>,
+    p: &Palette,
+) {
+    let favorite = prefs.favorites.iter().any(|m| m == model);
+    let default = prefs.default == Some(model);
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    // Keep the three hit areas separate so starring or setting a default never selects the row.
+    let star = Rect::from_min_max(egui::pos2(rect.right() - 28.0, rect.top()), rect.right_bottom());
+    let button = Rect::from_min_max(star.left_top() - egui::vec2(82.0, 0.0), star.left_bottom());
+    let select =
+        Rect::from_min_max(rect.min, if prefs.can_set_default { button.left_bottom() } else { star.left_bottom() });
+    let response = ui.interact(select, row.id.with("select"), Sense::click());
+    let label = models::label(model);
+    paint_menu_row(ui, select, &response, &label, selected, p.ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
+    if response.on_hover_text(model).clicked() && !selected {
+        out.push(Action::Model(model.into()));
+        ui.close();
+    }
+    if prefs.can_set_default {
+        let button = button.shrink2(egui::vec2(3.0, 3.0));
+        let label = if default { "Default" } else { "Set default" };
+        let response =
+            ui.interact(button, row.id.with("default"), if default { Sense::hover() } else { Sense::click() });
+        if default || response.hovered() {
+            ui.painter().rect_filled(button, 5.0, p.hover);
+        }
+        ui.painter().text(
+            button.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            theme::font(11.5),
+            if default { p.violet } else { p.muted },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !default, label));
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if default { "Default for new chats" } else { "Use this model for new chats" })
+            .clicked()
+        {
+            out.push(Action::DefaultModel(model.into()));
+        }
+    }
+    let star = star.shrink(2.0);
+    let response = ui.interact(star, row.id.with("favorite"), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(star, 5.0, p.hover);
+    }
+    icons::paint(
+        ui,
+        star,
+        if favorite { "starFilled" } else { "star" },
+        15.0,
+        if favorite { p.amber } else { p.muted },
+    );
+    let tip = if favorite { "Remove from favorites" } else { "Add to favorites" };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, favorite, tip));
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+        out.push(Action::FavoriteModel(model.into(), !favorite));
+    }
+}
+
 /// The models panel (`.pop.models`): a search, the models, the effort.
-fn models_panel(ui: &mut Ui, chat: &Chat, models: &ModelList, out: &mut Vec<Action>, p: &Palette) {
+fn models_panel(
+    ui: &mut Ui,
+    chat: &Chat,
+    models: &ModelList,
+    prefs: PickerPreferences<'_>,
+    out: &mut Vec<Action>,
+    p: &Palette,
+) {
     let (model, effort) = (&*chat.model(), &*chat.effort());
     let find_id = Id::unique("model-find");
     let mut find = ui.ctx().data(|d| d.get_temp::<String>(find_id).unwrap_or_default());
@@ -814,11 +920,7 @@ fn models_panel(ui: &mut Ui, chat: &Chat, models: &ModelList, out: &mut Vec<Acti
         });
     ui.add_space(4.0);
     let q = find.trim().to_lowercase();
-    let mut listed = models.models.clone();
-    if !model.is_empty() && !listed.iter().any(|m| m == model) {
-        listed.insert(0, model.to_string());
-    }
-    listed.retain(|m| q.is_empty() || m.to_lowercase().contains(&q) || models::label(m).to_lowercase().contains(&q));
+    let listed = listed_models(&models.models, model, prefs, &q);
     let note = |ui: &mut Ui, text: &str, color: Color32| {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
@@ -834,11 +936,8 @@ fn models_panel(ui: &mut Ui, chat: &Chat, models: &ModelList, out: &mut Vec<Acti
     }
     ScrollArea::vertical().id_salt("model-list").max_height(260.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for m in &listed {
-            if menu_row(ui, &models::label(m), m == model, p.ink).on_hover_text(m).clicked() && m != model {
-                out.push(Action::Model(m.clone()));
-                ui.close();
-            }
+        for m in listed {
+            ui.push_id(m, |ui| model_row(ui, m, m == model, prefs, out, p));
         }
     });
     ui.add_space(6.0);
@@ -877,6 +976,19 @@ fn models_panel(ui: &mut Ui, chat: &Chat, models: &ModelList, out: &mut Vec<Acti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_rank_first_and_still_match_model_search() {
+        let favorites = vec!["gpt-6.3-astra".into(), "saved-offline".into()];
+        let catalog = vec!["another".into(), "gpt-6.3-astra".into(), "selected".into()];
+        let prefs = PickerPreferences { favorites: &favorites, default: Some("selected"), can_set_default: true };
+        assert_eq!(
+            listed_models(&catalog, "selected", prefs, ""),
+            ["gpt-6.3-astra", "saved-offline", "selected", "another"]
+        );
+        assert_eq!(listed_models(&catalog, "selected", prefs, "gpt-6.3"), ["gpt-6.3-astra"]);
+        assert_eq!(listed_models(&catalog, "selected", prefs, "gpt-6.3 astra"), ["gpt-6.3-astra"]);
+    }
 
     #[test]
     fn efforts_are_named_and_offered_as_on_the_python_page() {

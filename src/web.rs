@@ -7,6 +7,8 @@ mod files;
 pub(crate) use {files::local_image, live::saved_context, storage::update_seen, workbench::activity_row};
 mod http;
 mod live;
+mod native;
+pub(crate) use native::DesktopSession;
 mod preview;
 mod routes;
 mod settings;

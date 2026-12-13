@@ -579,17 +579,18 @@ pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
 pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
     let _lock = settings_lock().map_err(|e| e.to_string())?;
     let mut data = read_settings()?;
-    if truthy(data.get("active_connection")) && config.get("connection_id") != data.get("active_connection") {
-        return Ok(());
-    }
-    if config.get("gateway").unwrap_or(&Value::Null) != data.get("gateway").unwrap_or(&Value::Null)
-        || !truthy(config.get("gateway")) && identity(config) != identity(&data)
-    {
+    if !matches_active_connection(config, &data) {
         return Ok(());
     }
     data.insert(key.into(), value);
     sync_connection(&mut data);
     write_settings(&data).map_err(|e| e.to_string())
+}
+
+pub(crate) fn matches_active_connection(config: &Map<String, Value>, settings: &Map<String, Value>) -> bool {
+    (!truthy(settings.get("active_connection")) || config.get("connection_id") == settings.get("active_connection"))
+        && config.get("gateway").unwrap_or(&Value::Null) == settings.get("gateway").unwrap_or(&Value::Null)
+        && (truthy(config.get("gateway")) || identity(config) == identity(settings))
 }
 
 /// (provider, api_base, api_key_env, auth mode, gateway): what makes two connections the same.
@@ -954,7 +955,15 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
 
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
 pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
-    let settings = load_settings();
+    config_from_settings(cwd, interactive, overrides, &load_settings())
+}
+
+pub(crate) fn config_from_settings(
+    cwd: &Path,
+    interactive: bool,
+    overrides: &Map<String, Value>,
+    settings: &Map<String, Value>,
+) -> Map<String, Value> {
     let explicit = overrides.get("gateway");
     let mut gw = explicit
         .or_else(|| settings.get("gateway"))
@@ -982,7 +991,7 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
     };
     let name = pick(route.as_ref(), "provider")
         .or_else(|| pick(Some(overrides), "provider"))
-        .or_else(|| pick(Some(&settings), "provider"))
+        .or_else(|| pick(Some(settings), "provider"))
         .unwrap_or_else(|| RESPONSES.to_string());
     let default_base = providers::defaults(&name).0;
     let mut config = Map::new();
@@ -998,8 +1007,8 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
     }
     // A one-off gateway must not inherit another connection's request payload, limits or deployment options.
     let same = explicit.is_none()
-        && (route.is_some() || pick(Some(&settings), "provider").unwrap_or_else(|| RESPONSES.into()) == name);
-    for (k, v) in &settings {
+        && (route.is_some() || pick(Some(settings), "provider").unwrap_or_else(|| RESPONSES.into()) == name);
+    for (k, v) in settings {
         if explicit.is_some() && k == "reasoning_effort" {
             continue;
         }

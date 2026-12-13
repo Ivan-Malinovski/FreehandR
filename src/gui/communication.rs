@@ -243,7 +243,7 @@ mod tests {
                 }
                 question_keys(&ctx, chat, draft);
                 let mut actions = Vec::new();
-                view::composer(ui, chat, draft, false, &ModelList::default(), &mut actions);
+                view::composer(ui, chat, draft, false, &ModelList::default(), Default::default(), &mut actions);
                 assert!(actions.is_empty());
             });
             output.textures_delta.clear();

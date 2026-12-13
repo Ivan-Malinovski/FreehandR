@@ -235,6 +235,10 @@ impl Inbox {
         self.unread.contains(dir)
     }
 
+    pub(super) fn running(&self) -> HashSet<PathBuf> {
+        self.items.iter().filter(|i| i.busy()).map(|i| i.dir.clone()).collect()
+    }
+
     pub(super) fn badge(&self) -> String {
         let count = self.unread.len() + self.items.iter().filter(|item| item.busy()).count();
         match count {
@@ -247,19 +251,20 @@ impl Inbox {
 
 impl App {
     pub(super) fn refresh_inbox(&mut self) {
-        let mut infos = self.sessions.clone();
+        // A just-started turn may not have written its first message yet. Include it in both sidebar and inbox.
         let mut busy = HashSet::new();
         for o in self.open.iter().filter(|o| o.chat.busy()) {
             let Some(dir) = &o.chat.dir else { continue };
             busy.insert(dir.clone());
-            if !infos.iter().any(|i| &i.path == dir) {
+            if !self.sessions.iter().any(|i| &i.path == dir) {
                 if let Some(mut i) = session::info(dir) {
                     i.title = o.chat.title.clone();
-                    infos.insert(0, i);
+                    self.sessions.insert(0, i);
                 }
             }
         }
-        let _ = self.inbox.work.send(Request::Refresh(infos, busy, self.chat().dir.clone()));
+        let request = Request::Refresh(self.sessions.clone(), busy, self.chat().dir.clone());
+        let _ = self.inbox.work.send(request);
     }
 
     pub(super) fn open_activity(&mut self) {
@@ -301,6 +306,7 @@ impl App {
         hairline(ui, p);
         let mut open = None;
         let mut review = vec![];
+        let mut stop_error = None;
         let filtered: Vec<_> = inbox.items.iter().filter(|i| i.matches(filter)).collect();
         let height = (ui.ctx().content_rect().height() - 230.).clamp(140., 460.);
         overlay_scroll(height).id_salt(("activity", filter as u8)).auto_shrink([false, false]).show(ui, |ui| {
@@ -319,7 +325,7 @@ impl App {
                 }
                 if response.stop {
                     if let Some(o) = local {
-                        o.chat.stop();
+                        stop_error = o.chat.try_stop().err();
                     }
                 }
             }
@@ -338,6 +344,9 @@ impl App {
         });
         if !review.is_empty() {
             let _ = inbox.work.send(Request::Review(review, true));
+        }
+        if let Some(error) = stop_error {
+            self.say(error, true);
         }
         if let Some(dir) = open {
             self.show_session(&dir);
