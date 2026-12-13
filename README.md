@@ -38,10 +38,11 @@ commit and the remaining differences.
 
 ## Install a release
 
-Choose a version from [GitHub Releases](https://github.com/Xanawer/FreehandR/releases). While the repository
-is private, sign in with an account that has access. If no build is available for your platform, build from
-source below. Download the installer **and `SHA256SUMS` from the same release** to a fresh folder, then follow
-the verification and installation commands in that release's notes.
+See the [download page](https://xanawer.github.io/FreehandR-releases/) or choose a version from
+[public releases](https://github.com/Xanawer/FreehandR-releases/releases). You don't need access to the source
+repository. Download the installer **and `SHA256SUMS` from the same release** to a fresh folder, then follow the
+verification and installation commands in that release's notes. If your platform isn't listed, see
+[Run this checkout](#run-this-checkout).
 
 - **Linux x86-64** (glibc 2.35+): the `.tar.gz` contains `freehandr` for the terminal, ACP and local browser.
   Install it in `~/.local/bin` and ensure that directory is on your `PATH`.
